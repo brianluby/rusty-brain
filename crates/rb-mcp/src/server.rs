@@ -304,6 +304,10 @@ mod tests {
                 Request::HasHistoricalDuplicate { .. } => {
                     Response::HistoricalDuplicate { found: false }
                 }
+                Request::HashedAnchors { .. } => Response::HashedAnchors { anchors: vec![] },
+                Request::ReportAnchorObservations { .. } => {
+                    Response::AnchorObservationsRecorded { recorded: 0 }
+                }
                 Request::Remember { .. } => Response::Remembered {
                     replay: false,
                     id: self.id.clone(),

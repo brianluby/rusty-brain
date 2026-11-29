@@ -152,6 +152,13 @@ enum WriteCommand {
         key: rb_types::RequestKey,
         reply: oneshot::Sender<Result<rb_types::KeyedWrite>>,
     },
+    /// Store client-reported anchor observations (openspec `anchor-drift`).
+    RecordAnchorObservations {
+        namespace: Namespace,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+        reply: oneshot::Sender<Result<u64>>,
+    },
     /// Forget request ids past their retention window.
     PruneRequestLedger {
         reply: oneshot::Sender<Result<u64>>,
@@ -1124,6 +1131,35 @@ impl StoreHandle {
         self.send_write(cmd, rx).await
     }
 
+    /// Hashed file anchors of active memories in `ns`, most recently recalled
+    /// first (openspec `anchor-drift`). Reads via the pool.
+    pub async fn hashed_anchors(
+        &self,
+        ns: Namespace,
+        limit: usize,
+        only: Vec<MemoryId>,
+    ) -> Result<Vec<rb_types::HashedAnchor>> {
+        self.with_read(move |store| store.hashed_anchors(&ns, limit, &only))
+            .await
+    }
+
+    /// Store client-reported anchor observations through the single writer.
+    pub async fn record_anchor_observations(
+        &self,
+        namespace: Namespace,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+    ) -> Result<u64> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::RecordAnchorObservations {
+            namespace,
+            observations,
+            state,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     /// Constant-memory exact-content probe for historical portable restore.
     pub async fn has_historical_duplicate(&self, ns: Namespace, content: String) -> Result<bool> {
         self.with_read(move |store| store.has_historical_duplicate(&ns, &content))
@@ -1846,6 +1882,34 @@ fn writer_loop(
                         let _ = reply.send(Err(e));
                     }
                 }
+                if !writer_usable {
+                    break;
+                }
+            }
+            WriteCommand::RecordAnchorObservations {
+                namespace,
+                observations,
+                state,
+                reply,
+            } => {
+                let mut recorded = 0;
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        recorded = s.record_anchor_observations(
+                            &namespace,
+                            &observations,
+                            &state,
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        Ok(())
+                    },
+                );
+                let writer_usable = report.writer_usable;
+                let _ = reply.send(report.result.map(|()| recorded));
                 if !writer_usable {
                     break;
                 }

@@ -7,6 +7,7 @@
 
 mod abstention;
 mod anchor;
+mod anchor_observation;
 mod change;
 mod embedding;
 mod error;
@@ -31,8 +32,12 @@ mod write_gate;
 
 pub use abstention::{AbstainReason, CorpusSnapshot};
 pub use anchor::{
-    kind_str as anchor_kind_str, normalize_anchor_value, parse_file_filter,
+    is_content_hash, kind_str as anchor_kind_str, normalize_anchor_value, parse_file_filter,
     parse_kind as parse_anchor_kind, MemoryAnchor,
+};
+pub use anchor_observation::{
+    content_hash, range_text_hash, range_text_survives, AnchorObservation, AnchorStatus,
+    HashedAnchor, ObservedRepoState, ANCHOR_HASH_MAX_BYTES, ANCHOR_OBSERVATION_BATCH_MAX,
 };
 pub use change::{ChangeKind, MemoryChanged};
 pub use embedding::EmbeddingInputFingerprint;

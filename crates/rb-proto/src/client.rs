@@ -40,6 +40,8 @@ pub struct Client<S = UnixStream> {
     supports_legacy_quarantine: bool,
     /// Whether the daemon advertised [`crate::CAP_REQUEST_IDS`].
     supports_request_ids: bool,
+    /// Whether the daemon advertised [`crate::CAP_ANCHOR_HASHES`].
+    supports_anchor_hashes: bool,
     /// Request id for the NEXT remember only (see
     /// [`Client::set_next_request_id`]).
     next_request_id: Option<String>,
@@ -141,6 +143,10 @@ where
                 .iter()
                 .any(|c| c == crate::CAP_LEGACY_QUARANTINE),
             supports_request_ids: ack.capabilities.iter().any(|c| c == crate::CAP_REQUEST_IDS),
+            supports_anchor_hashes: ack
+                .capabilities
+                .iter()
+                .any(|c| c == crate::CAP_ANCHOR_HASHES),
             next_request_id: None,
             last_remember_replayed: false,
         })
@@ -153,6 +159,80 @@ where
     #[must_use]
     pub fn supports_anchors(&self) -> bool {
         self.supports_anchors
+    }
+
+    /// Whether the daemon stores anchor content hashes and accepts anchor
+    /// observations ([`crate::CAP_ANCHOR_HASHES`]).
+    #[must_use]
+    pub fn supports_anchor_hashes(&self) -> bool {
+        self.supports_anchor_hashes
+    }
+
+    fn ensure_anchor_hash_capable(&self) -> Result<()> {
+        if self.supports_anchor_hashes {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument(
+                "daemon does not advertise anchor hash support; upgrade and restart it".to_string(),
+            ))
+        }
+    }
+
+    /// The hashed file anchors of active memories in this namespace, most
+    /// recently recalled first: the work list of a verification pass.
+    pub async fn hashed_anchors(&mut self, limit: usize) -> Result<Vec<rb_types::HashedAnchor>> {
+        self.hashed_anchors_for(limit, Vec::new()).await
+    }
+
+    /// [`Client::hashed_anchors`] restricted to `memory_ids` (all when empty).
+    pub async fn hashed_anchors_for(
+        &mut self,
+        limit: usize,
+        memory_ids: Vec<MemoryId>,
+    ) -> Result<Vec<rb_types::HashedAnchor>> {
+        self.ensure_anchor_hash_capable()?;
+        match self
+            .request(Request::HashedAnchors { limit, memory_ids })
+            .await?
+        {
+            Resp::HashedAnchors { anchors } => Ok(anchors),
+            other => Err(self.unexpected(other)),
+        }
+    }
+
+    /// Report anchor observations and wait for the count of anchors updated.
+    pub async fn report_anchor_observations(
+        &mut self,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+    ) -> Result<u64> {
+        self.ensure_anchor_hash_capable()?;
+        match self
+            .request(Request::ReportAnchorObservations {
+                observations,
+                state,
+            })
+            .await?
+        {
+            Resp::AnchorObservationsRecorded { recorded } => Ok(recorded),
+            other => Err(self.unexpected(other)),
+        }
+    }
+
+    /// Send anchor observations WITHOUT waiting for the reply, for callers
+    /// that must not be delayed by it (the injection hooks). The connection
+    /// cannot be used for another request afterwards.
+    pub async fn report_anchor_observations_no_reply(
+        &mut self,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+    ) -> Result<()> {
+        self.ensure_anchor_hash_capable()?;
+        self.send_request(&Request::ReportAnchorObservations {
+            observations,
+            state,
+        })
+        .await
     }
 
     /// Whether the daemon honors `Remember.request_id`
@@ -527,6 +607,16 @@ where
         allow_curated_supersede: bool,
         legacy_unknown: bool,
     ) -> Result<MemoryId> {
+        // A daemon without anchor-hash support would drop the hash fields; send
+        // the anchor plain so the stored anchor matches what the caller sees.
+        let anchors: Vec<rb_types::MemoryAnchor> = if self.supports_anchor_hashes {
+            anchors
+        } else {
+            anchors
+                .into_iter()
+                .map(rb_types::MemoryAnchor::without_hashes)
+                .collect()
+        };
         // Consumed up front so an early rejection cannot leak the id onto a
         // later, unrelated remember.
         let request_id = self.next_request_id.take();
@@ -1297,6 +1387,12 @@ mod wrapper_tests {
                 Err(_) => break, // client closed
             };
             let resp = match req {
+                Request::HashedAnchors { .. } => Response::HashedAnchors { anchors: vec![] },
+                Request::ReportAnchorObservations { observations, .. } => {
+                    Response::AnchorObservationsRecorded {
+                        recorded: observations.len() as u64,
+                    }
+                }
                 Request::HasHistoricalDuplicate { content } => Response::HistoricalDuplicate {
                     found: content == "old unknown row",
                 },
@@ -1980,6 +2076,8 @@ mod wrapper_tests {
                 vec![],
                 None,
                 vec![rb_types::MemoryAnchor {
+                    file_hash: None,
+                    range_hash: None,
                     kind: AnchorKind::Commit,
                     value: "abc".into(),
                     start_line: Some(1),

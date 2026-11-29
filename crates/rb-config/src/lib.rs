@@ -12,6 +12,7 @@
 //! fix). The pre-C1 knob env vars stay supported via [`LEGACY_KNOB_ENV`] —
 //! frozen, never extended.
 
+pub mod anchor_verify;
 pub mod file;
 mod git_proc;
 pub mod namespace;

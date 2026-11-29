@@ -299,6 +299,28 @@ async fn run_client(
             let output = export::format_export(&snapshot.memories, &ns_str, format)?;
             println!("{output}");
         }
+        Command::Anchors {
+            command: crate::cli::AnchorsCommand::Verify { time_limit_ms },
+        } => {
+            let cwd = std::env::current_dir().context("resolving the current directory")?;
+            // The lock lives beside the daemon socket: one runtime dir per
+            // user, shared by every process that could start a pass.
+            let lock_dir = socket_path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            let report = crate::anchors::verify_namespace(
+                &mut client,
+                &cwd,
+                &lock_dir,
+                &ns_str,
+                time_limit_ms
+                    .map(std::time::Duration::from_millis)
+                    .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
+            )
+            .await?;
+            println!("{}", crate::anchors::render(&report, json));
+        }
         Command::Backup {
             format,
             retention,
@@ -383,6 +405,12 @@ async fn run_client(
             // the wire. Applied uniformly in --batch mode (like --tags).
             let anchors: Vec<rb_types::MemoryAnchor> =
                 file.into_iter().chain(commit).chain(symbol).collect();
+            // Stamp each `--file` anchor with the file's current content hash
+            // (openspec `anchor-drift`) so a later edit can flag this memory.
+            // Paths are relative to the git worktree root, or to the current
+            // directory outside a repository. A file that cannot be hashed is
+            // anchored unhashed; the write still succeeds.
+            let anchors = hash_capture_anchors(anchors).await;
             // CLI `remember` declares no explicit prior: the daemon applies the
             // 1.0 baseline (and an enricher may fill it).
             if batch {
@@ -1383,6 +1411,25 @@ fn confirm_import(count: usize) -> anyhow::Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// Hash `--file` capture anchors against the working tree, off the async
+/// runtime. Fail-open: without a readable current directory the anchors are
+/// returned as given.
+async fn hash_capture_anchors(anchors: Vec<rb_types::MemoryAnchor>) -> Vec<rb_types::MemoryAnchor> {
+    if !anchors.iter().any(|a| a.kind == rb_types::AnchorKind::File) {
+        return anchors;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return anchors;
+    };
+    let unhashed = anchors.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = rb_config::anchor_verify::project_root(&cwd, std::time::Duration::from_secs(2));
+        rb_config::anchor_verify::hash_anchors(&root, anchors)
+    })
+    .await
+    .unwrap_or(unhashed)
 }
 
 #[cfg(test)]

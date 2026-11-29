@@ -670,8 +670,9 @@ impl SqliteStore {
             self.conn
                 .execute(
                     "INSERT INTO memory_anchors
-                            (memory_id, namespace, kind, path, start_line, end_line, ref)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            (memory_id, namespace, kind, path, start_line, end_line, ref,
+                             file_hash, range_hash)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     rusqlite::params![
                         note.id.to_string(),
                         note.namespace.as_db_string(),
@@ -680,6 +681,8 @@ impl SqliteStore {
                         anchor.start_line.map(i64::from),
                         anchor.end_line.map(i64::from),
                         (!is_file).then_some(value.as_str()),
+                        anchor.file_hash.as_deref(),
+                        anchor.range_hash.as_deref(),
                     ],
                 )
                 .map_err(|e| Error::Storage(e.to_string()))?;
@@ -883,7 +886,7 @@ fn load_anchors_batch(
     let mut out: HashMap<MemoryId, Vec<rb_types::MemoryAnchor>> = HashMap::new();
     for chunk in ids.chunks(IN_LIST_CHUNK) {
         let sql = format!(
-            "SELECT memory_id, kind, path, start_line, end_line, ref
+            "SELECT memory_id, kind, path, start_line, end_line, ref, file_hash, range_hash
              FROM memory_anchors WHERE memory_id IN ({}) ORDER BY id",
             numbered_placeholders(1, chunk.len())
         );
@@ -901,22 +904,25 @@ fn load_anchors_batch(
                         row.get::<_, Option<i64>>(3)?,
                         row.get::<_, Option<i64>>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
 
         for r in rows {
-            let (memory_id, kind, path, start, end, reference) =
+            let (memory_id, kind, path, start, end, reference, file_hash, range_hash) =
                 r.map_err(|e| Error::Storage(e.to_string()))?;
-            out.entry(parse_id(&memory_id)?)
-                .or_default()
-                .push(decode_anchor(&kind, path, start, end, reference)?);
+            let mut anchor = decode_anchor(&kind, path, start, end, reference)?;
+            anchor.file_hash = file_hash;
+            anchor.range_hash = range_hash;
+            out.entry(parse_id(&memory_id)?).or_default().push(anchor);
         }
     }
     Ok(out)
 }
-fn decode_anchor(
+pub(crate) fn decode_anchor(
     kind: &str,
     path: Option<String>,
     start: Option<i64>,
@@ -935,6 +941,8 @@ fn decode_anchor(
         .transpose()
     };
     Ok(rb_types::MemoryAnchor {
+        file_hash: None,
+        range_hash: None,
         kind,
         value,
         start_line: to_line(start)?,
@@ -3739,6 +3747,8 @@ mod list_filtered_tests {
         let store = SqliteStore::open_in_memory(8).unwrap();
         let mut m = MemoryNote::new(ns(), "bad anchor".into(), MemoryType::Insight, 5);
         m.anchors = vec![rb_types::MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: rb_types::AnchorKind::File,
             value: String::new(),
             start_line: None,
@@ -3975,6 +3985,8 @@ mod list_filtered_tests {
         // Same anchor spelled with a `./` prefix, bypassing parse-time
         // normalization (a raw wire payload could carry this).
         let ranged_dotted = rb_types::MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: rb_types::AnchorKind::File,
             value: "./src/a.rs".to_string(),
             start_line: Some(3),

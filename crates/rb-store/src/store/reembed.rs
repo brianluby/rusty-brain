@@ -173,6 +173,8 @@ mod accept_model_change_tests {
         current.origin_source = Some("cli".to_string());
         current.session_id = Some("session-1".to_string());
         current.anchors = vec![MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: AnchorKind::File,
             value: "src/store.rs".to_string(),
             start_line: Some(10),

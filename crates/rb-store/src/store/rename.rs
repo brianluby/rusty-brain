@@ -139,6 +139,15 @@ impl SqliteStore {
                 )
                 .map_err(storage_err)?;
 
+            // Re-key anchor observations (migration 017); they mirror
+            // memory_anchors.namespace like the anchors themselves.
+            self.conn
+                .execute(
+                    "UPDATE anchor_observations SET namespace = ?1 WHERE namespace = ?2",
+                    rusqlite::params![new_str, old_str],
+                )
+                .map_err(storage_err)?;
+
             // Re-key the request-id ledger (migration 016) so a retry after
             // the rename still replays. On a merge the destination may already
             // hold the same request id; its row wins and the stranded source

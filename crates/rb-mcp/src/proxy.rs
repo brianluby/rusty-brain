@@ -542,6 +542,14 @@ pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
         Response::HistoricalDuplicate { found } => {
             ToolContent::json(json!({ "found": found }), false)
         }
+        // Anchor verification is a hook/CLI client pass, never an MCP tool;
+        // these only render if a raw caller sends the requests.
+        Response::HashedAnchors { anchors } => {
+            ToolContent::json(json!({ "anchors": anchors }), false)
+        }
+        Response::AnchorObservationsRecorded { recorded } => {
+            ToolContent::json(json!({ "recorded": recorded }), false)
+        }
         // W3.3: recall renders as compact markdown (one line per hit) for the
         // model; the full results ride structuredContent. W1.3 empty state +
         // W1.6d degraded warning, and the Vikunja #62 ABSTAIN distinction
@@ -1197,6 +1205,8 @@ mod tests {
                                 origin_channel: Some(rb_types::WriteChannel::Cli),
                                 session_id: Some("session-history".to_string()),
                                 anchors: vec![rb_types::MemoryAnchor {
+                                    file_hash: None,
+                                    range_hash: None,
                                     kind: rb_types::AnchorKind::File,
                                     value: "src/storage.rs".to_string(),
                                     start_line: Some(12),

@@ -65,6 +65,11 @@ pub const CAP_LEGACY_QUARANTINE: &str = "legacy_quarantine";
 /// the field and store a duplicate on retry, so clients send a request id
 /// only after seeing this capability.
 pub const CAP_REQUEST_IDS: &str = "request_ids";
+/// Capability a daemon advertises when it stores anchor content hashes and
+/// accepts anchor observations (openspec `anchor-drift`). A daemon without
+/// it would reject the hash fields' companion requests and silently drop the
+/// hashes, so clients send hashes and observations only after seeing it.
+pub const CAP_ANCHOR_HASHES: &str = "anchor_hashes";
 
 /// Daemon reply to a `Handshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -91,6 +96,27 @@ pub enum Request {
     /// boolean reply cannot overflow the frame with unrelated stored content.
     HasHistoricalDuplicate {
         content: String,
+    },
+    /// The work list of a client verification pass (openspec `anchor-drift`):
+    /// the hashed file anchors of active memories in the connection
+    /// namespace, most recently recalled first, capped at `limit`. Requires
+    /// [`CAP_ANCHOR_HASHES`].
+    HashedAnchors {
+        limit: usize,
+        /// When non-empty, only these memories' anchors are listed (the
+        /// injection hooks verify just what they are about to inject).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memory_ids: Vec<MemoryId>,
+    },
+    /// Report what a client found when it compared hashed file anchors with
+    /// its working tree. Replaces any earlier observation of the same
+    /// anchors; observations naming no hashed anchor in the connection
+    /// namespace are skipped. Requires [`CAP_ANCHOR_HASHES`].
+    ReportAnchorObservations {
+        observations: Vec<rb_types::AnchorObservation>,
+        /// Repository state the observations were taken in.
+        #[serde(default)]
+        state: rb_types::ObservedRepoState,
     },
     Remember {
         content: String,
@@ -484,6 +510,15 @@ pub enum Response {
     },
     HistoricalDuplicate {
         found: bool,
+    },
+    /// Reply to [`Request::HashedAnchors`].
+    HashedAnchors {
+        anchors: Vec<rb_types::HashedAnchor>,
+    },
+    /// Reply to [`Request::ReportAnchorObservations`]: how many stored
+    /// anchors were updated.
+    AnchorObservationsRecorded {
+        recorded: u64,
     },
     Recalled {
         results: Vec<SearchResult>,
@@ -1931,6 +1966,8 @@ mod tests {
                         origin_channel: Some(rb_types::WriteChannel::Cli),
                         session_id: Some("session-wire".to_string()),
                         anchors: vec![rb_types::MemoryAnchor {
+                            file_hash: None,
+                            range_hash: None,
                             kind: rb_types::AnchorKind::File,
                             value: "src/events.rs".to_string(),
                             start_line: Some(12),

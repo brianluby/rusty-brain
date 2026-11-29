@@ -305,6 +305,12 @@ pub enum Command {
         min_importance: Option<u8>,
     },
 
+    /// Work with content-hashed file anchors.
+    Anchors {
+        #[command(subcommand)]
+        command: AnchorsCommand,
+    },
+
     /// Write a timestamped backup snapshot to the data dir.
     Backup {
         /// Backup format (default json for full fidelity).
@@ -738,6 +744,23 @@ pub enum Command {
     Namespace {
         #[command(subcommand)]
         command: NamespaceCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AnchorsCommand {
+    /// Compare this namespace's hashed file anchors with the working tree and
+    /// report which files were edited or deleted since the memories were
+    /// written. Run it from inside the project: paths
+    /// are relative to the git worktree root (or the current directory
+    /// outside a repository). Most recently recalled memories are checked
+    /// first. The pass stops itself after 10 seconds and reports what it
+    /// checked; run it again to continue. Only one pass runs per namespace
+    /// at a time.
+    Verify {
+        /// Stop after this many milliseconds instead of the default 10000.
+        #[arg(long, hide = true)]
+        time_limit_ms: Option<u64>,
     },
 }
 

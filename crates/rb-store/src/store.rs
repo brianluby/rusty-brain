@@ -1,5 +1,6 @@
 //! `SqliteStore`: the concrete `Store` backed by SQLite + sqlite-vec.
 
+mod anchors;
 mod core;
 mod history;
 mod internal;
@@ -216,6 +217,7 @@ pub struct ConsolidationCandidate {
     pub human_curated: bool,
 }
 
+pub use anchors::StoredObservation;
 pub use core::RecalRow;
 pub use link_decay::LinkRow;
 pub use oplog::OplogReplayPage;

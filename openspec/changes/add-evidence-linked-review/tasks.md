@@ -12,15 +12,15 @@
 
 ## 2. Anchor hashes and verification
 
-- [ ] 2.1 Add anchor hash columns (file hash, range hash) and an anchor-observation table (status, current hash, head commit, clean flag, observed time); verify the fresh-database CI build and that existing anchors load as unhashed
-- [ ] 2.2 Add optional hash fields to the anchor type with validation that rejects a hash on commit and symbol anchors, plus a capability flag; verify unit tests and unchanged wire bytes for a hash-less anchor
-- [ ] 2.3 Add a shared client-side hashing helper (SHA-256 of bytes, 5 MB cap, range-text hash) and use it in the SessionEnd auto-anchor path and CLI `--file` capture; verify tests for a hashed capture, an oversized file stored unhashed and no hash sent to a daemon without the capability
-- [ ] 2.4 Implement the client verification pass with the verbatim-range check and the observation-report request; verify tests for changed, range-text-survives, and missing
-- [ ] 2.5 Add `rusty-brain anchors verify` with a 10-second self-limit, most-recently-recalled ordering and a per-namespace lock; verify tests for partial reporting at the limit and for a second pass refusing to start
-- [ ] 2.7 Verify the anchors of memories about to be injected in the session-start and prompt-submission hooks, label stale entries in the injected text, and report observations without awaiting the reply; verify tests for a labelled changed file, no label on unchanged files, and on-time fallback when verification overruns
+- [x] 2.1 Add anchor hash columns (file hash, range hash) and an anchor-observation table (status, current hash, head commit, clean flag, observed time); verify the fresh-database CI build and that existing anchors load as unhashed
+- [x] 2.2 Add optional hash fields to the anchor type with validation that rejects a hash on commit and symbol anchors, plus a capability flag; verify unit tests and unchanged wire bytes for a hash-less anchor
+- [x] 2.3 Add a shared client-side hashing helper (SHA-256 of bytes, 5 MB cap, range-text hash) and use it in the SessionEnd auto-anchor path and CLI `--file` capture; verify tests for a hashed capture, an oversized file stored unhashed and no hash sent to a daemon without the capability
+- [x] 2.4 Implement the client verification pass with the verbatim-range check and the observation-report request; verify tests for changed, range-text-survives, and missing
+- [x] 2.5 Add `rusty-brain anchors verify` with a 10-second self-limit, most-recently-recalled ordering and a per-namespace lock; verify tests for partial reporting at the limit and for a second pass refusing to start
+- [x] 2.7 Verify the anchors of memories about to be injected in the session-start and prompt-submission hooks, label stale entries in the injected text, and report observations without awaiting the reply; verify tests for a labelled changed file, no label on unchanged files, and on-time fallback when verification overruns
 - [ ] 2.8 Spawn the detached background pass from the session-start hook; verify the hook returns without waiting and that drift on a non-injected memory reaches the review queue
-- [ ] 2.9 Time injection-point verification on this repository with a realistic injection set and verify the 100 ms cap holds at the 95th percentile, or record the measured value and update the cap
-- [ ] 2.6 Document anchor hashing and `anchors verify` and verify the documented commands run as written
+- [x] 2.9 Time injection-point verification on this repository with a realistic injection set and verify the 100 ms cap holds at the 95th percentile, or record the measured value and update the cap
+- [x] 2.6 Document anchor hashing and `anchors verify` and verify the documented commands run as written
 
 ## 3. Drift staleness and review
 

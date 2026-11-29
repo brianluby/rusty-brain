@@ -254,6 +254,49 @@ impl DaemonClient {
         }
     }
 
+    /// Whether the connected daemon stores anchor hashes and accepts anchor
+    /// observations.
+    #[must_use]
+    pub fn supports_anchor_hashes(&self) -> bool {
+        self.client.supports_anchor_hashes()
+    }
+
+    /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
+    /// injection-time check. Empty on any failure, on a timeout, and against
+    /// a daemon without anchor-hash support.
+    pub async fn hashed_anchors_for(
+        &mut self,
+        memory_ids: Vec<MemoryId>,
+    ) -> Vec<rb_types::HashedAnchor> {
+        if memory_ids.is_empty() || !self.client.supports_anchor_hashes() {
+            return Vec::new();
+        }
+        let limit = memory_ids.len().saturating_mul(32);
+        let fut = self.client.hashed_anchors_for(limit, memory_ids);
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(anchors)) => anchors,
+            Ok(Err(_)) | Err(_) => Vec::new(),
+        }
+    }
+
+    /// Send anchor observations WITHOUT waiting for the daemon's reply, so
+    /// the caller is not delayed. Best-effort: any failure is ignored. This
+    /// must be the LAST use of the client; the connection cannot carry
+    /// another request afterwards.
+    pub async fn report_anchor_observations_no_reply(
+        &mut self,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+    ) {
+        if observations.is_empty() {
+            return;
+        }
+        let fut = self
+            .client
+            .report_anchor_observations_no_reply(observations, state);
+        let _ = tokio::time::timeout(self.timeout, fut).await;
+    }
+
     /// Best-effort reversible archive. Returns `None` on any error/timeout.
     pub async fn archive(&mut self, id: MemoryId) -> Option<()> {
         match tokio::time::timeout(self.timeout, self.client.delete(id)).await {
@@ -345,6 +388,120 @@ fn spawn_daemon(self_exe: &Path, socket: &Path, db: &Path) -> std::io::Result<()
         cmd.process_group(0);
     }
     cmd.spawn().map(|_child| ())
+}
+
+/// Launch the background anchor verification pass (openspec `anchor-drift`):
+/// `<self_exe> --namespace <ns> anchors verify`, run in the project
+/// directory as a DETACHED process. Returns as soon as the process is
+/// spawned; the caller never waits for it and its failure cannot affect the
+/// session. The pass limits its own run time and refuses to overlap another
+/// pass for the same namespace, so starting one per session is safe.
+///
+/// The environment is rebuilt like the daemon auto-start's, plus `PATH`: the
+/// pass asks git for the worktree root and state.
+pub fn spawn_anchor_verify(
+    self_exe: &Path,
+    socket: &Path,
+    db: Option<&Path>,
+    cwd: &Path,
+    namespace: &Namespace,
+) -> std::io::Result<()> {
+    let mut cmd = Command::new(self_exe);
+    cmd.arg("--namespace")
+        .arg(namespace.as_db_string())
+        .args(["anchors", "verify"]);
+    cmd.current_dir(cwd);
+    cmd.env_clear();
+    cmd.env(SOCKET_ENV, socket);
+    if let Some(db) = db {
+        cmd.env(DB_ENV, db);
+    }
+    for key in spawn_forward_env().chain(["PATH"]) {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    cmd.spawn().map(|_child| ())
+}
+
+#[cfg(all(test, unix))]
+mod anchor_verify_spawn_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_pass_is_launched_detached_and_the_caller_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let record = dir.path().join("record");
+        // A stand-in binary that records how it was started, then lingers
+        // far longer than the caller may wait.
+        let exe = dir.path().join("fake-rusty-brain");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s' \"$*\" \"$(pwd -P)\" \"$RUSTY_BRAIN_SOCKET\" > '{}'\nsleep 30\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        spawn_anchor_verify(
+            &exe,
+            Path::new("/tmp/rb-test.sock"),
+            None,
+            &project,
+            &Namespace::Project("spawned".into()),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the caller returns without waiting for the pass"
+        );
+
+        let mut recorded = String::new();
+        for _ in 0..200 {
+            recorded = std::fs::read_to_string(&record).unwrap_or_default();
+            if recorded.matches('|').count() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let parts: Vec<&str> = recorded.split('|').collect();
+        assert_eq!(parts[0], "--namespace project:spawned anchors verify");
+        assert_eq!(
+            Path::new(parts[1]),
+            project.canonicalize().unwrap(),
+            "the pass runs in the project directory"
+        );
+        assert_eq!(parts[2], "/tmp/rb-test.sock");
+    }
+
+    #[test]
+    fn a_missing_binary_is_an_error_the_caller_can_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(spawn_anchor_verify(
+            &dir.path().join("absent"),
+            Path::new("/tmp/rb-test.sock"),
+            None,
+            dir.path(),
+            &Namespace::Global,
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]

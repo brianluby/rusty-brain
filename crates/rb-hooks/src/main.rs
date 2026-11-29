@@ -9,6 +9,7 @@ mod cache;
 mod capture;
 mod cli;
 mod dispatch;
+mod drift;
 mod io;
 mod poison;
 mod scratch;
@@ -153,7 +154,7 @@ fn run() -> serde_json::Value {
         ..Default::default()
     };
 
-    let result = runtime.block_on(async {
+    let (result, anchor_hashes) = runtime.block_on(async {
         // Cooperative timeout: synchronous operations cannot be preempted.
         match tokio::time::timeout(
             CAPTURE_TIMEOUT,
@@ -171,12 +172,31 @@ fn run() -> serde_json::Value {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!("cooperative capture timeout (fail-open)");
-                continue_result()
+                (continue_result(), false)
             }
         }
     });
     // Do not turn an abandoned spawn_blocking operation into a teardown join.
     runtime.shutdown_background();
+
+    // Background anchor verification (openspec `anchor-drift`): at session
+    // start, launch a detached pass over the namespace's hashed anchors so
+    // drift on memories that were NOT injected still reaches the review
+    // queue. Never waited on; a failure to launch is ignored. Only when this
+    // hook reached a daemon that supports anchor hashes: without one there
+    // is nothing to verify, and the pass must not be what starts a daemon.
+    if anchor_hashes && starts_session(&ctx.event) {
+        let db = db_path().ok();
+        if let Err(e) = rb_agents::spawn_anchor_verify(
+            &daemon_bin(),
+            &socket,
+            db.as_deref(),
+            &ctx.cwd,
+            &namespace,
+        ) {
+            tracing::debug!("background anchor verification not started (fail-open): {e}");
+        }
+    }
 
     cli.render_output(&result)
 }
@@ -190,7 +210,7 @@ async fn capture_phase(
     identity: rb_proto::ClientIdentity,
     scratch: Option<&Scratch>,
     ctx: &rb_agents::HookContext,
-) -> HookResult {
+) -> (HookResult, bool) {
     // W3.1: PostToolUse (scratch append) and Stop (no-op) never touch the
     // daemon, so they skip the connect cost entirely; only SessionStart /
     // UserPromptSubmit / SessionCheckpoint / SessionEnd / PreCompact read or
@@ -207,7 +227,15 @@ async fn capture_phase(
     } else {
         None
     };
-    dispatch::dispatch(client.as_mut(), scratch, ctx).await
+    // Known before dispatch consumes the client: whether a live daemon that
+    // understands anchor hashes is on the other end.
+    let anchor_hashes = client
+        .as_ref()
+        .is_some_and(DaemonClient::supports_anchor_hashes);
+    (
+        dispatch::dispatch(client.as_mut(), scratch, ctx).await,
+        anchor_hashes,
+    )
 }
 
 /// True for events that read or write the store (and so need a daemon
@@ -244,6 +272,15 @@ fn socket_path() -> rb_types::Result<std::path::PathBuf> {
 /// [`socket_path`].
 fn db_path() -> rb_types::Result<std::path::PathBuf> {
     rb_config::resolve_db_path()
+}
+
+/// Whether `event` begins a session (the points that may also auto-start the
+/// daemon): the background anchor verification is launched once here.
+fn starts_session(event: &HookEvent) -> bool {
+    matches!(
+        event,
+        HookEvent::SessionStart { .. } | HookEvent::BeforeAgentStart { startup: true, .. }
+    )
 }
 
 /// Resolve the `rusty-brain` DAEMON binary for auto-start.

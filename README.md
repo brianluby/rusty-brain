@@ -214,6 +214,16 @@ rusty-brain remember "We use a single-writer daemon over SQLite WAL" \
 rusty-brain remember "cargo test -p rb-store passes in 41s on CI #4821" \
   --type bug_fix --commit $(git rev-parse HEAD) --evidence-ci "run-4821"
 
+# anchor a memory to the files it describes; run this from inside the project.
+# Each --file anchor records the file's content hash, so a later edit to the
+# file can be detected
+rusty-brain remember "The connection pool is opened in open()" \
+  --file src/db.rs
+
+# compare this project's hashed anchors with the working tree and report
+# which files changed or disappeared since the memories were written
+rusty-brain anchors verify
+
 # make a write safe to retry (scripts, flaky networks): the same --request-id
 # with the same arguments returns the first memory and stores nothing new
 rusty-brain remember "Deploys go out on Tuesdays" --type insight \
@@ -268,6 +278,25 @@ echo "$JSON" | rusty-brain restore -
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+**Content-hashed anchors.** A `--file` anchor (and every file anchor the
+session-end hook attaches to a summary) carries the SHA-256 of the file as it
+was at capture, plus a hash of the anchored lines for `PATH:START-END`. Paths
+are relative to the git worktree root, or to the current directory outside a
+repository. Hashing never blocks a write: a file that is missing, unreadable,
+over 5 MB, or outside the project is anchored without a hash. The CLI and the
+hooks do the hashing; the daemon never reads project files.
+
+`rusty-brain anchors verify` re-reads those files and reports each anchor as
+unchanged, changed or missing. A line-range anchor counts as unchanged when
+its text still appears verbatim anywhere in the file, so edits elsewhere in
+the file do not flag it. The pass checks the most recently recalled memories
+first, stops itself after 10 seconds (run it again to continue) and never runs
+twice at once for the same namespace. The hooks also do this for you: at
+session start they launch the same pass in the background, and before
+injecting memories they check just those memories' files (within 100 ms) and
+mark an entry `[stale]` when its file changed. Both need an upgraded,
+restarted daemon; against an older one anchors are stored without hashes.
 
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a

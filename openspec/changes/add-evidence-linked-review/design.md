@@ -123,7 +123,14 @@ Two verification paths, decided 2026-11-28:
 
 - **Why**: an observation counts only at the commit it was taken on (D4), so a start-of-session sweep goes out of date at the next commit. Checking at the moment of use keeps the label right on what the agent reads; the sweep exists to feed the review queue for memories that are not being surfaced.
 - **Alternatives — inline sweep with a 250 ms or 1–2 s budget**: rejected. The small budget covers too little on a large store, and the large one eats into the 5-second hook budget that the injection itself needs (`crates/rb-hooks/src/main.rs`).
-- The 100 ms cap is an estimate from file sizes and must be confirmed by a timing test before it is fixed.
+- The 100 ms cap was confirmed by measurement on 2026-11-28 (`injection_verification_timing_on_this_repository` in `crates/rb-hooks/src/drift.rs`): 45 hashed anchors over the 45 largest Rust files in this repository (2.9 MB), including the git call for the worktree root, took 22.0 ms at the median and 22.5 ms at the 95th percentile, in both release and debug builds. That set is heavier than a real injection (at most 15 memories), so the cap stands with about four times headroom.
+- Implementation notes (2026-11-28):
+  - The injection check is all-or-nothing. If it does not finish inside the budget the hook keeps the daemon's verdicts and reports nothing, rather than applying a partial result.
+  - Stable context entries carry no anchors, so at session start the hook fetches the hashed anchors of exactly the entries it is about to inject with one extra request (`HashedAnchors` restricted by memory id).
+  - The observations sent from the injection path reuse the daemon's own repository snapshot from the context reply when the hook has one. Without it they carry no HEAD, so they feed the review queue but are never trusted for recall staleness.
+  - When every hashed anchor of an injected memory is read and unchanged, the hook removes a `[stale]` label the daemon's commit rule had set. A memory with an unreadable anchor keeps the daemon's verdict.
+  - The background pass is launched only when the hook reached a daemon that advertises anchor-hash support, so the pass is never what starts a daemon.
+  - The hard purge now deletes a memory's anchors and observations first. Before this change it deleted the memory row while anchor rows still referenced it.
 
 ## Risks / Trade-offs
 

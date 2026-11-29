@@ -3732,3 +3732,125 @@ async fn request_id_replayed_supersede_archives_the_target_once() {
     assert_eq!(active.len(), 1, "only the replacement is active");
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
+    use rb_types::{AnchorKind, AnchorObservation, AnchorStatus, MemoryAnchor, ObservedRepoState};
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("anchor-hash".to_string());
+    let mut client = Client::connect(&daemon.socket, ns).await.unwrap();
+    assert!(client.supports_anchor_hashes(), "capability is advertised");
+    let hash = |c: char| c.to_string().repeat(64);
+
+    let mut hashed = MemoryAnchor::new(AnchorKind::File, "src/db.rs").unwrap();
+    hashed.file_hash = Some(hash('a'));
+    let plain = MemoryAnchor::new(AnchorKind::File, "README.md").unwrap();
+    let id = client
+        .remember_anchored(
+            "db notes".into(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            vec![hashed.clone(), plain.clone()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = client.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.anchors, vec![hashed.clone(), plain]);
+
+    // A hash on a commit anchor is rejected and nothing is stored.
+    let mut bad = MemoryAnchor::new(AnchorKind::Commit, "abc123").unwrap();
+    bad.file_hash = Some(hash('b'));
+    let rejected = client
+        .request(rb_proto::Request::Remember {
+            content: "bad anchor".into(),
+            context: None,
+            memory_type: MemoryType::Insight,
+            importance: 5,
+            keywords: vec![],
+            tags: vec![],
+            related_files: vec![],
+            confidence: None,
+            supersedes: None,
+            anchors: vec![bad],
+            evidence: None,
+            human_curated: None,
+            allow_curated_supersede: None,
+            legacy_unknown: None,
+            request_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        rb_proto::Response::Error { kind, .. } if kind == "invalid_argument"
+    ));
+    assert_eq!(client.list(None, 50).await.unwrap().len(), 1);
+
+    // The verification work list names the hashed anchor only.
+    let work = client.hashed_anchors(100).await.unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].memory_id, id);
+    assert_eq!(work[0].anchor, hashed);
+
+    // Observations are recorded; one naming an unknown anchor is skipped.
+    let changed = AnchorObservation::of(
+        id.clone(),
+        &hashed,
+        AnchorStatus::Changed,
+        Some(hash('c')),
+        None,
+    );
+    let stray = AnchorObservation {
+        path: "elsewhere.rs".into(),
+        ..changed.clone()
+    };
+    let state = ObservedRepoState {
+        head_commit: Some("deadbeef".into()),
+        worktree_clean: true,
+    };
+    assert_eq!(
+        client
+            .report_anchor_observations(vec![changed.clone(), stray], state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    // An invalid observation rejects the report.
+    let invalid = AnchorObservation {
+        current_hash: None,
+        ..changed.clone()
+    };
+    assert!(matches!(
+        client
+            .report_anchor_observations(vec![invalid], state.clone())
+            .await,
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // A report sent without waiting for the reply is still recorded.
+    let mut fire = Client::connect(
+        &daemon.socket,
+        Namespace::Project("anchor-hash".to_string()),
+    )
+    .await
+    .unwrap();
+    let unchanged = AnchorObservation::of(
+        id.clone(),
+        &hashed,
+        AnchorStatus::Unchanged,
+        Some(hash('a')),
+        None,
+    );
+    fire.report_anchor_observations_no_reply(vec![unchanged], state)
+        .await
+        .unwrap();
+    drop(fire);
+    daemon.stop().await;
+}

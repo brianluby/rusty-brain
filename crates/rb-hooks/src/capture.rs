@@ -9,11 +9,13 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use rb_agents::{DaemonClient, KeyedCapture};
 use rb_agents::{HookResult, InjectionEvent};
 use rb_types::{MemoryId, MemoryType};
 
+use crate::drift;
 use crate::scratch::{self, Scratch, ScratchData};
 use crate::transcript::{EvidenceStatus, TranscriptDigest};
 
@@ -453,10 +455,34 @@ fn format_session_start(context: &rb_types::ProjectContext, mode: InjectionMode)
 /// prior context is intact); `compact` injects constraints only; everything else
 /// injects the full digest. Always continues. A degraded client, a `resume`
 /// source, or a fully empty corpus (W1.3) each continue with no message.
+#[cfg(test)]
 pub async fn session_start(
     client: Option<&mut DaemonClient>,
     scratch: Option<&Scratch>,
     source: Option<&str>,
+) -> HookResult {
+    session_start_in(client, scratch, source, None).await
+}
+
+/// [`session_start`] with the project directory, which enables the
+/// injection-time anchor check (openspec `anchor-drift`): the hashed file
+/// anchors of the memories about to be injected are compared with the
+/// working tree, so the `[stale]` label reflects the files as they are now.
+pub async fn session_start_in(
+    client: Option<&mut DaemonClient>,
+    scratch: Option<&Scratch>,
+    source: Option<&str>,
+    cwd: Option<&Path>,
+) -> HookResult {
+    session_start_checked(client, scratch, source, cwd, drift::INJECTION_VERIFY_BUDGET).await
+}
+
+async fn session_start_checked(
+    client: Option<&mut DaemonClient>,
+    scratch: Option<&Scratch>,
+    source: Option<&str>,
+    cwd: Option<&Path>,
+    verify_budget: Duration,
 ) -> HookResult {
     let Some(mode) = injection_mode(source) else {
         if let Some(scratch) = scratch {
@@ -467,10 +493,32 @@ pub async fn session_start(
     let Some(client) = client else {
         return continue_only();
     };
-    let Some(context) = client.context().await else {
+    let Some(mut context) = client.context().await else {
         return continue_only();
     };
+    // Verify only what is about to be injected. The context entries carry no
+    // anchors, so their hashed anchors are fetched in one request.
+    let check = match cwd {
+        Some(cwd) => {
+            let ids = context
+                .stable
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect();
+            let targets = client.hashed_anchors_for(ids).await;
+            drift::check(cwd, targets, verify_budget).await
+        }
+        None => None,
+    };
+    if let Some(check) = &check {
+        for entry in &mut context.stable {
+            if let Some(stale) = check.verdicts.get(&entry.id) {
+                entry.stale = *stale;
+            }
+        }
+    }
     let message = format_session_start(&context, mode);
+    report_injection_observations(client, check, context.repo_state.as_ref()).await;
     if let Some(scratch) = scratch {
         let mut delivery = rb_tokens::context::ContextDelivery::default();
         if let Some(message) = &message {
@@ -485,6 +533,31 @@ pub async fn session_start(
     }
 }
 
+/// Send what the injection-time check observed, without waiting for the
+/// daemon's reply so the injection is not delayed. `repo_state` is the
+/// daemon's own snapshot of this connection's working directory when the
+/// hook has one; without it the observations carry no HEAD and are used for
+/// the review queue only, never for recall staleness. Must be the LAST use
+/// of `client`.
+async fn report_injection_observations(
+    client: &mut DaemonClient,
+    check: Option<drift::InjectionCheck>,
+    repo_state: Option<&rb_types::RepoSnapshot>,
+) {
+    let Some(check) = check else {
+        return;
+    };
+    let state = repo_state
+        .map(|snapshot| rb_types::ObservedRepoState {
+            head_commit: snapshot.head.clone(),
+            worktree_clean: snapshot.clean_worktree,
+        })
+        .unwrap_or_default();
+    client
+        .report_anchor_observations_no_reply(check.observations, state)
+        .await;
+}
+
 /// UserPromptSubmit flow (W3.2(a) deterministic recall): recall memories
 /// relevant to the user's `prompt` and inject them as `additionalContext`, so
 /// the agent sees prior decisions WITHOUT having to elect to call a tool —
@@ -496,10 +569,22 @@ pub async fn session_start(
 /// writer ops, so firing every turn stays cheap) and the query is never stored,
 /// so it needs no redaction; the injected hits are already-stored (and thus
 /// already-redacted) memories, framed as untrusted data.
+#[cfg(test)]
 pub async fn user_prompt_submit(
     client: Option<&mut DaemonClient>,
     scratch: Option<&Scratch>,
     prompt: Option<&str>,
+) -> HookResult {
+    user_prompt_submit_in(client, scratch, prompt, None).await
+}
+
+/// [`user_prompt_submit`] with the project directory, which enables the
+/// injection-time anchor check (see [`session_start_in`]).
+pub async fn user_prompt_submit_in(
+    client: Option<&mut DaemonClient>,
+    scratch: Option<&Scratch>,
+    prompt: Option<&str>,
+    cwd: Option<&Path>,
 ) -> HookResult {
     prepare_prompt(
         client,
@@ -507,16 +592,21 @@ pub async fn user_prompt_submit(
         prompt,
         false,
         InjectionEvent::UserPromptSubmit,
+        cwd,
+        drift::INJECTION_VERIFY_BUDGET,
     )
     .await
 }
 
-/// OMP uses one Rust preparation and one budget, not independently packed messages.
-pub async fn before_agent_start(
+/// OMP uses one Rust preparation and one budget, not independently packed
+/// messages. Takes the project directory, which enables the injection-time
+/// anchor check (see [`session_start_in`]).
+pub async fn before_agent_start_in(
     client: Option<&mut DaemonClient>,
     scratch: Option<&Scratch>,
     prompt: Option<&str>,
     startup: bool,
+    cwd: Option<&Path>,
 ) -> HookResult {
     prepare_prompt(
         client,
@@ -524,6 +614,8 @@ pub async fn before_agent_start(
         prompt,
         startup,
         InjectionEvent::BeforeAgentStart,
+        cwd,
+        drift::INJECTION_VERIFY_BUDGET,
     )
     .await
 }
@@ -534,6 +626,8 @@ async fn prepare_prompt(
     prompt: Option<&str>,
     startup: bool,
     event: InjectionEvent,
+    cwd: Option<&Path>,
+    verify_budget: Duration,
 ) -> HookResult {
     let Some(client) = client else {
         return continue_only();
@@ -541,7 +635,7 @@ async fn prepare_prompt(
     let query = prompt.unwrap_or_default().trim();
     let prior = scratch.map(Scratch::read).unwrap_or_default();
     let mut delivery = prior.context_delivery;
-    let context = if startup || !delivery.entries.is_empty() {
+    let mut context = if startup || !delivery.entries.is_empty() {
         client.context().await
     } else {
         None
@@ -565,6 +659,46 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
+    // Injection-time anchor check (openspec `anchor-drift`): compare the
+    // hashed file anchors of what is about to be injected with the working
+    // tree, so `[stale]` reflects the files as they are now. Recalled
+    // memories carry their anchors; stable context entries (rendered only at
+    // startup) need theirs fetched. No answer in time leaves the daemon's
+    // verdicts untouched.
+    let check = match cwd {
+        Some(cwd) => {
+            let mut targets = drift::targets_of(&results);
+            if startup {
+                if let Some(context) = &context {
+                    let ids = context
+                        .stable
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .filter(|id| !results.iter().any(|result| &result.memory.id == id))
+                        .collect();
+                    targets.extend(client.hashed_anchors_for(ids).await);
+                }
+            }
+            drift::check(cwd, targets, verify_budget).await
+        }
+        None => None,
+    };
+    if let Some(check) = &check {
+        for result in &mut results {
+            if let Some(stale) = check.verdicts.get(&result.memory.id) {
+                result.stale = *stale;
+            }
+        }
+        if startup {
+            if let Some(context) = context.as_mut() {
+                for entry in &mut context.stable {
+                    if let Some(stale) = check.verdicts.get(&entry.id) {
+                        entry.stale = *stale;
+                    }
+                }
+            }
+        }
+    }
     // Only unchanged previews actually prepared earlier cover query-specific evidence.
     results.retain(|result| {
         !context.as_ref().is_some_and(|context| {
@@ -603,6 +737,14 @@ async fn prepare_prompt(
             delivery.record(context, message.as_deref().unwrap_or_default());
         }
     }
+    report_injection_observations(
+        client,
+        check,
+        context
+            .as_ref()
+            .and_then(|context| context.repo_state.as_ref()),
+    )
+    .await;
     let result = HookResult {
         system_message: message,
         continue_execution: true,
@@ -919,7 +1061,11 @@ async fn fold_session_summary(
     let content = redact(&content);
     // Auto-anchor the summary to the touched files (typed code anchors,
     // ANC-2): the same union the "Files touched" section lists.
-    let anchors = session_file_anchors(&data, &git_files);
+    // Each anchor is stamped with the file's content hash as it is right now
+    // (openspec `anchor-drift`), so a later edit to the file can flag this
+    // summary for review. Hashing is fail-open: an unreadable or oversized
+    // file is anchored unhashed.
+    let anchors = hash_session_anchors(cwd, session_file_anchors(&data, &git_files)).await;
 
     // Only RESET the scratch once the fold is DURABLY stored. A degraded write
     // (no daemon connection, or a store error) leaves the buffer intact so a
@@ -998,6 +1144,25 @@ fn session_file_anchors(data: &ScratchData, git_files: &[String]) -> Vec<rb_type
         .take(SUMMARY_SECTION_LIMIT)
         .filter_map(|f| rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, f).ok())
         .collect()
+}
+
+/// Hash the session's file anchors off the async runtime (file reads plus one
+/// bounded git call to find the worktree root).
+async fn hash_session_anchors(
+    cwd: &Path,
+    anchors: Vec<rb_types::MemoryAnchor>,
+) -> Vec<rb_types::MemoryAnchor> {
+    if anchors.is_empty() {
+        return anchors;
+    }
+    let cwd = cwd.to_path_buf();
+    let unhashed = anchors.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = rb_config::anchor_verify::project_root(&cwd, std::time::Duration::from_secs(2));
+        rb_config::anchor_verify::hash_anchors(&root, anchors)
+    })
+    .await
+    .unwrap_or(unhashed)
 }
 
 /// Store the folded summary, superseding the session's prior summary when one
@@ -1193,6 +1358,8 @@ mod tests {
         refused_archives: Vec<MemoryId>,
         /// Advertise request-id support and keep a ledger like the daemon's.
         request_ids_supported: bool,
+        /// Advertise anchor-hash support.
+        anchor_hashes_supported: bool,
         /// The request id on each Remember that arrived, in order.
         request_ids: Vec<Option<String>>,
         /// request id -> (content it was first used with, memory id issued).
@@ -1220,13 +1387,16 @@ mod tests {
                 // The mock plays a CURRENT daemon: advertise anchor support
                 // so the fail-open DaemonClient forwards anchors and the
                 // auto-anchor e2e below can assert them.
-                capabilities: if state.lock().await.request_ids_supported {
-                    vec![
-                        rb_proto::CAP_ANCHORS.to_string(),
-                        rb_proto::CAP_REQUEST_IDS.to_string(),
-                    ]
-                } else {
-                    vec![rb_proto::CAP_ANCHORS.to_string()]
+                capabilities: {
+                    let s = state.lock().await;
+                    let mut caps = vec![rb_proto::CAP_ANCHORS.to_string()];
+                    if s.request_ids_supported {
+                        caps.push(rb_proto::CAP_REQUEST_IDS.to_string());
+                    }
+                    if s.anchor_hashes_supported {
+                        caps.push(rb_proto::CAP_ANCHOR_HASHES.to_string());
+                    }
+                    caps
                 },
             },
         )
@@ -3000,6 +3170,276 @@ mod tests {
         assert!(!scratch.read().facts[0].retired);
         assert_eq!(state.lock().await.archives.last(), Some(&protected));
         assert_eq!(state.lock().await.archives.len(), 3);
+        server.abort();
+    }
+
+    /// Run one session end that touched `src/db.rs` against a mock daemon and
+    /// return the anchors that arrived with the summary.
+    async fn summary_anchors(anchor_hashes_supported: bool) -> Vec<rb_types::MemoryAnchor> {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join("src/db.rs"), "fn open() {}\n").unwrap();
+        let big = std::fs::File::create(tmp.path().join("big.bin")).unwrap();
+        big.set_len(20 * 1024 * 1024).unwrap();
+        let socket = tmp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(MockObserved {
+            anchor_hashes_supported,
+            ..Default::default()
+        }));
+        let server = tokio::spawn(serve_remembers(listener, Arc::clone(&state)));
+        let mut client = DaemonClient::connect(
+            &socket,
+            Namespace::Project("rb-anchor-hash-test".into()),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .expect("connect to the mock daemon");
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/db.rs");
+        scratch.append(scratch::Kind::File, "big.bin");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let anchors = state.lock().await.remembers[0].2.clone();
+        server.abort();
+        anchors
+    }
+
+    #[tokio::test]
+    async fn session_end_hashes_the_summary_anchors_and_leaves_oversized_files_unhashed() {
+        let anchors = summary_anchors(true).await;
+        let by_path = |p: &str| anchors.iter().find(|a| a.value == p).unwrap();
+        assert_eq!(
+            by_path("src/db.rs").file_hash,
+            Some(rb_types::content_hash(b"fn open() {}\n")),
+            "the anchor carries the file's hash at session end"
+        );
+        assert!(
+            !by_path("big.bin").is_hashed(),
+            "a 20 MB file is anchored without a hash and the capture still succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_anchor_hash_support_is_sent_plain_anchors() {
+        let anchors = summary_anchors(false).await;
+        assert_eq!(anchors.len(), 2, "the anchors themselves still arrive");
+        assert!(anchors.iter().all(|a| !a.is_hashed()));
+    }
+
+    /// A scripted daemon that advertises anchor-hash support, answers each
+    /// request with the next response, and records every request it reads
+    /// (including an observation report the hook never waits on).
+    async fn drift_daemon(
+        socket: &Path,
+        responses: Vec<Response>,
+    ) -> (
+        DaemonClient,
+        Arc<Mutex<Vec<Request>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = UnixListener::bind(socket).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+            read_frame::<_, Handshake>(&mut framed).await.unwrap();
+            write_frame(
+                &mut framed,
+                &HandshakeAck {
+                    contract_version: CONTRACT_VERSION,
+                    ok: true,
+                    message: None,
+                    capabilities: vec![
+                        rb_proto::CAP_ANCHORS.to_string(),
+                        rb_proto::CAP_ANCHOR_HASHES.to_string(),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+            let mut responses = responses.into_iter();
+            while let Ok(request) = read_frame::<_, Request>(&mut framed).await {
+                let is_report = matches!(request, Request::ReportAnchorObservations { .. });
+                recorded.lock().await.push(request);
+                if is_report {
+                    continue;
+                }
+                let Some(response) = responses.next() else {
+                    break;
+                };
+                if write_frame(&mut framed, &response).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = DaemonClient::connect(
+            socket,
+            Namespace::Project("drift-test".into()),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        (client, seen, server)
+    }
+
+    /// The observations the hook reported, once the daemon has read them.
+    async fn reported(seen: &Arc<Mutex<Vec<Request>>>) -> Vec<rb_types::AnchorObservation> {
+        for _ in 0..200 {
+            for request in seen.lock().await.iter() {
+                if let Request::ReportAnchorObservations { observations, .. } = request {
+                    return observations.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Vec::new()
+    }
+
+    /// A recalled memory anchored (hashed) to `name` under `root`.
+    fn anchored_hit(root: &Path, name: &str, daemon_says_stale: bool) -> SearchResult {
+        std::fs::write(root.join(name), "fn original() {}\n").unwrap();
+        let mut hit = search_hit("the pool is opened in original()", 9);
+        hit.memory.anchors = vec![rb_config::anchor_verify::hash_anchor(
+            root,
+            rb_types::MemoryAnchor::parse_file_spec(name).unwrap(),
+        )];
+        assert!(hit.memory.anchors[0].is_hashed());
+        hit.stale = daemon_says_stale;
+        hit
+    }
+
+    /// How many `[stale]` labels a message carries beyond the fixed preamble.
+    fn stale_labels(message: &str) -> usize {
+        let preamble = rb_tokens::context::UNTRUSTED_PREAMBLE
+            .matches("[stale]")
+            .count();
+        message.matches("[stale]").count().saturating_sub(preamble)
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_labelled_stale_in_the_injection_and_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![recalled(vec![hit.clone()], None)],
+        )
+        .await;
+
+        let out =
+            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        assert!(out.continue_execution);
+        let message = out.system_message.expect("the memory is injected");
+        assert_eq!(
+            stale_labels(&message),
+            1,
+            "the daemon said current, the file says otherwise: {message}"
+        );
+        let observations = reported(&seen).await;
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].memory_id, hit.memory.id);
+        assert_eq!(observations[0].status, rb_types::AnchorStatus::Changed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_file_adds_no_label_even_when_the_daemon_said_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        // HEAD moved past the commit anchor, so the daemon's commit rule says
+        // stale; the hashed file itself is untouched.
+        let hit = anchored_hit(tmp.path(), "db.rs", true);
+        let (mut client, seen, server) =
+            drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
+
+        let out =
+            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        let message = out.system_message.expect("the memory is injected");
+        assert_eq!(stale_labels(&message), 0, "{message}");
+        let observations = reported(&seen).await;
+        assert_eq!(observations[0].status, rb_types::AnchorStatus::Unchanged);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_verification_overrun_falls_back_to_the_daemon_verdict_on_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", true);
+        std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
+        let (mut client, seen, server) =
+            drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
+
+        // A zero budget is an immediate overrun.
+        let out = prepare_prompt(
+            Some(&mut client),
+            None,
+            Some("pool"),
+            false,
+            InjectionEvent::UserPromptSubmit,
+            Some(tmp.path()),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(out.continue_execution, "the hook still reports success");
+        let message = out
+            .system_message
+            .expect("the injection is still delivered");
+        assert_eq!(stale_labels(&message), 1, "the daemon's verdict is kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !seen
+                .lock()
+                .await
+                .iter()
+                .any(|r| matches!(r, Request::ReportAnchorObservations { .. })),
+            "nothing is reported when verification gave no answer"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_start_labels_a_context_entry_whose_file_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let context = project_context(std::slice::from_ref(&hit.memory));
+        let anchors = vec![rb_types::HashedAnchor {
+            memory_id: hit.memory.id.clone(),
+            anchor: hit.memory.anchors[0].clone(),
+        }];
+        let script = |context: rb_types::ProjectContext| {
+            vec![
+                Response::ContextResult { context },
+                Response::HashedAnchors {
+                    anchors: anchors.clone(),
+                },
+            ]
+        };
+
+        // Unchanged file: no label.
+        let (mut client, _seen, server) =
+            drift_daemon(&tmp.path().join("a.sock"), script(context.clone())).await;
+        let out =
+            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        assert_eq!(stale_labels(&out.system_message.unwrap()), 0);
+        server.abort();
+
+        // Changed file: labelled, and the hook asked only about what it injects.
+        std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
+        let (mut client, seen, server) =
+            drift_daemon(&tmp.path().join("b.sock"), script(context)).await;
+        let out =
+            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        assert_eq!(stale_labels(&out.system_message.unwrap()), 1);
+        assert_eq!(reported(&seen).await.len(), 1);
+        assert!(seen.lock().await.iter().any(|request| matches!(
+            request,
+            Request::HashedAnchors { memory_ids, .. } if memory_ids == &vec![hit.memory.id.clone()]
+        )));
         server.abort();
     }
 

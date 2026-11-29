@@ -11,13 +11,17 @@ contract_version = 3
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
 "crates/rb-proto/src/messages.rs::RecallChannelTotals" = "2aac88f5866b68f3291c4f3c1d5b922eec1c691533b5a3d9008598547e226f78"
-"crates/rb-proto/src/messages.rs::Request" = "38f1d09d64797071e559b5b34e2a4cde3375bbe772e75733f7422ff6b6cb7789"
-"crates/rb-proto/src/messages.rs::Response" = "7a7ff5ee6c966ae2e416b4e8711c714a9f2a3783447caf111d0edc8e96cda486"
+"crates/rb-proto/src/messages.rs::Request" = "72a49c2ec844d8fd06d50771153946e50227a57cd8393ea495e7ceee6b98e431"
+"crates/rb-proto/src/messages.rs::Response" = "db31f836e85d5dbb0e7561eb88bd9530a13f25c4ce2ff1a62ba0491942d0e7a4"
 "crates/rb-proto/src/messages.rs::ScrubCheckpoint" = "dfe99a03b49da585b2e26b8825493a07cb95b11c615bf1ed4b48a339ea6976cc"
 "crates/rb-proto/src/messages.rs::ScrubResult" = "89eb31711254dae32468bce07ea31c707f4fa0a6d32dfe9ca33dc4707f922918"
 "crates/rb-types/src/abstention.rs::AbstainReason" = "4bc07498ec9861b37f02e12677cfee436787b3ece8e6817566e036afce48b282"
 "crates/rb-types/src/abstention.rs::CorpusSnapshot" = "b701ad8ebbf056d8693132379f666bf922bcbd70bf59300b2ce17205ec452dd0"
-"crates/rb-types/src/anchor.rs::MemoryAnchor" = "db65d4fee2c23b5628270cdcb7b19ce99056eb3656de73aa0e50fc77090a9277"
+"crates/rb-types/src/anchor.rs::MemoryAnchor" = "b7a43cc490612f1cbc6a3243df5bd1c9a8fb8af07b0cff6840f383184942bfcb"
+"crates/rb-types/src/anchor_observation.rs::AnchorObservation" = "6c758b9f4f377f18bc1b9078666e886d8bf906812e847d6a3caa3b8199a693c5"
+"crates/rb-types/src/anchor_observation.rs::AnchorStatus" = "fd448e1928cc54b222425969dbf1be8482b957a4575161370ffe0b55049f78b2"
+"crates/rb-types/src/anchor_observation.rs::HashedAnchor" = "06514d2028f248ba077fe94379368149f2ed9cd3b3fd71e107fe2711ecefd1c9"
+"crates/rb-types/src/anchor_observation.rs::ObservedRepoState" = "5912ab03a995c5497e3078bf9236a4bd5e54ee7bdaaa117a223c2ae2307a6932"
 "crates/rb-types/src/change.rs::ChangeKind" = "430e596bd1727da88b410e86c1983963e6460e510733dbe7c16487d0c5e2344e"
 "crates/rb-types/src/change.rs::MemoryChanged" = "3647593fa6f3e2fa56fc6acc5ee24b079f638564598be97a4dd6ca9b5c314773"
 "crates/rb-types/src/embedding.rs::EmbeddingInputFingerprint" = "073401e15c3580d9a4ed7ebd4471a2ae3966bf9cccf9554f1122d187a64425e2"
@@ -94,6 +98,7 @@ contract_version = 3
 "014_human_curated.sql" = "0d41d65a605cde7ca2474cd6b802fe44a1acf7f6d5d24ee4eb1813ad63ab78af"
 "015_legacy_unknown.sql" = "134273861f473cfacbce5e3c1f29f989958655407b9478cf088d196a5f9a57fc"
 "016_remember_requests.sql" = "76facc0a978223b359df96894e32ad8c061bdabdecba2114498dc0faff1f5234"
+"017_anchor_hashes.sql" = "82d6c0c1bbad006e8d38afb75b3b896a5e6831f6aa92392670c2e069791287c1"
 
 [[log]]
 contract_version = 2
@@ -199,3 +204,8 @@ note = "Historical provenance quarantine and capability-gated restore probe; num
 contract_version = 3
 intent = "additive"
 note = "idempotent-writes: optional Remember.request_id, Remembered.replay, request_ids capability, request_id_reused error kind, migration 016 request ledger; no CONTRACT_VERSION bump"
+
+[[log]]
+contract_version = 3
+intent = "additive"
+note = "anchor-drift: optional MemoryAnchor.file_hash/range_hash, anchor_hashes capability, HashedAnchors and ReportAnchorObservations requests and replies, migration 017 anchor hashes and observations; no CONTRACT_VERSION bump"

@@ -2036,6 +2036,7 @@ mod tests {
                         origin_channel: Some(rb_types::WriteChannel::Cli),
                         session_id: Some("session-42".to_string()),
                         anchors: vec![rb_types::MemoryAnchor {
+                            file_hash: None, range_hash: None,
                             kind: rb_types::AnchorKind::File,
                             value: "src/events.rs".to_string(),
                             start_line: Some(12),

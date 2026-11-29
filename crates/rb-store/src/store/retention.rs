@@ -506,6 +506,21 @@ impl SqliteStore {
                     rusqlite::params![id_str],
                 )
                 .map_err(storage_err)?;
+            // Anchors and their observations reference the memory row, so
+            // they go first (the FK would otherwise refuse the purge of any
+            // anchored memory).
+            self.conn
+                .execute(
+                    "DELETE FROM anchor_observations WHERE memory_id = ?1",
+                    rusqlite::params![id_str],
+                )
+                .map_err(storage_err)?;
+            self.conn
+                .execute(
+                    "DELETE FROM memory_anchors WHERE memory_id = ?1",
+                    rusqlite::params![id_str],
+                )
+                .map_err(storage_err)?;
             self.conn
                 .execute(
                     "DELETE FROM memories WHERE memory_id = ?1",

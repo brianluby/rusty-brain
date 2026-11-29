@@ -1434,3 +1434,86 @@ fn remember_request_id_replays_and_rejects_reuse_through_the_binary() {
         "a malformed id is refused by the CLI"
     );
 }
+
+#[test]
+fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/db.rs"), "fn open() {}\n").unwrap();
+    std::fs::write(project.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+    std::fs::write(project.join("src/gone.rs"), "fn gone() {}\n").unwrap();
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let run = |args: &[&str]| {
+        let out = cli(&exe, &socket, &db, dir.path(), "anchors")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .expect("run rusty-brain");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    // Capture: the documented command, run from inside the project.
+    let stored = run(&[
+        "remember",
+        "The connection pool is opened in open()",
+        "--file",
+        "src/db.rs",
+        "--file",
+        "src/keep.rs",
+        "--file",
+        "src/gone.rs",
+        "--json",
+    ]);
+    let id = stored["id"].as_str().unwrap().to_string();
+    let got = run(&["get", &id, "--json"]);
+    let anchors = got["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 3);
+    assert_eq!(
+        anchors[0]["file_hash"].as_str().unwrap(),
+        rb_types::content_hash(b"fn open() {}\n"),
+        "the stored anchor carries the hash of the file at capture"
+    );
+
+    // Nothing changed yet.
+    let clean = run(&["anchors", "verify", "--json"]);
+    assert_eq!(clean["anchors"], 3);
+    assert_eq!(clean["unchanged"], 3);
+    assert_eq!(clean["changed"], 0);
+    assert_eq!(clean["recorded"], 3);
+    assert_eq!(clean["partial"], false);
+
+    // Edit one file, delete another.
+    std::fs::write(project.join("src/db.rs"), "fn open() { pool() }\n").unwrap();
+    std::fs::remove_file(project.join("src/gone.rs")).unwrap();
+    let drifted = run(&["anchors", "verify", "--json"]);
+    assert_eq!(drifted["unchanged"], 1);
+    assert_eq!(drifted["changed"], 1);
+    assert_eq!(drifted["missing"], 1);
+    assert_eq!(drifted["recorded"], 3);
+
+    // A zero time limit compares nothing and says the pass was partial.
+    let limited = run(&["anchors", "verify", "--time-limit-ms", "0", "--json"]);
+    assert_eq!(limited["verified"], 0);
+    assert_eq!(limited["partial"], true);
+
+    // While another pass holds the namespace lock, a second one does nothing.
+    let lock = socket.parent().unwrap().join(format!(
+        "anchors-verify-{}.lock",
+        &rb_types::content_hash(b"project:anchors")[..16]
+    ));
+    std::fs::write(&lock, "").unwrap();
+    let blocked = run(&["anchors", "verify", "--json"]);
+    assert_eq!(blocked["already_running"], true);
+    assert_eq!(blocked["verified"], 0);
+    assert!(lock.exists(), "the other pass's lock is left alone");
+}

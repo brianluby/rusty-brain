@@ -1786,6 +1786,8 @@ mod tests {
         let eng = engine();
         let mut bad = input("bad anchor", 5);
         bad.anchors = vec![rb_types::MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: rb_types::AnchorKind::Commit,
             value: "abc".into(),
             start_line: Some(3), // lines are file-only
