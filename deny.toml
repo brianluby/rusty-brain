@@ -17,6 +17,11 @@ ignore = [
     # The default closure is fastembed-free, so this never ships by default.
     # No runtime exposure; tracked for replacement when fastembed migrates off it.
     "RUSTSEC-2024-0436",
+    # RUSTSEC-2026-0543: `chrono` is flagged unmaintained, with NO safe upgrade
+    # available. This is a maintenance notice, not a vulnerability. chrono is
+    # used across the workspace for timestamps; migration to `jiff` or `time`
+    # is tracked separately. Accepted 2026-11-28; remove once migrated.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
