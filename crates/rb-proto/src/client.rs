@@ -1719,6 +1719,58 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn legacy_daemon_rejects_anchor_verification_without_using_the_connection() {
+        let (_dir, path) = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let id = MemoryId::new();
+        let server = tokio::spawn(serve_with_capabilities(
+            listener,
+            id.clone(),
+            vec![crate::CAP_ANCHORS.to_string()],
+        ));
+        let mut client = connect(&path).await;
+
+        // Typed anchors predate verification and do not imply its capability.
+        assert!(matches!(
+            client.hashed_anchors(10, 0).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client.hashed_anchors_for(10, vec![id.clone()]).await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client
+                .report_anchor_observations(vec![], Default::default())
+                .await,
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            client
+                .report_anchor_observations_no_reply(vec![], Default::default())
+                .await,
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let stored = client
+            .remember(
+                "legacy write".into(),
+                None,
+                MemoryType::Insight,
+                5,
+                vec![],
+                vec![],
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored, id);
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn forget_wrappers_carry_mode_and_dry_run_over_the_wire() {
         let (_dir, sock) = socket_path();
         let listener = UnixListener::bind(&sock).unwrap();

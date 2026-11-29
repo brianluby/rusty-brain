@@ -213,6 +213,71 @@ mod tests {
     }
 
     #[test]
+    fn ledger_insert_failure_rolls_back_the_memory_supersede_and_oplog() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let old = note(&ns, "original");
+        let replacement = note(&ns, "replacement");
+        let k = key("sup", "replacement arguments");
+        s.insert_memory(&old, None).unwrap();
+        let original_seq = s.latest_oplog_seq_for(&old.id).unwrap().unwrap();
+
+        // Fail at the last write, after the insert and supersede have run.
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_ledger_insert BEFORE INSERT ON remember_requests
+                 BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;",
+            )
+            .unwrap();
+        let err = s
+            .insert_memory_keyed(&replacement, None, Some((&old.id, false)), &k, NOW)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Storage(ref msg) if msg.contains("injected ledger failure")),
+            "unexpected failure: {err:?}"
+        );
+        assert!(s.get_memory(&replacement.id).unwrap().is_none());
+        assert!(s.latest_oplog_seq_for(&replacement.id).unwrap().is_none());
+        let original = s.get_memory(&old.id).unwrap().unwrap();
+        assert!(original.archived_at.is_none());
+        assert!(original.superseded_by.is_none());
+        assert_eq!(s.latest_oplog_seq_for(&old.id).unwrap(), Some(original_seq));
+        assert!(s.request_record(&ns, &k.id, NOW).unwrap().is_none());
+
+        s.conn
+            .execute_batch("DROP TRIGGER fail_ledger_insert")
+            .unwrap();
+        let (outcome, _) = s
+            .insert_memory_keyed(&replacement, None, Some((&old.id, false)), &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+    }
+
+    #[test]
+    fn replay_at_the_retention_boundary_does_not_extend_the_window() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let original = note(&ns, "original");
+        let retry = note(&ns, "original");
+        let k = key("r1", "original arguments");
+        let boundary = NOW + 30 * DAY;
+        s.insert_memory_keyed(&original, None, None, &k, NOW)
+            .unwrap();
+
+        assert_eq!(s.prune_request_ledger(boundary).unwrap(), 0);
+        let (outcome, _) = s
+            .insert_memory_keyed(&retry, None, None, &k, boundary)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(original.id.clone()));
+
+        let (outcome, _) = s
+            .insert_memory_keyed(&retry, None, None, &k, boundary + 1)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+        assert_eq!(count(&s, &ns), 2);
+    }
+
+    #[test]
     fn different_arguments_under_the_same_id_are_rejected_and_store_nothing() {
         let s = store();
         let ns = Namespace::Project("req".into());

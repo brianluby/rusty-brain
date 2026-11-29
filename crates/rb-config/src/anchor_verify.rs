@@ -249,6 +249,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_and_verification_agree_at_the_file_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("limit.bin")).unwrap();
+        file.set_len(ANCHOR_HASH_MAX_BYTES).unwrap();
+        let captured = hash_anchor(dir.path(), file_anchor("limit.bin"));
+        assert!(captured.is_hashed(), "a file at the limit can be captured");
+
+        let id = MemoryId::new();
+        let observed = verify_anchor(dir.path(), &id, &captured).unwrap();
+        assert_eq!(observed.status, AnchorStatus::Unchanged);
+
+        file.set_len(ANCHOR_HASH_MAX_BYTES + 1).unwrap();
+        assert!(
+            verify_anchor(dir.path(), &id, &captured).is_none(),
+            "a file over the limit has unknown status, not drift"
+        );
+        let recaptured = hash_anchor(dir.path(), captured);
+        assert!(
+            !recaptured.is_hashed(),
+            "recapture must discard the old hash"
+        );
+    }
+
+    #[test]
     fn capture_leaves_unhashable_anchors_unhashed() {
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join("big.bin");
