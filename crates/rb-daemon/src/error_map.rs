@@ -72,6 +72,29 @@ mod tests {
     use rb_types::{Error, MemoryId};
 
     #[test]
+    fn request_id_reused_is_client_safe_and_names_the_first_memory() {
+        let id = MemoryId::new();
+        let resp = error_to_response(Error::RequestIdReused {
+            request_id: "sess-42:end".into(),
+            memory_id: Some(id.clone()),
+        });
+        match resp {
+            Response::Error { kind, message } => {
+                assert_eq!(kind, "request_id_reused");
+                // Passed through verbatim (not the "internal error" sentinel):
+                // the client parses the first memory's id out of it.
+                assert_eq!(
+                    message,
+                    format!(
+                        "request id reused with different arguments: sess-42:end (first stored as {id})"
+                    )
+                );
+            }
+            other => panic!("expected Response::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn maps_each_error_to_stable_kind() {
         let cases: Vec<(Error, &str)> = vec![
             (Error::Storage("x".into()), "storage"),
