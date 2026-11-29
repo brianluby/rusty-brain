@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/mohammadtavakoli78/BEAM",
+  "revision": "b2da22eac88bb0874c64665f13457eb99835774a",
+  "split": "100K",
+  "license": "CC BY-SA 4.0 (data); MIT (code)",
+  "judge_prompt_sha256": "593373c642a288a7b590577d8a8fc92c3f9a2b70e2f64ad6e59a040a6c56b7f5",
+  "conversations": [
+    {
+      "id": "6",
+      "chat_sha256": "5365cdc41da212fb7143cf9f191ff7862eed8e9ca175b3728fe593adedc87871",
+      "questions_sha256": "7a6f88dfdeb3f1b582209a745e7c980158dbb2829a9ceae6cdb08bb868a00035"
+    },
+    {
+      "id": "1",
+      "chat_sha256": "ea71efd5dcc13f7366d3737b45d532eadb3d1497f3d6f23d1fa1c4004d5ffdf2",
+      "questions_sha256": "047398ff1497674b11585e7b4829c3d64d2d5e63f7f3572c826b73ca1faaf898"
+    },
+    {
+      "id": "13",
+      "chat_sha256": "aea586c143dab53cb5a021b3fab23380d5d9628fea1c4b718f91411019166dc6",
+      "questions_sha256": "02dee0ba1d5576aed8ac535328a23fe4f882f6dcff3b96e039162e10d547236b"
+    }
+  ]
+}

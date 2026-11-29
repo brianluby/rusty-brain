@@ -160,6 +160,8 @@ jobs:
           bun-version: "1.4.2"
       - name: Test native OMP extension without provider access
         run: bun test scripts/tests/omp-extension.test.ts
+      - name: Test BEAM eval scripts without provider access
+        run: python3 -m unittest discover -s scripts/tests -p 'test_beam_*.py'
       - name: Test OMP scorecard controls without provider access
         run: sh scripts/memory-scorecard.test.sh
       - name: Assert dev/measurement crates stay out of the default rusty-brain closure

@@ -22,6 +22,18 @@ pub struct SqliteBackend {
 }
 
 impl SqliteBackend {
+    /// Disposable on-disk eval store. Never use a production database here.
+    pub fn on_disk(path: &std::path::Path, dim: usize, model: &str) -> rb_types::Result<Self> {
+        Ok(Self {
+            store: Mutex::new(SqliteStore::open_with_model(path, dim, model)?),
+        })
+    }
+
+    /// Flush the seed database before closing and copying it per probe.
+    pub fn checkpoint_for_eval(&self) -> rb_types::Result<()> {
+        self.lock()?.checkpoint_truncate()
+    }
+
     /// Build an ephemeral in-memory store with the given embedding dimension.
     pub fn in_memory(dim: usize) -> rb_types::Result<Self> {
         let store = SqliteStore::open_in_memory(dim)?;

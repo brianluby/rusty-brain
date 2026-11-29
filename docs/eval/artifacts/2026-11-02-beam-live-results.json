@@ -1,0 +1,267 @@
+{
+  "schema_version": 1,
+  "complete": true,
+  "artifact_role": "completed_local_BEAM_60_question_pilot",
+  "semantic_embeddings": true,
+  "arms": {
+    "rusty_brain": {
+      "n": 60,
+      "mean": 0.7147222222222223,
+      "per_ability": {
+        "abstention": 1.0,
+        "contradiction_resolution": 0.7083333333333334,
+        "event_ordering": 0.625,
+        "information_extraction": 0.7777777777777778,
+        "instruction_following": 1.0,
+        "knowledge_update": 0.4166666666666667,
+        "multi_session_reasoning": 0.5805555555555556,
+        "preference_following": 0.9583333333333334,
+        "summarization": 0.33055555555555555,
+        "temporal_reasoning": 0.75
+      },
+      "per_conversation": {
+        "1": 0.77,
+        "13": 0.6408333333333334,
+        "6": 0.7333333333333333
+      },
+      "question_bootstrap_95": [
+        0.6283333333333334,
+        0.7988888888888889
+      ],
+      "conversation_cluster_bootstrap_95": [
+        0.6408333333333334,
+        0.77
+      ],
+      "conversation_clusters": 3
+    },
+    "bm25": {
+      "n": 60,
+      "mean": 0.683125,
+      "per_ability": {
+        "abstention": 0.8333333333333334,
+        "contradiction_resolution": 0.5833333333333334,
+        "event_ordering": 0.4583333333333333,
+        "information_extraction": 0.75,
+        "instruction_following": 0.7916666666666666,
+        "knowledge_update": 0.5833333333333334,
+        "multi_session_reasoning": 0.5944444444444444,
+        "preference_following": 0.9166666666666666,
+        "summarization": 0.4451388888888889,
+        "temporal_reasoning": 0.875
+      },
+      "per_conversation": {
+        "1": 0.7158333333333333,
+        "13": 0.6804166666666667,
+        "6": 0.653125
+      },
+      "question_bootstrap_95": [
+        0.5950694444444444,
+        0.768125
+      ],
+      "conversation_cluster_bootstrap_95": [
+        0.653125,
+        0.7158333333333334
+      ],
+      "conversation_clusters": 3
+    },
+    "full_context": {
+      "n": 60,
+      "mean": 0.7506944444444444,
+      "per_ability": {
+        "abstention": 0.8333333333333334,
+        "contradiction_resolution": 0.75,
+        "event_ordering": 0.5027777777777778,
+        "information_extraction": 0.9722222222222222,
+        "instruction_following": 0.9166666666666666,
+        "knowledge_update": 0.5833333333333334,
+        "multi_session_reasoning": 0.5291666666666667,
+        "preference_following": 0.9583333333333334,
+        "summarization": 0.6277777777777778,
+        "temporal_reasoning": 0.8333333333333334
+      },
+      "per_conversation": {
+        "1": 0.7691666666666667,
+        "13": 0.74,
+        "6": 0.7429166666666667
+      },
+      "question_bootstrap_95": [
+        0.6675,
+        0.8280555555555555
+      ],
+      "conversation_cluster_bootstrap_95": [
+        0.74,
+        0.7691666666666667
+      ],
+      "conversation_clusters": 3
+    },
+    "no_memory": {
+      "n": 60,
+      "mean": 0.1,
+      "per_ability": {
+        "abstention": 1.0,
+        "contradiction_resolution": 0.0,
+        "event_ordering": 0.0,
+        "information_extraction": 0.0,
+        "instruction_following": 0.0,
+        "knowledge_update": 0.0,
+        "multi_session_reasoning": 0.0,
+        "preference_following": 0.0,
+        "summarization": 0.0,
+        "temporal_reasoning": 0.0
+      },
+      "per_conversation": {
+        "1": 0.1,
+        "13": 0.1,
+        "6": 0.1
+      },
+      "question_bootstrap_95": [
+        0.03333333333333333,
+        0.18333333333333332
+      ],
+      "conversation_cluster_bootstrap_95": [
+        0.1,
+        0.1
+      ],
+      "conversation_clusters": 3
+    }
+  },
+  "native_paired_deltas": {
+    "bm25": {
+      "mean": 0.03159722222222222,
+      "question_bootstrap_95": [
+        -0.039305555555555566,
+        0.10138888888888889
+      ],
+      "conversation_cluster_bootstrap_95": [
+        -0.03958333333333333,
+        0.08020833333333334
+      ],
+      "conversation_clusters": 3
+    },
+    "full_context": {
+      "mean": -0.03597222222222222,
+      "question_bootstrap_95": [
+        -0.11625,
+        0.04125
+      ],
+      "conversation_cluster_bootstrap_95": [
+        -0.09916666666666667,
+        0.0008333333333333332
+      ],
+      "conversation_clusters": 3
+    },
+    "no_memory": {
+      "mean": 0.6147222222222222,
+      "question_bootstrap_95": [
+        0.5172222222222221,
+        0.7125
+      ],
+      "conversation_cluster_bootstrap_95": [
+        0.5408333333333334,
+        0.67
+      ],
+      "conversation_clusters": 3
+    }
+  },
+  "metric": "mean criteria within question, then mean questions; event_ordering uses rubric score",
+  "uncertainty": "fixed-question bootstrap plus paired conversation clusters; three-cluster pilot is exploratory",
+  "provider_usage_and_cost": "not independently verified by this offline importer",
+  "judges_sha256": "51e97c5fa4c9ce56e44b8090986a027343801780ddf0f5222519688966755a48",
+  "responses_sha256": "d99968729c04bbb8ecc64cb74a3bccbddf4eec0c1a0743f797c97a62c452b6ee",
+  "captured_at": "2026-11-02T21:38:03.529496+00:00",
+  "protocol": "docs/eval/2026-11-02-beam-live-preregistration.md",
+  "dataset_revision": "b2da22eac88bb0874c64665f13457eb99835774a",
+  "conversation_ids": [
+    "6",
+    "1",
+    "13"
+  ],
+  "questions": 60,
+  "rubric_criteria": 169,
+  "reader_requests": 240,
+  "judge_requests": 676,
+  "reader_settings": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 16384,
+    "thinking": "enabled",
+    "reasoning_effort": "high",
+    "retry_max_output_tokens": 32768
+  },
+  "judge_settings": {
+    "model": "deepseek-v4-pro",
+    "max_output_tokens": 8192,
+    "thinking": "enabled",
+    "reasoning_effort": "high",
+    "retry_max_output_tokens": 16384
+  },
+  "native_profile": "engine-direct CLI provenance, heuristic enrichment, default Linear; bypasses daemon/hook capture, redaction and daemon dedup",
+  "code_commit": "1694a389f1383b6a031005f7f4a5137a279b3359",
+  "code_dirty": true,
+  "retrieval_binary_sha256": "6ac80d7ce5ed2134c955b47e408270d4613a79d060699310e85104deef566921",
+  "mean_context_proxy_tokens": {
+    "rusty_brain": 7850.12,
+    "bm25": 7987.67,
+    "full_context": 118724.0,
+    "no_memory": 0.0
+  },
+  "provider_usage_by_arm": {
+    "rusty_brain": {
+      "responses": 60,
+      "mean_reader_prompt_tokens": 8729.15,
+      "mean_reader_completion_tokens_including_thinking": 1352.5,
+      "reader_cost_usd_upper_bound": 0.254535
+    },
+    "bm25": {
+      "responses": 60,
+      "mean_reader_prompt_tokens": 8896.75,
+      "mean_reader_completion_tokens_including_thinking": 1308.45,
+      "reader_cost_usd_upper_bound": 0.254377
+    },
+    "full_context": {
+      "responses": 60,
+      "mean_reader_prompt_tokens": 131634.0,
+      "mean_reader_completion_tokens_including_thinking": 1814.5,
+      "reader_cost_usd_upper_bound": 2.50008
+    },
+    "no_memory": {
+      "responses": 60,
+      "mean_reader_prompt_tokens": 120.33,
+      "mean_reader_completion_tokens_including_thinking": 95.68,
+      "reader_cost_usd_upper_bound": 0.009085
+    }
+  },
+  "quality_job_length_retries": 0,
+  "completed_inference_receipts_including_active_canary": 917,
+  "unresolved_pilot_attempts": 0,
+  "cost_accounting": {
+    "overall_ceiling_usd": 25,
+    "pilot_ceiling_usd": 24.9,
+    "active_inference_peak_cost_usd_upper_bound": 5.680138,
+    "earlier_transport_cost_or_reservations_usd_upper_bound": 0.039096,
+    "total_cost_or_reservations_usd_upper_bound": 5.719234,
+    "judge_cost_usd_upper_bound": 2.662028,
+    "invoice_verified": false,
+    "method": "peak token prices; ignores DeepSeek cache and off-peak discounts; includes thinking; retains rejected Anthropic request reservations"
+  },
+  "source_artifact_sha256": {
+    ".cache/beam/deepseek-pilot-20261102.report.json": "f1d0e78d84506e08813bf416605abf7646a7c087b5fc287abdd43e134b20fdea",
+    ".cache/beam/plan-deepseek-pilot-20261102/plan.json": "0d84524281b0109eff5a9cc59afe607734f0c4ebec1da685bbbddd357cbeb746",
+    ".cache/beam/plan-deepseek-pilot-20261102/reader-jobs.jsonl": "ba257c20fa41128664be389c3fca93c1bbe22d02cc3cc42cbf88dca433c72b9d",
+    ".cache/beam/plan-deepseek-pilot-20261102/reader-responses.jsonl": "3c97d72ec5ef1262cb1b97eaf6a3da21aad31865f3c39d0f8db0d014be5b2206",
+    ".cache/beam/judges-deepseek-pilot-20261102/judges.json": "51e97c5fa4c9ce56e44b8090986a027343801780ddf0f5222519688966755a48",
+    ".cache/beam/judges-deepseek-pilot-20261102/judge-jobs.jsonl": "a01d12e7a9aecb57eb722ff539d48b4c813b3960d73e0ddbaf90a15ddb7c0f64",
+    ".cache/beam/judges-deepseek-pilot-20261102/judge-responses.jsonl": "d99968729c04bbb8ecc64cb74a3bccbddf4eec0c1a0743f797c97a62c452b6ee",
+    ".cache/beam/live-ledger-deepseek-20261102/budget.json": "800bb36eb84f2dc0b327cc992ddc0dbf306e3213273c0acb85e0a9fcd4d505c0",
+    ".cache/beam/frozen-source-20261102/beam-live.py": "9480cee0a2de362040d5d2c135697247b4c935ae3f25babde25afa0921a0d902",
+    ".cache/beam/frozen-source-20261102/beam-eval.py": "edfa2eaaa098a2746748fd0715b1515f7baf04ac26f12f4c0ebb5adecf3de6b9"
+  },
+  "free_disk_GiB_after": 71.33,
+  "limits": [
+    "three conversations, six questions per ability; exploratory pilot",
+    "same-vendor Flash reader and Pro judge; differs from article models/settings",
+    "native engine transcript adapter bypasses daemon/hook capture and daemon redaction/dedup",
+    "mutable provider aliases; backend weights not independently pinned",
+    "local dirty checkout and local hash-linked receipts; no hosted acceptance",
+    "paired intervals include zero versus BM25 and full context; no established superiority or equivalence"
+  ]
+}

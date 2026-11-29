@@ -26,12 +26,17 @@ name = "external-bench"
 path = "src/bin/external-bench.rs"
 required-features = ["record-local"]
 
+[[bin]]
+name = "beam-bench"
+path = "src/bin/beam-bench.rs"
+
 [dependencies]
 rb-engine = { path = "../rb-engine" }
 rb-store = { path = "../rb-store" }
 rb-search = { path = "../rb-search" }
 rb-embed = { path = "../rb-embed" }
 rb-types = { path = "../rb-types" }
+rb-tokens = { path = "../rb-tokens" }
 rb-daemon = { path = "../rb-daemon" }
 rb-proto = { path = "../rb-proto" }
 rb-mcp = { path = "../rb-mcp" }
