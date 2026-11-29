@@ -23,6 +23,24 @@ pub struct AutoStart {
     pub db: PathBuf,
 }
 
+/// Most hashed anchors requested for an injection-time check. Matches the
+/// daemon's own listing cap.
+const HASHED_ANCHOR_FETCH_LIMIT: usize = 5_000;
+
+/// Outcome of an idempotent capture ([`DaemonClient::remember_anchored_keyed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyedCapture {
+    /// Stored now, or replayed from an identical earlier attempt; either way
+    /// this is the id of the one stored memory.
+    Stored(MemoryId),
+    /// An earlier attempt with the same request id but different content was
+    /// already stored. Nothing was written now. Carries the id of the memory
+    /// that earlier attempt stored, when the daemon reported it.
+    AlreadyCaptured(Option<MemoryId>),
+    /// Not stored (no daemon, timeout, or a daemon error). Safe to retry.
+    Failed,
+}
+
 /// A connected, fail-open daemon client. Holds the live `rb_proto::Client` and a
 /// per-call timeout. All methods return `Option`, never `Result`.
 pub struct DaemonClient {
@@ -136,6 +154,84 @@ impl DaemonClient {
         supersedes: Option<MemoryId>,
         evidence: Option<rb_types::CaptureEvidence>,
     ) -> Option<MemoryId> {
+        self.remember_anchored_result(
+            content,
+            context,
+            memory_type,
+            importance,
+            tags,
+            confidence,
+            anchors,
+            supersedes,
+            evidence,
+        )
+        .await
+        .ok()
+    }
+
+    /// [`Self::remember_anchored`] made idempotent with a request id
+    /// (openspec `idempotent-writes`): every attempt to store the same
+    /// capture sends the same id, so a retry after a lost response cannot
+    /// store a second copy. Still fail-open. A daemon that does not advertise
+    /// request-id support is sent a plain write, exactly as before.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_anchored_keyed(
+        &mut self,
+        request_id: String,
+        content: String,
+        context: Option<String>,
+        memory_type: MemoryType,
+        importance: u8,
+        tags: Vec<String>,
+        confidence: Option<f32>,
+        anchors: Vec<rb_types::MemoryAnchor>,
+        supersedes: Option<MemoryId>,
+        evidence: Option<rb_types::CaptureEvidence>,
+    ) -> KeyedCapture {
+        // A malformed id (never expected from a derived one) degrades to a
+        // plain write instead of losing the capture.
+        if let Err(e) = self.client.set_next_request_id(request_id) {
+            tracing::debug!(error = %e, "request id rejected locally; storing without one");
+        }
+        match self
+            .remember_anchored_result(
+                content,
+                context,
+                memory_type,
+                importance,
+                tags,
+                confidence,
+                anchors,
+                supersedes,
+                evidence,
+            )
+            .await
+        {
+            Ok(id) => KeyedCapture::Stored(id),
+            // The id is taken by an earlier attempt whose content differed
+            // (the fold changed between retries). The first capture stands.
+            Err(Some(rb_types::Error::RequestIdReused { memory_id, .. })) => {
+                KeyedCapture::AlreadyCaptured(memory_id)
+            }
+            Err(_) => KeyedCapture::Failed,
+        }
+    }
+
+    /// Shared body: `Err(Some(e))` is a daemon/transport error, `Err(None)` a
+    /// timeout.
+    #[allow(clippy::too_many_arguments)]
+    async fn remember_anchored_result(
+        &mut self,
+        content: String,
+        context: Option<String>,
+        memory_type: MemoryType,
+        importance: u8,
+        tags: Vec<String>,
+        confidence: Option<f32>,
+        anchors: Vec<rb_types::MemoryAnchor>,
+        supersedes: Option<MemoryId>,
+        evidence: Option<rb_types::CaptureEvidence>,
+    ) -> Result<MemoryId, Option<rb_types::Error>> {
         let anchors = if anchors.is_empty() || self.client.supports_anchors() {
             anchors
         } else {
@@ -159,9 +255,66 @@ impl DaemonClient {
             evidence,
         );
         match tokio::time::timeout(self.timeout, fut).await {
-            Ok(Ok(id)) => Some(id),
+            Ok(Ok(id)) => Ok(id),
+            Ok(Err(e)) => Err(Some(e)),
+            Err(_) => Err(None),
+        }
+    }
+
+    /// Whether the connected daemon stores anchor hashes and accepts anchor
+    /// observations.
+    #[must_use]
+    pub fn supports_anchor_hashes(&self) -> bool {
+        self.client.supports_anchor_hashes()
+    }
+
+    /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
+    /// injection-time check, waiting at most `wait` (and never longer than
+    /// the client's own timeout). `None` means "no answer": a failure, a
+    /// timeout, or a list that may be incomplete. After a timeout the
+    /// connection may still carry the late reply, so the caller must not
+    /// send another request that expects one.
+    pub async fn hashed_anchors_for(
+        &mut self,
+        memory_ids: Vec<MemoryId>,
+        wait: Duration,
+    ) -> Option<Vec<rb_types::HashedAnchor>> {
+        if memory_ids.is_empty() || !self.client.supports_anchor_hashes() {
+            return Some(Vec::new());
+        }
+        // Ask for every anchor of these memories. A reply that fills the
+        // limit may have been cut off, and a partial anchor set must never be
+        // mistaken for a complete one (an unseen anchor could have drifted),
+        // so it is treated as "no answer".
+        let fut = self
+            .client
+            .hashed_anchors_for(HASHED_ANCHOR_FETCH_LIMIT, memory_ids);
+        match tokio::time::timeout(self.timeout.min(wait), fut).await {
+            Ok(Ok(anchors)) if anchors.len() < HASHED_ANCHOR_FETCH_LIMIT => Some(anchors),
+            Ok(Ok(_)) => {
+                tracing::debug!("hashed anchor list may be truncated; skipping the check");
+                None
+            }
             Ok(Err(_)) | Err(_) => None,
         }
+    }
+
+    /// Send anchor observations WITHOUT waiting for the daemon's reply, so
+    /// the caller is not delayed. Best-effort: any failure is ignored. This
+    /// must be the LAST use of the client; the connection cannot carry
+    /// another request afterwards.
+    pub async fn report_anchor_observations_no_reply(
+        &mut self,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+    ) {
+        if observations.is_empty() {
+            return;
+        }
+        let fut = self
+            .client
+            .report_anchor_observations_no_reply(observations, state);
+        let _ = tokio::time::timeout(self.timeout, fut).await;
     }
 
     /// Best-effort reversible archive. Returns `None` on any error/timeout.
@@ -255,6 +408,120 @@ fn spawn_daemon(self_exe: &Path, socket: &Path, db: &Path) -> std::io::Result<()
         cmd.process_group(0);
     }
     cmd.spawn().map(|_child| ())
+}
+
+/// Launch the background anchor verification pass (openspec `anchor-drift`):
+/// `<self_exe> --namespace <ns> anchors verify`, run in the project
+/// directory as a DETACHED process. Returns as soon as the process is
+/// spawned; the caller never waits for it and its failure cannot affect the
+/// session. The pass limits its own run time and refuses to overlap another
+/// pass for the same namespace, so starting one per session is safe.
+///
+/// The environment is rebuilt like the daemon auto-start's, plus `PATH`: the
+/// pass asks git for the worktree root and state.
+pub fn spawn_anchor_verify(
+    self_exe: &Path,
+    socket: &Path,
+    db: Option<&Path>,
+    cwd: &Path,
+    namespace: &Namespace,
+) -> std::io::Result<()> {
+    let mut cmd = Command::new(self_exe);
+    cmd.arg("--namespace")
+        .arg(namespace.as_db_string())
+        .args(["anchors", "verify"]);
+    cmd.current_dir(cwd);
+    cmd.env_clear();
+    cmd.env(SOCKET_ENV, socket);
+    if let Some(db) = db {
+        cmd.env(DB_ENV, db);
+    }
+    for key in spawn_forward_env().chain(["PATH"]) {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    cmd.spawn().map(|_child| ())
+}
+
+#[cfg(all(test, unix))]
+mod anchor_verify_spawn_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_pass_is_launched_detached_and_the_caller_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let record = dir.path().join("record");
+        // A stand-in binary that records how it was started, then lingers
+        // far longer than the caller may wait.
+        let exe = dir.path().join("fake-rusty-brain");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s' \"$*\" \"$(pwd -P)\" \"$RUSTY_BRAIN_SOCKET\" > '{}'\nsleep 30\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = Instant::now();
+        spawn_anchor_verify(
+            &exe,
+            Path::new("/tmp/rb-test.sock"),
+            None,
+            &project,
+            &Namespace::Project("spawned".into()),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the caller returns without waiting for the pass"
+        );
+
+        let mut recorded = String::new();
+        for _ in 0..200 {
+            recorded = std::fs::read_to_string(&record).unwrap_or_default();
+            if recorded.matches('|').count() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let parts: Vec<&str> = recorded.split('|').collect();
+        assert_eq!(parts[0], "--namespace project:spawned anchors verify");
+        assert_eq!(
+            Path::new(parts[1]),
+            project.canonicalize().unwrap(),
+            "the pass runs in the project directory"
+        );
+        assert_eq!(parts[2], "/tmp/rb-test.sock");
+    }
+
+    #[test]
+    fn a_missing_binary_is_an_error_the_caller_can_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(spawn_anchor_verify(
+            &dir.path().join("absent"),
+            Path::new("/tmp/rb-test.sock"),
+            None,
+            dir.path(),
+            &Namespace::Global,
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]

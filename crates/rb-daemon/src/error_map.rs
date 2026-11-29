@@ -22,6 +22,9 @@ pub(crate) fn error_to_response(err: Error) -> Response {
         // Client-safe: "your plan is stale, re-run review" is caller
         // guidance, and the distinct kind lets clients classify it.
         Error::StalePlan(_) => ("stale_plan", err.to_string()),
+        // Client-safe: tells a retrying caller its request id is taken by a
+        // write with different arguments; carries only the id it sent.
+        Error::RequestIdReused { .. } => ("request_id_reused", err.to_string()),
 
         // Internal: log the real detail, send a generic message to the client.
         Error::Storage(_) => {
@@ -67,6 +70,29 @@ mod tests {
     use super::*;
     use rb_proto::Response;
     use rb_types::{Error, MemoryId};
+
+    #[test]
+    fn request_id_reused_is_client_safe_and_names_the_first_memory() {
+        let id = MemoryId::new();
+        let resp = error_to_response(Error::RequestIdReused {
+            request_id: "sess-42:end".into(),
+            memory_id: Some(id.clone()),
+        });
+        match resp {
+            Response::Error { kind, message } => {
+                assert_eq!(kind, "request_id_reused");
+                // Passed through verbatim (not the "internal error" sentinel):
+                // the client parses the first memory's id out of it.
+                assert_eq!(
+                    message,
+                    format!(
+                        "request id reused with different arguments: sess-42:end (first stored as {id})"
+                    )
+                );
+            }
+            other => panic!("expected Response::Error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn maps_each_error_to_stable_kind() {

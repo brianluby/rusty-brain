@@ -30,6 +30,9 @@ use crate::{SharedEmbedder, StoreHandle};
 
 /// Maximum number of results returned per Recall or List request.
 const MAX_LIMIT: usize = 1000;
+/// Most hashed anchors handed to one verification pass. A pass is
+/// time-limited client-side, so this only bounds the reply frame.
+const MAX_HASHED_ANCHORS: usize = 5000;
 /// Maximum graph traversal depth per Graph request.
 const MAX_DEPTH: u8 = 8;
 /// Default re-embed batch size when a `Reembed` request omits a limit. Bounded
@@ -1013,6 +1016,8 @@ fn is_admin_op(req: &Request) -> bool {
         // namespace-scoped — the Forget APPLY precedent, not the hard purge.
         Request::Remember { .. }
         | Request::HasHistoricalDuplicate { .. }
+        | Request::HashedAnchors { .. }
+        | Request::ReportAnchorObservations { .. }
         | Request::Recall { .. }
         | Request::Get { .. }
         | Request::List { .. }
@@ -1060,43 +1065,11 @@ struct GitRepoState(Option<std::path::PathBuf>);
 
 impl rb_engine::RepoStateProvider for GitRepoState {
     fn snapshot(&self) -> Option<rb_types::RepoSnapshot> {
-        git_repo_snapshot(self.0.as_deref()?)
+        rb_config::anchor_verify::repo_snapshot(
+            self.0.as_deref()?,
+            std::time::Duration::from_secs(2),
+        )
     }
-}
-
-/// Read HEAD and tracked changes in one successful, bounded git invocation.
-/// Missing/unborn repositories and failed probes remain unknown, never dirty.
-fn git_repo_snapshot(cwd: &std::path::Path) -> Option<rb_types::RepoSnapshot> {
-    let status = rb_config::run_git_bounded(
-        cwd,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--no-ahead-behind",
-            "--untracked-files=no",
-            "--ignore-submodules=untracked",
-        ],
-        std::time::Duration::from_secs(2),
-    )?;
-    let mut head = None;
-    let mut clean_worktree = true;
-    // Only the OID needs UTF-8; tracked paths may contain arbitrary bytes.
-    for line in status.split(|&byte| byte == b'\n') {
-        if let Some(oid) = line.strip_prefix(b"# branch.oid ") {
-            head = std::str::from_utf8(oid).ok();
-        } else if !line.is_empty() && !line.starts_with(b"# ") {
-            clean_worktree = false;
-        }
-    }
-    let head = head?;
-    if head.is_empty() || !head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(rb_types::RepoSnapshot {
-        head: Some(head.to_string()),
-        clean_worktree,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,6 +1141,8 @@ async fn handle_connection(
             rb_proto::CAP_ANCHORS.to_string(),
             CAP_HUMAN_CURATION.to_string(),
             rb_proto::CAP_LEGACY_QUARANTINE.to_string(),
+            rb_proto::CAP_REQUEST_IDS.to_string(),
+            rb_proto::CAP_ANCHOR_HASHES.to_string(),
         ],
     };
     write_frame(&mut framed, &ack).await?;
@@ -1925,7 +1900,43 @@ where
             evidence,
             human_curated,
             allow_curated_supersede,
+            request_id,
         } => {
+            // Idempotent writes (openspec `idempotent-writes`): validate the
+            // id and digest every caller-supplied field BEFORE anything is
+            // moved, so a repeat can be told apart from a reuse with
+            // different arguments. The digest covers the wire request with
+            // the id itself removed.
+            let request_key = match request_id {
+                None => None,
+                Some(request_id) => {
+                    let args = Request::Remember {
+                        legacy_unknown,
+                        content: content.clone(),
+                        context: context.clone(),
+                        memory_type,
+                        importance,
+                        keywords: keywords.clone(),
+                        tags: tags.clone(),
+                        related_files: related_files.clone(),
+                        confidence,
+                        supersedes: supersedes.clone(),
+                        anchors: anchors.clone(),
+                        evidence: evidence.clone(),
+                        human_curated,
+                        allow_curated_supersede,
+                        request_id: None,
+                    };
+                    let canonical = match serde_json::to_vec(&args) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return error_to_response(Error::Serialization(e.to_string())),
+                    };
+                    match rb_types::RequestKey::new(request_id, &canonical) {
+                        Ok(key) => Some(key),
+                        Err(e) => return error_to_response(e),
+                    }
+                }
+            };
             // Trust-class ladder (Vikunja #63): NO caller states a class on
             // the wire — only evidence. The daemon derives the class
             // server-side against the kernel-verified channel; an
@@ -1968,22 +1979,49 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
-            let remembered = match supersedes {
-                Some(old) => {
+            let keyed_request_id = request_key.as_ref().map(|key| key.id.clone());
+            let remembered = match (request_key, supersedes) {
+                (Some(key), supersedes) => {
                     engine
-                        .remember_superseding(input, old, allow_curated_supersede)
+                        .remember_keyed(
+                            input,
+                            supersedes.map(|old| (old, allow_curated_supersede)),
+                            key,
+                        )
                         .await
                 }
-                None => engine.remember(input).await,
+                (None, Some(old)) => engine
+                    .remember_superseding(input, old, allow_curated_supersede)
+                    .await
+                    .map(|id| (id, false)),
+                (None, None) => engine.remember(input).await.map(|id| (id, false)),
             };
             match remembered {
-                Ok(mut id) => {
+                // A replay wrote nothing: it returns the first request's
+                // memory id and skips the post-write hook dedup.
+                Ok((id, true)) => Response::Remembered { id, replay: true },
+                Ok((mut id, false)) => {
                     // Automatic hook dedup remains separately guarded in the
                     // transactional store seam.
                     if provenance.origin_source.as_deref() == Some("hook") {
+                        let written = id.clone();
                         id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
+                        // The collapse kept an older memory and archived the
+                        // one this request wrote. The ledger must name the
+                        // survivor, so a retry returns the same id as this
+                        // response and never an archived row.
+                        if id != written {
+                            if let Some(request_id) = keyed_request_id {
+                                if let Err(e) = job_store
+                                    .repoint_request(namespace.clone(), request_id, id.clone())
+                                    .await
+                                {
+                                    tracing::warn!(error = %e, "request ledger repoint failed");
+                                }
+                            }
+                        }
                     }
-                    Response::Remembered { id }
+                    Response::Remembered { id, replay: false }
                 }
                 Err(e) => error_to_response(e),
             }
@@ -2021,6 +2059,45 @@ where
             }
             Err(e) => error_to_response(e),
         },
+        // Anchor drift (openspec `anchor-drift`): clients hash and verify;
+        // the daemon only lists hashed anchors and stores what is reported.
+        // Both are scoped to the connection namespace.
+        Request::HashedAnchors {
+            limit,
+            offset,
+            memory_ids,
+        } => {
+            match job_store
+                .hashed_anchors(
+                    namespace.clone(),
+                    limit.min(MAX_HASHED_ANCHORS),
+                    offset,
+                    memory_ids,
+                )
+                .await
+            {
+                Ok(anchors) => Response::HashedAnchors { anchors },
+                Err(error) => error_to_response(error),
+            }
+        }
+        Request::ReportAnchorObservations {
+            observations,
+            state,
+        } => {
+            if observations.len() > rb_types::ANCHOR_OBSERVATION_BATCH_MAX {
+                return error_to_response(Error::InvalidArgument(format!(
+                    "at most {} anchor observations per report",
+                    rb_types::ANCHOR_OBSERVATION_BATCH_MAX
+                )));
+            }
+            match job_store
+                .record_anchor_observations(namespace.clone(), observations, state)
+                .await
+            {
+                Ok(recorded) => Response::AnchorObservationsRecorded { recorded },
+                Err(error) => error_to_response(error),
+            }
+        }
         Request::HasHistoricalDuplicate { content } => {
             match job_store
                 .has_historical_duplicate(namespace.clone(), content)

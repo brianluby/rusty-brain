@@ -641,6 +641,8 @@ fn load_history_anchors(
                 .transpose()
         };
         anchors.push(rb_types::MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind,
             value,
             start_line: line(2)?,
@@ -810,6 +812,8 @@ mod tests {
         target.tags = vec!["decision".to_string()];
         target.related_files = vec!["src/storage.rs".to_string()];
         target.anchors = vec![MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: AnchorKind::File,
             value: "src/storage.rs".to_string(),
             start_line: Some(12),
@@ -959,6 +963,8 @@ mod tests {
         assert_eq!(
             evidence.anchors,
             vec![MemoryAnchor {
+                file_hash: None,
+                range_hash: None,
                 kind: AnchorKind::File,
                 value: "src/storage.rs".to_string(),
                 start_line: Some(12),

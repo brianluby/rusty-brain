@@ -254,6 +254,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             let memory_type = parse_type(args, "type")?.unwrap_or(MemoryType::Insight);
             let importance = opt_importance(args, "importance")?.unwrap_or(5);
             Ok(Request::Remember {
+                request_id: None,
                 legacy_unknown: None,
                 content,
                 context: opt_string(args, "context")?,
@@ -535,9 +536,19 @@ pub(crate) fn context_to_content(context: &ProjectContext, notice: Option<&str>)
 
 pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
     match resp {
-        Response::Remembered { id } => ToolContent::json(json!({ "id": id.to_string() }), false),
+        Response::Remembered { id, .. } => {
+            ToolContent::json(json!({ "id": id.to_string() }), false)
+        }
         Response::HistoricalDuplicate { found } => {
             ToolContent::json(json!({ "found": found }), false)
+        }
+        // Anchor verification is a hook/CLI client pass, never an MCP tool;
+        // these only render if a raw caller sends the requests.
+        Response::HashedAnchors { anchors } => {
+            ToolContent::json(json!({ "anchors": anchors }), false)
+        }
+        Response::AnchorObservationsRecorded { recorded } => {
+            ToolContent::json(json!({ "recorded": recorded }), false)
         }
         // W3.3: recall renders as compact markdown (one line per hit) for the
         // model; the full results ride structuredContent. W1.3 empty state +
@@ -1194,6 +1205,8 @@ mod tests {
                                 origin_channel: Some(rb_types::WriteChannel::Cli),
                                 session_id: Some("session-history".to_string()),
                                 anchors: vec![rb_types::MemoryAnchor {
+                                    file_hash: None,
+                                    range_hash: None,
                                     kind: rb_types::AnchorKind::File,
                                     value: "src/storage.rs".to_string(),
                                     start_line: Some(12),
@@ -1582,8 +1595,31 @@ mod tests {
         use rb_proto::Response;
         let now = Utc::now();
         let id = MemoryId::new();
-        let remembered = response_to_content(Response::Remembered { id: id.clone() }, now);
+        let remembered = response_to_content(
+            Response::Remembered {
+                replay: false,
+                id: id.clone(),
+            },
+            now,
+        );
         assert_eq!(remembered.structured["id"], id.to_string());
+
+        // The anchor-verification replies are never produced by an MCP tool,
+        // but a raw caller still gets structured JSON, not a panic.
+        let listed = response_to_content(
+            Response::HashedAnchors {
+                anchors: vec![rb_types::HashedAnchor {
+                    memory_id: id.clone(),
+                    anchor: rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, "a.rs")
+                        .unwrap(),
+                }],
+            },
+            now,
+        );
+        assert_eq!(listed.structured["anchors"][0]["memory_id"], id.to_string());
+        let recorded =
+            response_to_content(Response::AnchorObservationsRecorded { recorded: 3 }, now);
+        assert_eq!(recorded.structured["recorded"], 3);
 
         let recalled = response_to_content(
             Response::Recalled {

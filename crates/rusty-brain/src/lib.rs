@@ -4,6 +4,7 @@
 //! args and dispatches through the modules below.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod anchors;
 pub mod cli;
 pub mod client;
 pub mod doctor;

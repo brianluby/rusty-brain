@@ -1,0 +1,161 @@
+# Design
+
+## Context
+
+See proposal.md for motivation. The current state that shapes the approach:
+
+- **Anchors** (`crates/rb-types/src/anchor.rs`, migration `009_memory_anchors.sql`): a memory has zero or more anchors of kind file (path, optional 1-based line range), commit or symbol. No content hash is stored.
+- **Staleness** (`crates/rb-types/src/staleness.rs`, `crates/rb-engine/src/repo_state.rs`): a memory with a commit anchor is stale unless every commit anchor equals HEAD and the worktree is clean. The engine gets HEAD through a `RepoStateProvider` wired by the daemon over its own working directory; the engine itself is repo-agnostic.
+- **Review queue** (`crates/rb-types/src/review.rs`, migration `010_review_state.sql`): reasons are contradiction, near-duplicate, low-confidence and stale-never-recalled. Actions are keep, merge, archive, demote and snooze. Items are keyed by reason plus sorted member ids.
+- **Links** (`crates/rb-types/src/link_type.rs`): extends, contradicts, implements, references, supersedes, enforced by a SQL CHECK constraint. Graph proximity is one of the three recall channels.
+- **Namespaces**: a connection is bound to one namespace at handshake, and a memory in another namespace is `NotFound` to that engine.
+- **Wire compatibility**: every field added since the first contract has been optional with `serde(default, skip_serializing_if)`, new request variants are additive, and fields an old daemon would silently drop are gated by a capability flag (`CAP_ANCHORS` precedent). `CONTRACT_VERSION` has not been bumped for additive changes.
+- **Hooks** (`crates/rb-hooks/src/capture.rs`): `session_start`, `user_prompt_submit`, `post_tool_use` and `session_end` exist; per-session state lives in a local scratch file that is preserved when the SessionEnd write is degraded; the summary is already auto-anchored to touched files.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Each of the five capabilities can be built, shipped and reverted on its own.
+- No `CONTRACT_VERSION` bump and no backfill of existing rows.
+- The daemon stays unable to read project files; namespace isolation in the daemon is unchanged.
+- Recall ranking on the golden and held-out eval sets does not move.
+
+**Non-Goals:**
+
+- Hashing or backfilling the file anchors of existing memories. A hash asserts "this memory was true of this content", which nobody verified for old rows.
+- Exposing request ids, choice keys or anchor verification in the default MCP toolset. The token budget for the default tools stays as it is.
+- Symbol-level or AST-level anchoring.
+- Conflict listing across project namespaces or across users. That belongs to team mode.
+- Tasks, steps or resumable work logs.
+
+## Decisions
+
+### D1. Clients hash and verify; the daemon only stores and compares
+
+Hashes are computed in the hooks and CLI, which run in the project directory. Verification is a client pass that reads the namespace's hashed anchors, checks the working tree, and sends observations in one new additive request. The daemon persists the latest observation per anchor.
+
+- **Why**: the daemon is one process serving several namespaces and cannot map a repo-relative path to a checkout. Its `RepoStateProvider` covers only its own working directory.
+- **Alternative — extend `RepoStateProvider` to hash files**: rejected. It would make the daemon read project files and would only work for the one repo the daemon was started in.
+
+### D2. SHA-256 of file bytes, not git blob ids
+
+- **Why**: works for uncommitted and untracked files and outside git, and needs no `git` subprocess in the hook's time budget.
+- **Alternative — git blob id**: cheaper when the index is warm, but wrong for a dirty worktree, which is the normal state at SessionEnd.
+- Files over 5 MB are anchored unhashed.
+
+### D3. Ranged anchors survive unrelated edits by a verbatim-text check
+
+A ranged anchor stores the file hash and a hash of the range text. Verification reports `unchanged` if the file hash matches, or if the range text still appears verbatim anywhere in the file (the client holds the file, so it compares by hashing candidate windows of the same line count).
+
+- **Why**: line numbers shift on almost every edit; a pure range hash would flag constantly, and a pure file hash would make the range pointless.
+- **Alternative — store the range text**: rejected. It duplicates source into the memory store and widens the redaction surface.
+
+### D4. Observations are trusted only at the state they were taken
+
+Each observation carries the HEAD commit and worktree cleanliness at verification time. Recall uses observations only when they match the provider's current snapshot; otherwise it falls back to today's commit rule.
+
+- **Why**: without this, an "unchanged" observation from yesterday would suppress a real staleness signal today.
+- **Consequence**: when the daemon has no repo-state provider (engine-only callers, daemon started outside the repo), staleness behaves exactly as today. The review queue does not depend on the provider and works regardless.
+
+### D5. New review reasons are opt-in on the wire
+
+`anchor_changed` and `dependency_changed` are returned only when the review request sets an extended-reasons flag.
+
+- **Why**: an older client decoding an unknown `ReviewReason` variant would fail the whole response.
+- `rusty-brain review` sets the flag by default (decided 2026-11-28), so users see the new reasons without opting in. The flag exists only to protect older clients.
+- Queue priority: contradiction, anchor_changed, dependency_changed, near_duplicate, low_confidence, stale_never_recalled. The two new reasons point at specific evidence, so they outrank heuristics.
+
+### D6. Keep carries observations instead of a separate reaffirm action
+
+`ReviewAction::Keep` gains an optional list of anchor observations. For `anchor_changed` items the daemon requires them and re-stamps the hashes in the same transaction as the review-state write.
+
+- **Why**: one action name for "still true" across every reason, and the under-specified-frame safety default is preserved (a bare `keep` on a drift item is refused, not silently applied).
+- **Alternative — new `Reaffirm` action**: rejected as a second way to say keep.
+
+### D7. Dependency flags are computed, not stored, and do not cascade
+
+The sweep derives `dependency_changed` items from links plus the oplog and feedback log: a dependent is listed when a dependency has a supersede, archive or `wrong`-feedback event newer than the dependent's `reviewed_at` for that dependency. `keep` writes that timestamp into `review_state`.
+
+- **Why**: no new flag column to keep consistent, and the existing snooze and key machinery is reused.
+- **No cascade**: agentic-graphrag propagates a flag to dependents of a flagged decision. Here a flag alone never propagates; only an actual supersede, archive or wrong mark does. Session summaries will have many `derived_from` links, and transitive flagging would flood the queue.
+
+### D8. `derived_from` is a new link type, excluded from ranking
+
+- **Why not reuse `references`**: `references` feeds graph proximity and is produced by the similarity linker. Read-set links are provenance, not topical relatedness, and one summary may link to 50 memories; letting them into the graph channel would boost summaries for any query that hits something they read.
+- Requires a table-rebuild migration, because SQLite cannot alter a CHECK constraint.
+
+### D9. Choice-key uniqueness is a partial unique index
+
+A nullable `choice_key` column on `memories` with a unique index over `(namespace, choice_key)` restricted to active rows. A conflicting write fails inside the single writer and is mapped to `choice_key_conflict` with the holder's id.
+
+- **Why**: the single writer already serializes writes, and the index makes the invariant hold for every path including restore and namespace rename.
+- Supersede writes the replacement first today and archives the old row in a second transaction. With a key, both must happen in one transaction, or the replacement would collide with the still-active holder. This is the one place the existing supersede sequence changes.
+- Namespace rename must fail closed if it would merge two holders of the same key.
+
+### D10. Conflict listing is done by the client over two connections
+
+The CLI opens one connection bound to the project namespace and one bound to global, lists keyed holders from each, and compares.
+
+- **Why**: the daemon's isolation rule (a connection sees one namespace) stays intact, and no new cross-namespace read path is added.
+
+### D11. Read set lives in session scratch; linking is best-effort after the summary write
+
+`session_start` and `user_prompt_submit` append injected ids; `post_tool_use` appends ids parsed from rusty-brain tool results when the harness supplies them. `session_end` stores the summary, then issues link requests.
+
+- **Why**: reuses the scratch lifecycle, including preservation on a degraded write.
+- Harnesses that do not report tool results to hooks record injected ids only. That is acceptable: the read set is a lower bound.
+
+### D12. Request-id ledger keyed by namespace and id
+
+A ledger table maps `(namespace, request_id)` to the stored memory id and a SHA-256 digest of the canonicalized caller-supplied arguments. The ledger row is written in the same transaction as the memory. Rows older than 30 days are pruned by an existing maintenance job.
+
+- **Why a digest**: detects reuse with different arguments without storing a second copy of the content.
+- The SessionEnd id is derived from the harness session id, the capture kind and a per-session fold counter kept in the scratch file. The counter was added during implementation: a session can end, resume and end again, and without it the second, legitimately new summary would collide with the first id and be dropped as "already captured". The counter advances only when a fold is settled (stored, replayed, or rejected as reused), so retries of one fold still share an id.
+- Review follow-ups (2026-11-29):
+  - `request_id_reused` now carries the id of the memory the first request stored. The hook uses it to supersede a summary whose response was lost, instead of treating the changed retry as already captured: the earlier rule dropped whatever the session observed between the two attempts and left the next fold pointing at the wrong predecessor.
+  - A fold is settled only if the scratch is still at the generation that was folded, so a late response cannot clear observations recorded after another hook run settled the same fold.
+  - When hook duplicate suppression keeps an older memory, the ledger row is repointed at the survivor so a replay returns the id the first response returned.
+  - Lookup applies the 30-day cutoff itself, so an expired id is forgotten even when no prune has run.
+- A write-path prune runs inside each keyed write as well as in the maintenance jobs, because every job is opt-in and the ledger must stay bounded without them. When the retry's summary text differs, the daemon answers `request_id_reused`; the hook treats that as "already captured".
+
+### D13. Verify at injection, sweep in the background
+
+Two verification paths, decided 2026-11-28:
+
+- **At injection**: `session_start` and `user_prompt_submit` already hold the memories they are about to inject, with their anchors. The hook hashes only those files, capped at 100 ms, labels staleness in the injected text itself, and sends the observations without awaiting the reply.
+- **Background sweep**: `session_start` spawns a detached `rusty-brain anchors verify` for the namespace, longest-unverified anchors first (most recently recalled memories first among equals; the work list is paged, so its size is not capped), self-limited to 10 seconds and guarded by a per-namespace lock file.
+
+- **Why**: an observation counts only at the commit it was taken on (D4), so a start-of-session sweep goes out of date at the next commit. Checking at the moment of use keeps the label right on what the agent reads; the sweep exists to feed the review queue for memories that are not being surfaced.
+- **Alternatives — inline sweep with a 250 ms or 1–2 s budget**: rejected. The small budget covers too little on a large store, and the large one eats into the 5-second hook budget that the injection itself needs (`crates/rb-hooks/src/main.rs`).
+- The 100 ms cap was confirmed by measurement on 2026-11-28 (`injection_verification_timing_on_this_repository` in `crates/rb-hooks/src/drift.rs`): 45 hashed anchors over the 45 largest Rust files in this repository (2.9 MB), including the git call for the worktree root, took 22.0 ms at the median and 22.5 ms at the 95th percentile, in both release and debug builds. That set is heavier than a real injection (at most 15 memories), so the cap stands with about four times headroom.
+- Implementation notes (2026-11-28):
+  - The injection check is all-or-nothing. If it does not finish inside the budget the hook keeps the daemon's verdicts and reports nothing, rather than applying a partial result.
+  - Stable context entries carry no anchors, so at session start the hook fetches the hashed anchors of exactly the entries it is about to inject with one extra request (`HashedAnchors` restricted by memory id).
+  - The observations sent from the injection path carry no HEAD and no clean-worktree claim. The hook does not read the repository state at the moment it compares the files, and the daemon's snapshot from the earlier context reply could describe a different checkout. They feed the review queue; the background pass supplies the state-bound observations that recall staleness may trust.
+  - The background pass labels its observations with a repository state only when that state is the same before and after the scan.
+  - An injected entry whose label the check changed is left out of the delivery ledger, because its fingerprint encodes the daemon's verdict, not the label the host saw.
+  - The pass lock is an OS file lock held for the whole pass, so a crashed pass leaves nothing stale and two starters cannot both take over.
+  - The search for a moved line range is bounded at 64 MiB of hashing per anchor. Past that the anchor is reported changed.
+  - When every hashed anchor of an injected memory is read and unchanged, the hook removes a `[stale]` label the daemon's commit rule had set. A memory with an unreadable anchor keeps the daemon's verdict.
+  - The background pass is launched only when the hook reached a daemon that advertises anchor-hash support, so the pass is never what starts a daemon.
+  - The hard purge now deletes a memory's anchors and observations first. Before this change it deleted the memory row while anchor rows still referenced it.
+
+## Risks / Trade-offs
+
+- **Review-queue volume from `anchor_changed`** → hashed anchors exist only on memories captured after this ships, and D3 suppresses unrelated edits. The CLI shows the reason by default, so measure items per week on the dogfood store after it ships and tighten D3 if the volume is high.
+- **Hook latency from verification** → only injected memories are checked inline, under a 100 ms cap with fallback to the daemon's verdict; the full sweep is detached (D13).
+- **Detached sweep outlives or piles up across sessions** → 10-second self-limit and a per-namespace lock file that a stale holder cannot keep past the limit.
+- **A reaffirm can be rubber-stamped** → the reviewer identity and time are recorded, and the next change to the file flags the memory again.
+- **Client-reported observations can be wrong or forged** → clients are local and already trusted to write memories; an observation can restrict trust (flag) or restore it only through an explicit keep, never raise a trust class.
+- **`derived_from` links leak into ranking through an unfiltered graph query** → add a ranking-invariance test and run the golden and held-out replays as a gate.
+- **Link-type migration rebuilds `memory_links`** → run inside one transaction with a row-count check; the migration is checksummed and CI rebuilds a fresh database from SQL.
+- **Supersede becomes single-transaction for keyed memories** → keep the two-step path for unkeyed memories so existing behavior and its failure semantics are untouched.
+- **Old daemon silently drops new fields** → capability flags for anchor hashes, choice keys and request ids; clients omit the fields when the flag is absent.
+
+## Migration Plan
+
+1. Ship storage migrations and types first, each behind its capability flag, with no client sending the new fields.
+2. Ship `idempotent-writes` (smallest, independent), then `anchor-drift`, then `dependency-review` with `derived_from`, then `session-read-set`, then `choice-keys`.
+3. Rollback for any capability: stop advertising its capability flag. New columns and tables are additive and ignored by older code. The `derived_from` CHECK change is the exception: a downgrade must first delete `derived_from` rows.
+

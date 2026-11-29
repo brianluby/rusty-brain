@@ -1364,3 +1364,185 @@ fn historical_restore_dedup_crosses_list_limit_without_materializing_oversized_c
         "bounded restore must leave the daemon usable"
     );
 }
+
+#[test]
+fn remember_request_id_replays_and_rejects_reuse_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+
+    // The command exactly as the README documents it.
+    let documented = || {
+        cli(&exe, &socket, &db, dir.path(), "request-id")
+            .args([
+                "remember",
+                "Deploys go out on Tuesdays",
+                "--type",
+                "insight",
+            ])
+            .args(["--request-id", "deploy-day-2026-11", "--json"])
+            .output()
+            .expect("run remember")
+    };
+    let first = documented();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(first.get("replay").is_none(), "first use is not a replay");
+
+    let second = documented();
+    assert!(second.status.success());
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second["id"], first["id"], "the retry names the same memory");
+    assert_eq!(second["replay"], true);
+
+    let listed = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["list", "--json"])
+        .output()
+        .expect("run list");
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        listed.as_array().map(Vec::len),
+        Some(1),
+        "one memory stored"
+    );
+
+    let reused = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["remember", "Deploys go out on Fridays", "--type", "insight"])
+        .args(["--request-id", "deploy-day-2026-11"])
+        .output()
+        .expect("run remember");
+    assert!(!reused.status.success());
+    assert!(
+        String::from_utf8_lossy(&reused.stderr).contains("request id reused"),
+        "{}",
+        String::from_utf8_lossy(&reused.stderr)
+    );
+
+    let malformed = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["remember", "x", "--request-id", "has space"])
+        .output()
+        .expect("run remember");
+    assert!(
+        !malformed.status.success(),
+        "a malformed id is refused by the CLI"
+    );
+}
+
+#[test]
+fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/db.rs"), "fn open() {}\n").unwrap();
+    std::fs::write(project.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+    std::fs::write(project.join("src/gone.rs"), "fn gone() {}\n").unwrap();
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let run = |args: &[&str]| {
+        let out = cli(&exe, &socket, &db, dir.path(), "anchors")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .expect("run rusty-brain");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+
+    // Capture: the documented command, run from inside the project.
+    let stored = run(&[
+        "remember",
+        "The connection pool is opened in open()",
+        "--file",
+        "src/db.rs",
+        "--file",
+        "src/keep.rs",
+        "--file",
+        "src/gone.rs",
+        "--json",
+    ]);
+    let id = stored["id"].as_str().unwrap().to_string();
+    let got = run(&["get", &id, "--json"]);
+    let anchors = got["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 3);
+    assert_eq!(
+        anchors[0]["file_hash"].as_str().unwrap(),
+        rb_types::content_hash(b"fn open() {}\n"),
+        "the stored anchor carries the hash of the file at capture"
+    );
+
+    // Nothing changed yet.
+    let clean = run(&["anchors", "verify", "--json"]);
+    assert_eq!(clean["anchors"], 3);
+    assert_eq!(clean["unchanged"], 3);
+    assert_eq!(clean["changed"], 0);
+    assert_eq!(clean["recorded"], 3);
+    assert_eq!(clean["partial"], false);
+
+    // Edit one file, delete another.
+    std::fs::write(project.join("src/db.rs"), "fn open() { pool() }\n").unwrap();
+    std::fs::remove_file(project.join("src/gone.rs")).unwrap();
+    let drifted = run(&["anchors", "verify", "--json"]);
+    assert_eq!(drifted["unchanged"], 1);
+    assert_eq!(drifted["changed"], 1);
+    assert_eq!(drifted["missing"], 1);
+    assert_eq!(drifted["recorded"], 3);
+
+    // A zero time limit compares nothing and says the pass was partial.
+    let limited = run(&["anchors", "verify", "--time-limit-ms", "0", "--json"]);
+    assert_eq!(limited["verified"], 0);
+    assert_eq!(limited["partial"], true);
+
+    // While another pass holds the namespace lock, a second one does nothing.
+    let held = rusty_brain::anchors::PassLock::acquire(socket.parent().unwrap(), "project:anchors")
+        .unwrap()
+        .expect("this test holds the lock");
+    let blocked = run(&["anchors", "verify", "--json"]);
+    assert_eq!(blocked["already_running"], true);
+    assert_eq!(blocked["verified"], 0);
+    // Once the holder is gone the next pass runs; nothing has to be cleaned up.
+    drop(held);
+    let after = run(&["anchors", "verify", "--json"]);
+    assert_eq!(after["already_running"], false);
+    assert_eq!(after["verified"], 3);
+
+    // The work list is read page by page, so a namespace with more anchors
+    // than one page holds is still covered in full.
+    let paged = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client =
+                rb_proto::Client::connect(&socket, rb_types::Namespace::Project("anchors".into()))
+                    .await
+                    .unwrap();
+            rusty_brain::anchors::verify_namespace_paged(
+                &mut client,
+                &project,
+                socket.parent().unwrap(),
+                "project:anchors",
+                Duration::from_secs(10),
+                1,
+            )
+            .await
+            .unwrap()
+        });
+    assert_eq!(
+        (paged.anchors, paged.verified, paged.partial),
+        (3, 3, false)
+    );
+}

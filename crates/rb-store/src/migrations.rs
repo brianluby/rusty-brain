@@ -481,6 +481,50 @@ mod tests {
     }
 
     #[test]
+    fn request_ledger_and_anchor_hashes_migrate_a_populated_v15_database() {
+        let c = conn();
+        run_migrations_up_to(&c, 15).unwrap();
+        c.execute_batch(
+            "INSERT INTO memories (memory_id, namespace, created_at, updated_at, content,
+             summary, keywords, tags, memory_type, importance, confidence, embedding_model)
+             VALUES ('legacy','global',0,0,'original','s','[]','[]','insight',5,1.0,'');
+             INSERT INTO memory_anchors (memory_id, namespace, kind, path, start_line, end_line)
+             VALUES ('legacy','global','file','src/lib.rs',4,6);",
+        )
+        .unwrap();
+
+        run_migrations(&c).unwrap();
+        let legacy: (String, String, i64, i64, Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT m.content, a.path, a.start_line, a.end_line, a.file_hash, a.range_hash
+                 FROM memory_anchors a JOIN memories m USING (memory_id)
+                 WHERE m.memory_id = 'legacy' AND a.namespace = 'global'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            ("original".into(), "src/lib.rs".into(), 4, 6, None, None)
+        );
+        for table in ["remember_requests", "anchor_observations"] {
+            let count: i64 = c
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} must start empty on upgrade");
+        }
+    }
+
+    #[test]
     fn target_link_index_migrates_a_populated_prior_schema() {
         let c = conn();
         run_migrations_up_to(&c, 10).unwrap();

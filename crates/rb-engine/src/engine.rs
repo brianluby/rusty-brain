@@ -312,6 +312,48 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .await
     }
 
+    /// Idempotent remember (openspec `idempotent-writes`): store `input`
+    /// under `key`, optionally superseding `supersedes`. A repeat of the same
+    /// id with identical arguments returns the first memory's id with
+    /// `replay = true` and writes nothing; a repeat with different arguments
+    /// is `Error::RequestIdReused`. A rejected or failed write leaves the id
+    /// unused.
+    pub async fn remember_keyed(
+        &self,
+        input: RememberInput,
+        supersedes: Option<(MemoryId, bool)>,
+        key: rb_types::RequestKey,
+    ) -> rb_types::Result<(MemoryId, bool)> {
+        // Fast path: a known id is answered before any enrichment or
+        // embedding work. The store re-checks inside the write transaction,
+        // which is what makes two concurrent first uses safe.
+        if let Some(record) = self
+            .backend
+            .request_record(self.namespace.clone(), key.id.clone())
+            .await?
+        {
+            return Ok((record.replay(&key)?, true));
+        }
+        let (note, embedding) = self.compose_note(input).await?;
+        let id = note.id.clone();
+        let embedding_for_links = embedding.clone();
+        match self
+            .backend
+            .write_keyed(note, embedding, supersedes, key)
+            .await?
+        {
+            rb_types::KeyedWrite::Replay(original) => Ok((original, true)),
+            rb_types::KeyedWrite::Stored => {
+                if let Some(emb) = embedding_for_links {
+                    if let Err(e) = self.generate_links(&id, emb).await {
+                        tracing::warn!(error = %e, memory_id = %id, "link generation failed; continuing");
+                    }
+                }
+                Ok((id, false))
+            }
+        }
+    }
+
     async fn remember_inner(
         &self,
         input: RememberInput,
@@ -1740,10 +1782,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_backend_without_a_request_ledger_refuses_keyed_writes() {
+        // The mock backend keeps the trait defaults: no ledger. A keyed
+        // write must be refused, not stored as if it were idempotent.
+        let eng = engine();
+        let key = rb_types::RequestKey::new("r1".into(), b"args").unwrap();
+        let err = eng
+            .remember_keyed(input("keyed", 5), None, key)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, rb_types::Error::InvalidArgument(m) if m.contains("request ids")),
+            "expected the unsupported-backend refusal, got {err:?}"
+        );
+        assert!(eng
+            .list(&rb_types::RecallFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn remember_rejects_invalid_anchors_fail_closed() {
         let eng = engine();
         let mut bad = input("bad anchor", 5);
         bad.anchors = vec![rb_types::MemoryAnchor {
+            file_hash: None,
+            range_hash: None,
             kind: rb_types::AnchorKind::Commit,
             value: "abc".into(),
             start_line: Some(3), // lines are file-only

@@ -1,0 +1,430 @@
+//! `rusty-brain anchors verify`: the client verification pass (openspec
+//! `anchor-drift`).
+//!
+//! The pass asks the daemon for the namespace's hashed file anchors, compares
+//! each with the working tree, and reports what it found. It runs here, in
+//! the project, because the daemon never reads project files. It is safe to
+//! run from a hook in the background: it limits its own run time and never
+//! overlaps another pass for the same namespace.
+
+use anyhow::Context as _;
+use rb_config::anchor_verify;
+use rb_types::{AnchorObservation, AnchorStatus, HashedAnchor};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Default self-limit of one pass.
+pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Anchors requested from the daemon per page of the work list.
+const ANCHOR_PAGE: usize = 5_000;
+/// Observations sent per report request.
+const REPORT_BATCH: usize = 500;
+/// Time held back from the comparison loop so that what was compared can
+/// still be reported inside the limit.
+const REPORT_RESERVE: Duration = Duration::from_secs(1);
+/// Shortest time allowed for reporting as a whole. A pass that reaches the
+/// reporting step with less than this left before its limit gets this much,
+/// once, for every report request together; it never restarts per request.
+const REPORT_GRACE: Duration = Duration::from_secs(5);
+
+/// What one pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyReport {
+    /// Hashed anchors the daemon listed (every page of the work list, unless
+    /// the time limit stopped the listing, which sets `partial`).
+    pub anchors: usize,
+    /// Anchors compared with the working tree before the time limit.
+    pub verified: usize,
+    pub unchanged: usize,
+    pub changed: usize,
+    pub missing: usize,
+    /// Anchors whose file could not be read; nothing is reported for them.
+    pub unreadable: usize,
+    /// Stored anchors the daemon updated.
+    pub recorded: u64,
+    /// True when the time limit stopped the pass before every anchor was
+    /// compared. What was compared is still reported.
+    pub partial: bool,
+    /// True when another pass for this namespace was running, so this one
+    /// did nothing.
+    pub already_running: bool,
+}
+
+/// Holds the per-namespace pass lock for as long as it lives.
+///
+/// The lock is an OS advisory lock on a stable per-namespace file, not the
+/// existence of that file: the operating system releases it when the handle
+/// closes, including when the holder crashes, so there is no stale lock to
+/// detect and no window in which two starters can both take over. The file
+/// itself is never deleted.
+#[derive(Debug)]
+pub struct PassLock(#[allow(dead_code)] std::fs::File);
+
+impl PassLock {
+    /// Path of the lock file for `namespace` in `dir`.
+    pub fn path(dir: &Path, namespace: &str) -> PathBuf {
+        dir.join(format!(
+            "anchors-verify-{}.lock",
+            &rb_types::content_hash(namespace.as_bytes())[..16]
+        ))
+    }
+
+    /// Take the lock for `namespace` in `dir`, or `None` when a live pass
+    /// holds it.
+    pub fn acquire(dir: &Path, namespace: &str) -> std::io::Result<Option<PassLock>> {
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Self::path(dir, namespace))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(PassLock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// Compare `anchors` with the working tree under `root`, in the given order,
+/// until `expired` says the time is up. Returns the observations and the
+/// report counts; `partial` is set when anchors were left uncompared.
+pub fn verify_until(
+    anchors: &[HashedAnchor],
+    root: &Path,
+    mut expired: impl FnMut() -> bool,
+) -> (Vec<AnchorObservation>, VerifyReport) {
+    let mut report = VerifyReport {
+        anchors: anchors.len(),
+        ..Default::default()
+    };
+    let mut observations = Vec::new();
+    for hashed in anchors {
+        if expired() {
+            report.partial = true;
+            break;
+        }
+        report.verified += 1;
+        match anchor_verify::verify_anchor(root, &hashed.memory_id, &hashed.anchor) {
+            Some(observation) => {
+                match observation.status {
+                    AnchorStatus::Unchanged => report.unchanged += 1,
+                    AnchorStatus::Changed => report.changed += 1,
+                    AnchorStatus::Missing => report.missing += 1,
+                }
+                observations.push(observation);
+            }
+            None => report.unreadable += 1,
+        }
+    }
+    (observations, report)
+}
+
+/// Run one pass for the client's namespace against the project at `cwd`.
+///
+/// `time_limit` bounds the whole pass, not just the comparisons: listing the
+/// anchors and the git calls count against it, and the comparison loop stops
+/// early enough to leave room to report. A pass that runs out of time
+/// reports what it compared and says it was partial. The daemon lists the
+/// longest-unverified anchors first, so the next pass starts with what this
+/// one did not reach.
+pub async fn verify_namespace(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    lock_dir: &Path,
+    namespace: &str,
+    time_limit: Duration,
+) -> anyhow::Result<VerifyReport> {
+    verify_namespace_paged(client, cwd, lock_dir, namespace, time_limit, ANCHOR_PAGE).await
+}
+
+/// [`verify_namespace`] with the work-list page size given.
+pub async fn verify_namespace_paged(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    lock_dir: &Path,
+    namespace: &str,
+    time_limit: Duration,
+    page_size: usize,
+) -> anyhow::Result<VerifyReport> {
+    // Held until this function returns, which is after the blocking
+    // comparison task has finished and the results are reported.
+    let Some(_lock) =
+        PassLock::acquire(lock_dir, namespace).context("taking the verification lock")?
+    else {
+        return Ok(VerifyReport {
+            already_running: true,
+            ..Default::default()
+        });
+    };
+    let deadline = Instant::now() + time_limit;
+    let remaining = move || deadline.saturating_duration_since(Instant::now());
+    let out_of_time = || VerifyReport {
+        partial: true,
+        ..Default::default()
+    };
+
+    // The whole work list is read before anything is reported: reporting
+    // reorders the list (verified anchors move to the back), so pages read
+    // afterwards would skip anchors.
+    let mut anchors = Vec::new();
+    loop {
+        let page = client.hashed_anchors(page_size, anchors.len());
+        match tokio::time::timeout(remaining(), page).await {
+            Ok(listed) => {
+                let listed = listed.context("listing hashed anchors")?;
+                // The daemon may cap a page below the size asked for, so
+                // only an empty page ends the list.
+                if listed.is_empty() {
+                    break;
+                }
+                anchors.extend(listed);
+            }
+            // The connection may hold a half-read reply; nothing was
+            // compared, so there is nothing to report on it either.
+            Err(_) => {
+                return Ok(VerifyReport {
+                    anchors: anchors.len(),
+                    ..out_of_time()
+                })
+            }
+        }
+    }
+    if remaining().is_zero() {
+        return Ok(VerifyReport {
+            anchors: anchors.len(),
+            ..out_of_time()
+        });
+    }
+
+    let cwd = cwd.to_path_buf();
+    let (observations, mut report, state) = tokio::task::spawn_blocking(move || {
+        let git_timeout = || Duration::from_secs(2).min(remaining());
+        let root = anchor_verify::project_root(&cwd, git_timeout());
+        let before = anchor_verify::repo_snapshot(&root, git_timeout());
+        let compare_until = deadline
+            .checked_sub(REPORT_RESERVE.min(time_limit / 10))
+            .unwrap_or(deadline);
+        let (observations, report) =
+            verify_until(&anchors, &root, || Instant::now() >= compare_until);
+        // The observations describe the files as they were DURING the scan.
+        // They may be labelled with a repository state only if that state
+        // was the same before and after; a checkout that moved underneath
+        // the scan leaves them with no state, so they are never trusted for
+        // recall staleness.
+        let after = anchor_verify::repo_snapshot(&root, Duration::from_secs(2));
+        let state = match (before, after) {
+            (Some(before), Some(after)) if before == after => rb_types::ObservedRepoState {
+                head_commit: after.head,
+                worktree_clean: after.clean_worktree,
+            },
+            _ => rb_types::ObservedRepoState::default(),
+        };
+        (observations, report, state)
+    })
+    .await
+    .context("verification task failed")?;
+
+    // Whatever was compared is reported, even when the limit cut the pass
+    // short. All report requests share one deadline: the pass limit, or one
+    // grace period from now when less than that is left. A daemon that is
+    // slow on every request therefore cannot hold the pass (and the
+    // namespace lock) open batch after batch.
+    let report_deadline = deadline.max(Instant::now() + REPORT_GRACE);
+    let (recorded, complete) = report_until(
+        &observations,
+        REPORT_BATCH,
+        report_deadline,
+        async |batch| {
+            client
+                .report_anchor_observations(batch, state.clone())
+                .await
+        },
+    )
+    .await
+    .context("reporting anchor observations")?;
+    report.recorded = recorded;
+    report.partial |= !complete;
+    Ok(report)
+}
+
+/// Send `observations` in batches of `batch_size` through `send` until
+/// `deadline`. Returns how many anchors the daemon recorded and whether every
+/// batch was acknowledged in time. A batch that is not acknowledged by the
+/// deadline ends the reporting; no later batch is sent.
+async fn report_until(
+    observations: &[AnchorObservation],
+    batch_size: usize,
+    deadline: Instant,
+    mut send: impl AsyncFnMut(Vec<AnchorObservation>) -> rb_types::Result<u64>,
+) -> rb_types::Result<(u64, bool)> {
+    let mut recorded = 0;
+    for batch in observations.chunks(batch_size) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok((recorded, false));
+        }
+        match tokio::time::timeout(left, send(batch.to_vec())).await {
+            Ok(acknowledged) => recorded += acknowledged?,
+            Err(_) => return Ok((recorded, false)),
+        }
+    }
+    Ok((recorded, true))
+}
+
+/// Human / JSON rendering of a pass.
+pub fn render(report: &VerifyReport, json: bool) -> String {
+    if json {
+        return serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
+    }
+    if report.already_running {
+        return "Another verification pass is running for this namespace; nothing done".to_string();
+    }
+    let mut out = format!(
+        "Verified {} of {} hashed anchors: {} unchanged, {} changed, {} missing",
+        report.verified, report.anchors, report.unchanged, report.changed, report.missing
+    );
+    if report.unreadable > 0 {
+        out.push_str(&format!(", {} unreadable", report.unreadable));
+    }
+    if report.partial {
+        out.push_str(" (stopped at the time limit; run again to continue)");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use rb_types::{MemoryAnchor, MemoryId};
+
+    fn hashed(root: &Path, name: &str, body: &str) -> HashedAnchor {
+        std::fs::write(root.join(name), body).unwrap();
+        HashedAnchor {
+            memory_id: MemoryId::new(),
+            anchor: anchor_verify::hash_anchor(root, MemoryAnchor::parse_file_spec(name).unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_pass_counts_each_outcome_and_reports_only_what_it_could_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let same = hashed(dir.path(), "same.rs", "a\n");
+        let edited = hashed(dir.path(), "edited.rs", "a\n");
+        let gone = hashed(dir.path(), "gone.rs", "a\n");
+        std::fs::write(dir.path().join("edited.rs"), "b\n").unwrap();
+        std::fs::remove_file(dir.path().join("gone.rs")).unwrap();
+        let mut escaping = same.clone();
+        escaping.anchor.value = "../outside.rs".into();
+
+        let (observations, report) =
+            verify_until(&[same, edited, gone, escaping], dir.path(), || false);
+        assert_eq!(
+            (
+                report.anchors,
+                report.verified,
+                report.unchanged,
+                report.changed,
+                report.missing,
+                report.unreadable
+            ),
+            (4, 4, 1, 1, 1, 1)
+        );
+        assert!(!report.partial);
+        assert_eq!(
+            observations.len(),
+            3,
+            "an unreadable anchor is never reported"
+        );
+    }
+
+    #[test]
+    fn the_time_limit_stops_the_pass_and_keeps_what_was_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchors: Vec<_> = (0..5)
+            .map(|i| hashed(dir.path(), &format!("f{i}.rs"), "a\n"))
+            .collect();
+        let mut calls = 0;
+        let (observations, report) = verify_until(&anchors, dir.path(), || {
+            calls += 1;
+            calls > 2
+        });
+        assert!(report.partial, "anchors were left uncompared");
+        assert_eq!(report.verified, 2);
+        assert_eq!(
+            observations.len(),
+            2,
+            "the two verified anchors are still reported"
+        );
+        // The first anchors in the list (longest unverified) went first.
+        assert_eq!(observations[0].path, "f0.rs");
+        assert_eq!(observations[1].path, "f1.rs");
+    }
+
+    #[tokio::test]
+    async fn slow_report_acknowledgements_share_one_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchors: Vec<_> = (0..10)
+            .map(|i| hashed(dir.path(), &format!("f{i}.rs"), "a\n"))
+            .collect();
+        let (observations, _) = verify_until(&anchors, dir.path(), || false);
+
+        // Each batch is acknowledged in 40 ms, well inside a per-request
+        // allowance, but ten of them do not fit in 150 ms overall.
+        let started = Instant::now();
+        let mut sent = 0;
+        let (recorded, complete) = report_until(
+            &observations,
+            1,
+            started + Duration::from_millis(150),
+            async |batch| {
+                sent += 1;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(batch.len() as u64)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!complete, "the pass is reported as partial");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "reporting ran {:?} past one shared deadline",
+            started.elapsed()
+        );
+        assert!((1..10).contains(&recorded), "recorded {recorded}");
+        assert!(sent < 10, "no batch is sent after the deadline");
+
+        // With time to spare every batch is delivered.
+        let (recorded, complete) = report_until(
+            &observations,
+            4,
+            Instant::now() + Duration::from_secs(5),
+            async |batch| Ok(batch.len() as u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!((recorded, complete), (10, true));
+    }
+
+    #[test]
+    fn a_second_pass_cannot_take_the_lock_until_the_first_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = PassLock::acquire(dir.path(), "project:a").unwrap();
+        assert!(first.is_some());
+        assert!(PassLock::acquire(dir.path(), "project:a")
+            .unwrap()
+            .is_none());
+        assert!(
+            PassLock::acquire(dir.path(), "project:b")
+                .unwrap()
+                .is_some(),
+            "another namespace is independent"
+        );
+        drop(first);
+        assert!(PassLock::acquire(dir.path(), "project:a")
+            .unwrap()
+            .is_some());
+    }
+}

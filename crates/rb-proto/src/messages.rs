@@ -60,6 +60,16 @@ pub const CAP_ANCHORS: &str = "anchors";
 pub const CAP_HUMAN_CURATION: &str = "human_curation";
 /// Capability required to preserve historical quarantine during portable restore.
 pub const CAP_LEGACY_QUARANTINE: &str = "legacy_quarantine";
+/// Capability a daemon advertises when it honors `Remember.request_id`
+/// (openspec `idempotent-writes`). A daemon without it would silently drop
+/// the field and store a duplicate on retry, so clients send a request id
+/// only after seeing this capability.
+pub const CAP_REQUEST_IDS: &str = "request_ids";
+/// Capability a daemon advertises when it stores anchor content hashes and
+/// accepts anchor observations (openspec `anchor-drift`). A daemon without
+/// it would reject the hash fields' companion requests and silently drop the
+/// hashes, so clients send hashes and observations only after seeing it.
+pub const CAP_ANCHOR_HASHES: &str = "anchor_hashes";
 
 /// Daemon reply to a `Handshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -86,6 +96,31 @@ pub enum Request {
     /// boolean reply cannot overflow the frame with unrelated stored content.
     HasHistoricalDuplicate {
         content: String,
+    },
+    /// The work list of a client verification pass (openspec `anchor-drift`):
+    /// the hashed file anchors of active memories in the connection
+    /// namespace, longest-unverified first, one page of at most `limit`
+    /// starting at `offset`. The daemon may return fewer than `limit` before
+    /// the end, so a client pages until it gets an empty page. Requires
+    /// [`CAP_ANCHOR_HASHES`].
+    HashedAnchors {
+        limit: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: usize,
+        /// When non-empty, only these memories' anchors are listed (the
+        /// injection hooks verify just what they are about to inject).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        memory_ids: Vec<MemoryId>,
+    },
+    /// Report what a client found when it compared hashed file anchors with
+    /// its working tree. Replaces any earlier observation of the same
+    /// anchors; observations naming no hashed anchor in the connection
+    /// namespace are skipped. Requires [`CAP_ANCHOR_HASHES`].
+    ReportAnchorObservations {
+        observations: Vec<rb_types::AnchorObservation>,
+        /// Repository state the observations were taken in.
+        #[serde(default)]
+        state: rb_types::ObservedRepoState,
     },
     Remember {
         content: String,
@@ -153,6 +188,15 @@ pub enum Request {
         /// Restore historical quarantine. This can restrict recall, never grant trust.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy_unknown: Option<bool>,
+        /// Idempotency key (openspec `idempotent-writes`): 1 to 64 characters
+        /// from `A-Z a-z 0-9 - _ . :`, scoped to the connection namespace. A
+        /// repeat with identical arguments returns the first result marked
+        /// `replay`; a repeat with different arguments is rejected as
+        /// `request_id_reused`. Additive + `#[serde(default,
+        /// skip_serializing_if)]`: byte-identical wire without it, so NO
+        /// CONTRACT_VERSION bump. Clients gate on [`CAP_REQUEST_IDS`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     Recall {
         query: String,
@@ -367,6 +411,10 @@ pub enum Request {
 }
 
 /// An absent `dry_run` on the wire must PREVIEW, never execute.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 fn default_forget_dry_run() -> bool {
     true
 }
@@ -461,9 +509,24 @@ impl ScrubResult {
 pub enum Response {
     Remembered {
         id: MemoryId,
+        /// `true` when this answers a repeated request id: `id` names the
+        /// memory the first request stored and nothing was written. Additive
+        /// with `#[serde(default, skip_serializing_if)]`: a first-use reply is
+        /// byte-identical to the pre-field frame.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
     },
     HistoricalDuplicate {
         found: bool,
+    },
+    /// Reply to [`Request::HashedAnchors`].
+    HashedAnchors {
+        anchors: Vec<rb_types::HashedAnchor>,
+    },
+    /// Reply to [`Request::ReportAnchorObservations`]: how many stored
+    /// anchors were updated.
+    AnchorObservationsRecorded {
+        recorded: u64,
     },
     Recalled {
         results: Vec<SearchResult>,
@@ -748,6 +811,7 @@ mod tests {
         // None (the engine applies the 1.0 baseline), and a None serializes
         // WITHOUT the key — byte-identical to the pre-field frame.
         let explicit = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -789,6 +853,7 @@ mod tests {
 
         // A None confidence serializes to nothing (no key) — pre-field shape.
         let none = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -818,6 +883,7 @@ mod tests {
         // byte-identical to the pre-field frame, so no CONTRACT_VERSION bump.
         let old = MemoryId::new();
         let explicit = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -856,6 +922,7 @@ mod tests {
 
         // A None supersedes serializes to nothing (no key) — pre-field shape.
         let none = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -945,6 +1012,7 @@ mod tests {
         // key — byte-identical to the pre-anchor frame, so no
         // CONTRACT_VERSION bump (the `confidence`/`supersedes` precedent).
         let explicit = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -984,6 +1052,7 @@ mod tests {
 
         // Empty anchors serialize to nothing (no key) — pre-anchor shape.
         let none = Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -1028,6 +1097,7 @@ mod tests {
             filter: anchored_filter,
         }));
         assert!(request_uses_anchors(&Request::Remember {
+            request_id: None,
             legacy_unknown: None,
             content: "c".into(),
             context: None,
@@ -1061,6 +1131,7 @@ mod tests {
                 content: "historical exact claim".into(),
             },
             Request::Remember {
+                request_id: None,
                 legacy_unknown: None,
                 content: "c".into(),
                 context: Some("ctx".into()),
@@ -1185,6 +1256,7 @@ mod tests {
             Response::HistoricalDuplicate { found: true },
             Response::HistoricalDuplicate { found: false },
             Response::Remembered {
+                replay: false,
                 id: MemoryId::new(),
             },
             Response::Recalled {
@@ -1902,6 +1974,8 @@ mod tests {
                         origin_channel: Some(rb_types::WriteChannel::Cli),
                         session_id: Some("session-wire".to_string()),
                         anchors: vec![rb_types::MemoryAnchor {
+                            file_hash: None,
+                            range_hash: None,
                             kind: rb_types::AnchorKind::File,
                             value: "src/events.rs".to_string(),
                             start_line: Some(12),
@@ -2189,5 +2263,59 @@ mod tests {
             }
             other => panic!("expected ReviewDone, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_id_and_replay_are_absent_from_the_old_wire_shape() {
+        // Additive fields (openspec `idempotent-writes`): a write without a
+        // request id and a first-use reply serialize exactly as before.
+        let plain = Request::Remember {
+            content: "c".into(),
+            context: None,
+            memory_type: MemoryType::Insight,
+            importance: 5,
+            keywords: vec![],
+            tags: vec![],
+            related_files: vec![],
+            confidence: None,
+            supersedes: None,
+            anchors: vec![],
+            evidence: None,
+            human_curated: None,
+            allow_curated_supersede: None,
+            legacy_unknown: None,
+            request_id: None,
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("request_id"), "{json}");
+        assert_eq!(
+            json,
+            r#"{"op":"Remember","content":"c","context":null,"memory_type":"Insight","importance":5,"keywords":[],"tags":[],"related_files":[]}"#
+        );
+        // An old client's frame (no key) still decodes.
+        let decoded: Request = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Remember {
+                request_id: None,
+                ..
+            }
+        ));
+
+        let id = MemoryId::new();
+        let first = serde_json::to_string(&Response::Remembered {
+            id: id.clone(),
+            replay: false,
+        })
+        .unwrap();
+        assert_eq!(first, format!(r#"{{"result":"Remembered","id":"{id}"}}"#));
+        let replay = serde_json::to_string(&Response::Remembered { id, replay: true }).unwrap();
+        assert!(replay.ends_with(r#""replay":true}"#), "{replay}");
+        // An old daemon's reply (no key) decodes as a first use.
+        let decoded: Response = serde_json::from_str(&first).unwrap();
+        assert!(matches!(
+            decoded,
+            Response::Remembered { replay: false, .. }
+        ));
     }
 }

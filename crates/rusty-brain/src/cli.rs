@@ -120,6 +120,13 @@ fn parse_file_anchor(s: &str) -> Result<rb_types::MemoryAnchor, String> {
     rb_types::MemoryAnchor::parse_file_spec(s).map_err(|e| e.to_string())
 }
 
+/// Parse a `remember --request-id` value (the idempotent-write key).
+fn parse_request_id(s: &str) -> Result<String, String> {
+    rb_types::validate_request_id(s)
+        .map(|()| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// Parse a `remember --commit` anchor value (a commit SHA string).
 fn parse_commit_anchor(s: &str) -> Result<rb_types::MemoryAnchor, String> {
     rb_types::MemoryAnchor::new(rb_types::AnchorKind::Commit, s).map_err(|e| e.to_string())
@@ -298,6 +305,12 @@ pub enum Command {
         min_importance: Option<u8>,
     },
 
+    /// Work with content-hashed file anchors.
+    Anchors {
+        #[command(subcommand)]
+        command: AnchorsCommand,
+    },
+
     /// Write a timestamped backup snapshot to the data dir.
     Backup {
         /// Backup format (default json for full fidelity).
@@ -348,6 +361,13 @@ pub enum Command {
         /// is the UUID of the memory being replaced.
         #[arg(long)]
         supersedes: Option<String>,
+        /// Make this write safe to retry: 1 to 64 characters from A-Z, a-z,
+        /// 0-9, `-`, `_`, `.` and `:`. Repeating the command with the same id
+        /// and the same arguments returns the first memory and stores nothing;
+        /// the same id with different arguments is rejected. Ids are scoped to
+        /// the namespace and honored for 30 days.
+        #[arg(long, conflicts_with = "batch", value_parser = parse_request_id)]
+        request_id: Option<String>,
         /// Mark this deliberately written memory as protected from unattended maintenance.
         #[arg(long, conflicts_with = "batch")]
         curated: bool,
@@ -728,6 +748,23 @@ pub enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum AnchorsCommand {
+    /// Compare this namespace's hashed file anchors with the working tree and
+    /// report which files were edited or deleted since the memories were
+    /// written. Run it from inside the project: paths
+    /// are relative to the git worktree root (or the current directory
+    /// outside a repository). Anchors that have gone longest without a
+    /// check go first. The pass stops itself after 10 seconds and reports
+    /// what it checked; run it again to continue with the rest. Only one
+    /// pass runs per namespace at a time.
+    Verify {
+        /// Stop after this many milliseconds instead of the default 10000.
+        #[arg(long, hide = true)]
+        time_limit_ms: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum NamespaceCommand {
     /// One-time rename: re-scope every memory (active and archived) from OLD
     /// to NEW in one daemon transaction — memories, the vector-index partition
@@ -756,6 +793,61 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn remember_request_id_is_validated_and_incompatible_with_batch() {
+        let cli = Cli::try_parse_from(["rusty-brain", "remember", "x", "--request-id", "deploy:1"])
+            .unwrap();
+        match cli.command {
+            Command::Remember { request_id, .. } => {
+                assert_eq!(request_id.as_deref(), Some("deploy:1"));
+            }
+            other => panic!("expected remember, got {other:?}"),
+        }
+        let bare = Cli::try_parse_from(["rusty-brain", "remember", "x"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Command::Remember {
+                request_id: None,
+                ..
+            }
+        ));
+        for bad in ["has space", "", &"x".repeat(65)] {
+            assert!(
+                Cli::try_parse_from(["rusty-brain", "remember", "x", "--request-id", bad]).is_err(),
+                "{bad:?} must be refused at parse time"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["rusty-brain", "remember", "--batch", "--request-id", "r1"])
+                .is_err(),
+            "one id cannot cover a batch of writes"
+        );
+    }
+
+    #[test]
+    fn anchors_verify_parses_with_and_without_a_time_limit() {
+        let cli = Cli::try_parse_from(["rusty-brain", "anchors", "verify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Anchors {
+                command: AnchorsCommand::Verify {
+                    time_limit_ms: None
+                }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["rusty-brain", "anchors", "verify", "--time-limit-ms", "250"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Anchors {
+                command: AnchorsCommand::Verify {
+                    time_limit_ms: Some(250)
+                }
+            }
+        ));
+    }
 
     #[test]
     fn parses_subscribe_subcommand() {

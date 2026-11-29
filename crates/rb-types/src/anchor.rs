@@ -29,6 +29,26 @@ pub struct MemoryAnchor {
     /// Last line of the anchored range (inclusive, 1-based; `file` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
+    /// SHA-256 (64 lowercase hex characters) of the anchored file's bytes at
+    /// capture time (openspec `anchor-drift`; `file` anchors only). Computed
+    /// by the capturing client, never by the daemon. `None` is an unhashed
+    /// anchor, which behaves exactly as before. Additive with
+    /// `#[serde(default, skip_serializing_if)]`: a hash-less anchor keeps its
+    /// pre-field wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+    /// SHA-256 of the text in `start_line..=end_line` at capture time (ranged
+    /// `file` anchors only; requires `file_hash`). Lets verification see that
+    /// the anchored text survived an edit elsewhere in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_hash: Option<String>,
+}
+
+/// Whether `s` is a SHA-256 digest in the canonical stored form: exactly 64
+/// lowercase hex characters.
+#[must_use]
+pub fn is_content_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Normalize a raw anchor value for storage and matching: trim surrounding
@@ -57,9 +77,26 @@ impl MemoryAnchor {
             value: normalize_anchor_value(kind, raw_value),
             start_line: None,
             end_line: None,
+            file_hash: None,
+            range_hash: None,
         };
         anchor.validate()?;
         Ok(anchor)
+    }
+
+    /// Whether this anchor carries a content hash that can be verified.
+    #[must_use]
+    pub fn is_hashed(&self) -> bool {
+        self.file_hash.is_some()
+    }
+
+    /// This anchor with its content hashes removed (for a daemon that does
+    /// not advertise anchor-hash support).
+    #[must_use]
+    pub fn without_hashes(mut self) -> Self {
+        self.file_hash = None;
+        self.range_hash = None;
+        self
     }
 
     /// Parse a CLI/MCP `--file` capture spec: `PATH`, `PATH:LINE`, or
@@ -115,6 +152,25 @@ impl MemoryAnchor {
                     "anchor line range {start}-{end} is inverted"
                 )));
             }
+        }
+        if self.kind != AnchorKind::File && (self.file_hash.is_some() || self.range_hash.is_some())
+        {
+            return Err(invalid(format!(
+                "content hashes are only valid on file anchors, not {}",
+                kind_str(self.kind)
+            )));
+        }
+        for hash in [&self.file_hash, &self.range_hash].into_iter().flatten() {
+            if !is_content_hash(hash) {
+                return Err(invalid(
+                    "anchor content hash must be 64 lowercase hex characters (SHA-256)".to_string(),
+                ));
+            }
+        }
+        if self.range_hash.is_some() && (self.start_line.is_none() || self.file_hash.is_none()) {
+            return Err(invalid(
+                "anchor range_hash requires a line range and a file_hash".to_string(),
+            ));
         }
         Ok(())
     }
@@ -401,5 +457,43 @@ mod tests {
                 .to_string(),
             "symbol:Foo::bar"
         );
+    }
+
+    #[test]
+    fn content_hashes_are_file_only_well_formed_and_absent_from_the_old_shape() {
+        let hash = "a".repeat(64);
+        let mut file = MemoryAnchor::parse_file_spec("src/a.rs:3-9").unwrap();
+        // A hash-less anchor serializes exactly as it did before the fields.
+        assert_eq!(
+            serde_json::to_string(&file).unwrap(),
+            r#"{"kind":"file","value":"src/a.rs","start_line":3,"end_line":9}"#
+        );
+        file.file_hash = Some(hash.clone());
+        file.range_hash = Some(hash.clone());
+        file.validate().unwrap();
+        assert!(file.is_hashed());
+        let round: MemoryAnchor =
+            serde_json::from_str(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(round, file);
+        assert!(!file.clone().without_hashes().is_hashed());
+
+        for kind in [AnchorKind::Commit, AnchorKind::Symbol] {
+            let mut other = MemoryAnchor::new(kind, "abc123").unwrap();
+            other.file_hash = Some(hash.clone());
+            assert!(other.validate().is_err(), "{kind:?} cannot carry a hash");
+        }
+        let mut malformed = MemoryAnchor::new(AnchorKind::File, "a.rs").unwrap();
+        malformed.file_hash = Some("ABC".into());
+        assert!(malformed.validate().is_err());
+        malformed.file_hash = Some(hash.to_uppercase());
+        assert!(
+            malformed.validate().is_err(),
+            "uppercase hex is not canonical"
+        );
+        // A range hash needs a range and a file hash.
+        let mut lonely = MemoryAnchor::new(AnchorKind::File, "a.rs").unwrap();
+        lonely.file_hash = Some(hash.clone());
+        lonely.range_hash = Some(hash);
+        assert!(lonely.validate().is_err());
     }
 }

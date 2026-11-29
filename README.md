@@ -214,6 +214,21 @@ rusty-brain remember "We use a single-writer daemon over SQLite WAL" \
 rusty-brain remember "cargo test -p rb-store passes in 41s on CI #4821" \
   --type bug_fix --commit $(git rev-parse HEAD) --evidence-ci "run-4821"
 
+# anchor a memory to the files it describes; run this from inside the project.
+# Each --file anchor records the file's content hash, so a later edit to the
+# file can be detected
+rusty-brain remember "The connection pool is opened in open()" \
+  --file src/db.rs
+
+# compare this project's hashed anchors with the working tree and report
+# which files changed or disappeared since the memories were written
+rusty-brain anchors verify
+
+# make a write safe to retry (scripts, flaky networks): the same --request-id
+# with the same arguments returns the first memory and stores nothing new
+rusty-brain remember "Deploys go out on Tuesdays" --type insight \
+  --request-id deploy-day-2026-11
+
 
 # recall by free-text query (hybrid keyword + vector + graph)
 rusty-brain recall "how is writing serialized?" --limit 5
@@ -263,6 +278,35 @@ echo "$JSON" | rusty-brain restore -
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+**Content-hashed anchors.** A `--file` anchor (and every file anchor the
+session-end hook attaches to a summary) carries the SHA-256 of the file as it
+was at capture, plus a hash of the anchored lines for `PATH:START-END`. Paths
+are relative to the git worktree root, or to the current directory outside a
+repository. Hashing never blocks a write: a file that is missing, unreadable,
+over 5 MB, or outside the project is anchored without a hash. The CLI and the
+hooks do the hashing; the daemon never reads project files.
+
+`rusty-brain anchors verify` re-reads those files and reports each anchor as
+unchanged, changed or missing. A line-range anchor counts as unchanged when
+its text still appears verbatim anywhere in the file, so edits elsewhere in
+the file do not flag it. The pass checks the anchors that have gone longest
+without a check first, stops itself after 10 seconds (run it again to continue
+with the rest) and never runs
+twice at once for the same namespace. The hooks also do this for you: at
+session start they launch the same pass in the background, and before
+injecting memories they check just those memories' files (within 100 ms) and
+mark an entry `[stale]` when its file changed. Both need an upgraded,
+restarted daemon; against an older one anchors are stored without hashes.
+
+A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
+and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
+`remember` with the same id and identical arguments prints the original memory
+id (with `"replay":true` under `--json`) and writes nothing; the same id with
+any different argument is rejected as `request id reused with different
+arguments`. A write that fails does not use up its id. The daemon must be
+upgraded and restarted to honor request ids; against an older daemon the CLI
+warns and stores without one.
 
 `human_curated` defaults to false. It protects authored state from automatic
 duplicate collapse, policy review, importance/confidence maintenance and retention.

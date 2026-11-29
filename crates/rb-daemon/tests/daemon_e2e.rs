@@ -3557,3 +3557,304 @@ mod live_repository_state {
         daemon.stop().await;
     }
 }
+
+/// Store "content" under `request_id` with the given tags; returns the id and
+/// whether the daemon answered it as a replay.
+async fn remember_keyed(
+    client: &mut Client,
+    request_id: &str,
+    content: &str,
+    tags: &[&str],
+    importance: u8,
+) -> Result<(rb_types::MemoryId, bool), Error> {
+    assert!(client.set_next_request_id(request_id.to_string())?);
+    let id = client
+        .remember(
+            content.to_string(),
+            None,
+            MemoryType::Insight,
+            importance,
+            vec![],
+            tags.iter().map(|t| t.to_string()).collect(),
+            vec![],
+            None,
+        )
+        .await?;
+    Ok((id, client.last_remember_replayed()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_id_replays_an_identical_write_and_rejects_a_changed_one() {
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("idem".to_string());
+    let mut client = Client::connect(&daemon.socket, ns.clone()).await.unwrap();
+    assert!(client.supports_request_ids(), "capability is advertised");
+
+    let (first, replay) = remember_keyed(&mut client, "sess-42:end", "the decision", &["a"], 5)
+        .await
+        .unwrap();
+    assert!(!replay, "first use is not a replay");
+
+    let (second, replay) = remember_keyed(&mut client, "sess-42:end", "the decision", &["a"], 5)
+        .await
+        .unwrap();
+    assert_eq!(second, first, "a retry names the same memory");
+    assert!(replay, "the retry is marked as a replay");
+    assert_eq!(client.list(None, 50).await.unwrap().len(), 1);
+
+    // Different content, then different tags, under the same id.
+    for (content, tags) in [("another decision", ["a"]), ("the decision", ["b"])] {
+        let err = remember_keyed(&mut client, "sess-42:end", content, &tags, 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::RequestIdReused { request_id, memory_id }
+                    if request_id == "sess-42:end" && memory_id.as_ref() == Some(&first)
+            ),
+            "expected request_id_reused, got {err:?}"
+        );
+    }
+    let stored = client.list(None, 50).await.unwrap();
+    assert_eq!(stored.len(), 1, "a rejected reuse stores nothing");
+    assert_eq!(
+        stored[0].content, "the decision",
+        "the original is unchanged"
+    );
+
+    // The same id in another namespace is independent.
+    let mut other = Client::connect(&daemon.socket, Namespace::Project("idem-2".to_string()))
+        .await
+        .unwrap();
+    let (elsewhere, replay) = remember_keyed(&mut other, "sess-42:end", "the decision", &["a"], 5)
+        .await
+        .unwrap();
+    assert!(!replay);
+    assert_ne!(elsewhere, first);
+
+    // A replay after the original was archived still names the original.
+    client.delete(first.clone()).await.unwrap();
+    let (again, replay) = remember_keyed(&mut client, "sess-42:end", "the decision", &["a"], 5)
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    assert!(replay);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_id_is_validated_and_a_failed_write_does_not_consume_it() {
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("idem-fail".to_string());
+    let mut client = Client::connect(&daemon.socket, ns).await.unwrap();
+
+    // Malformed ids never reach the wire.
+    assert!(matches!(
+        client.set_next_request_id("has space".to_string()),
+        Err(Error::InvalidArgument(_))
+    ));
+    // ...and the daemon rejects one sent raw, storing nothing.
+    let raw = rb_proto::Request::Remember {
+        content: "raw".into(),
+        context: None,
+        memory_type: MemoryType::Insight,
+        importance: 5,
+        keywords: vec![],
+        tags: vec![],
+        related_files: vec![],
+        confidence: None,
+        supersedes: None,
+        anchors: vec![],
+        evidence: None,
+        human_curated: None,
+        allow_curated_supersede: None,
+        legacy_unknown: None,
+        request_id: Some("has space".into()),
+    };
+    assert!(matches!(
+        client.request(raw).await.unwrap(),
+        rb_proto::Response::Error { kind, .. } if kind == "invalid_argument"
+    ));
+    assert!(client.list(None, 50).await.unwrap().is_empty());
+
+    // A write rejected by validation leaves its id unused...
+    let rejected = remember_keyed(&mut client, "r2", "bad importance", &[], 0).await;
+    assert!(matches!(rejected, Err(Error::InvalidArgument(_))));
+    // ...so the corrected write with the same id is a first use.
+    let (id, replay) = remember_keyed(&mut client, "r2", "bad importance", &[], 5)
+        .await
+        .unwrap();
+    assert!(!replay);
+    assert!(client.get(id).await.unwrap().is_some());
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_id_replayed_supersede_archives_the_target_once() {
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("idem-sup".to_string());
+    let mut client = Client::connect(&daemon.socket, ns).await.unwrap();
+    let old = client
+        .remember(
+            "old truth".into(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        assert!(client.set_next_request_id("sup-1".to_string()).unwrap());
+        let id = client
+            .remember_superseding(
+                "new truth".into(),
+                None,
+                MemoryType::Insight,
+                5,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                old.clone(),
+            )
+            .await
+            .unwrap();
+        ids.push((id, client.last_remember_replayed()));
+    }
+    assert_eq!(ids[0].0, ids[1].0, "one replacement");
+    assert!(!ids[0].1 && ids[1].1);
+    let archived = client.get(old).await.unwrap().unwrap();
+    assert_eq!(archived.superseded_by, Some(ids[0].0.clone()));
+    let active = client.list(None, 50).await.unwrap();
+    assert_eq!(active.len(), 1, "only the replacement is active");
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
+    use rb_types::{AnchorKind, AnchorObservation, AnchorStatus, MemoryAnchor, ObservedRepoState};
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("anchor-hash".to_string());
+    let mut client = Client::connect(&daemon.socket, ns).await.unwrap();
+    assert!(client.supports_anchor_hashes(), "capability is advertised");
+    let hash = |c: char| c.to_string().repeat(64);
+
+    let mut hashed = MemoryAnchor::new(AnchorKind::File, "src/db.rs").unwrap();
+    hashed.file_hash = Some(hash('a'));
+    let plain = MemoryAnchor::new(AnchorKind::File, "README.md").unwrap();
+    let id = client
+        .remember_anchored(
+            "db notes".into(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            vec![hashed.clone(), plain.clone()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = client.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.anchors, vec![hashed.clone(), plain]);
+
+    // A hash on a commit anchor is rejected and nothing is stored.
+    let mut bad = MemoryAnchor::new(AnchorKind::Commit, "abc123").unwrap();
+    bad.file_hash = Some(hash('b'));
+    let rejected = client
+        .request(rb_proto::Request::Remember {
+            content: "bad anchor".into(),
+            context: None,
+            memory_type: MemoryType::Insight,
+            importance: 5,
+            keywords: vec![],
+            tags: vec![],
+            related_files: vec![],
+            confidence: None,
+            supersedes: None,
+            anchors: vec![bad],
+            evidence: None,
+            human_curated: None,
+            allow_curated_supersede: None,
+            legacy_unknown: None,
+            request_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        rb_proto::Response::Error { kind, .. } if kind == "invalid_argument"
+    ));
+    assert_eq!(client.list(None, 50).await.unwrap().len(), 1);
+
+    // The verification work list names the hashed anchor only.
+    let work = client.hashed_anchors(100, 0).await.unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].memory_id, id);
+    assert_eq!(work[0].anchor, hashed);
+
+    // Observations are recorded; one naming an unknown anchor is skipped.
+    let changed = AnchorObservation::of(
+        id.clone(),
+        &hashed,
+        AnchorStatus::Changed,
+        Some(hash('c')),
+        None,
+    );
+    let stray = AnchorObservation {
+        path: "elsewhere.rs".into(),
+        ..changed.clone()
+    };
+    let state = ObservedRepoState {
+        head_commit: Some("deadbeef".into()),
+        worktree_clean: true,
+    };
+    assert_eq!(
+        client
+            .report_anchor_observations(vec![changed.clone(), stray], state.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    // An invalid observation rejects the report.
+    let invalid = AnchorObservation {
+        current_hash: None,
+        ..changed.clone()
+    };
+    assert!(matches!(
+        client
+            .report_anchor_observations(vec![invalid], state.clone())
+            .await,
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // A report sent without waiting for the reply is still recorded.
+    let mut fire = Client::connect(
+        &daemon.socket,
+        Namespace::Project("anchor-hash".to_string()),
+    )
+    .await
+    .unwrap();
+    let unchanged = AnchorObservation::of(
+        id.clone(),
+        &hashed,
+        AnchorStatus::Unchanged,
+        Some(hash('a')),
+        None,
+    );
+    fire.report_anchor_observations_no_reply(vec![unchanged], state)
+        .await
+        .unwrap();
+    drop(fire);
+    daemon.stop().await;
+}

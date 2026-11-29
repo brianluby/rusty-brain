@@ -232,6 +232,8 @@ mod tests {
             origin_channel: Some(WriteChannel::Cli),
             session_id: Some("session-1".to_string()),
             anchors: vec![MemoryAnchor {
+                file_hash: None,
+                range_hash: None,
                 kind: AnchorKind::File,
                 value: "src/events.rs".to_string(),
                 start_line: Some(12),

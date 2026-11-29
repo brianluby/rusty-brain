@@ -193,8 +193,11 @@ pub fn render_get(memory: &Option<MemoryNote>, json: bool) -> String {
 }
 
 /// Render a remembered id (json: an object `{ "id": "<uuid>" }`).
-pub fn render_remembered(id: &rb_types::MemoryId, json: bool) -> String {
-    if json {
+pub fn render_remembered(id: &rb_types::MemoryId, replay: bool, json: bool) -> String {
+    if json && replay {
+        // A repeated `--request-id`: `id` is the memory the first call stored.
+        format!("{{\"id\":\"{id}\",\"replay\":true}}")
+    } else if json {
         format!("{{\"id\":\"{id}\"}}")
     } else {
         format!("Remembered {id}")
@@ -2033,6 +2036,7 @@ mod tests {
                         origin_channel: Some(rb_types::WriteChannel::Cli),
                         session_id: Some("session-42".to_string()),
                         anchors: vec![rb_types::MemoryAnchor {
+                            file_hash: None, range_hash: None,
                             kind: rb_types::AnchorKind::File,
                             value: "src/events.rs".to_string(),
                             start_line: Some(12),
@@ -2407,5 +2411,27 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&json).expect("valid restore preview JSON");
         assert_eq!(parsed["items"][0]["legacy_unknown"], true);
+    }
+
+    #[test]
+    fn remembered_marks_a_replay_only_in_json_and_only_when_it_is_one() {
+        let id = rb_types::MemoryId::new();
+        assert_eq!(
+            render_remembered(&id, false, true),
+            format!("{{\"id\":\"{id}\"}}")
+        );
+        assert_eq!(
+            render_remembered(&id, true, true),
+            format!("{{\"id\":\"{id}\",\"replay\":true}}")
+        );
+        // The human line is the same either way; the note goes to stderr.
+        assert_eq!(
+            render_remembered(&id, false, false),
+            format!("Remembered {id}")
+        );
+        assert_eq!(
+            render_remembered(&id, true, false),
+            format!("Remembered {id}")
+        );
     }
 }

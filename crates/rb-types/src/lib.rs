@@ -7,6 +7,7 @@
 
 mod abstention;
 mod anchor;
+mod anchor_observation;
 mod change;
 mod embedding;
 mod error;
@@ -20,6 +21,7 @@ mod memory_id;
 mod memory_type;
 mod namespace;
 mod query;
+mod request;
 mod retention;
 mod review;
 mod staleness;
@@ -30,8 +32,13 @@ mod write_gate;
 
 pub use abstention::{AbstainReason, CorpusSnapshot};
 pub use anchor::{
-    kind_str as anchor_kind_str, normalize_anchor_value, parse_file_filter,
+    is_content_hash, kind_str as anchor_kind_str, normalize_anchor_value, parse_file_filter,
     parse_kind as parse_anchor_kind, MemoryAnchor,
+};
+pub use anchor_observation::{
+    content_hash, range_text_hash, range_text_survives, AnchorObservation, AnchorStatus,
+    HashedAnchor, ObservedRepoState, ANCHOR_HASH_MAX_BYTES, ANCHOR_OBSERVATION_BATCH_MAX,
+    RANGE_SCAN_MAX_BYTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
 pub use embedding::EmbeddingInputFingerprint;
@@ -48,6 +55,10 @@ pub use namespace::Namespace;
 pub use query::{
     AnchorFilter, AnchorKind, ChannelHits, ChannelScores, ContextEntry, MemoryState, MemoryUpdates,
     ProjectContext, RecallFilter, SearchQuery, SearchResult,
+};
+pub use request::{
+    derived_request_id, validate_request_id, KeyedWrite, RequestKey, RequestRecord,
+    REQUEST_ID_MAX_LEN, REQUEST_ID_RETENTION_SECS,
 };
 pub use retention::{
     ForgetCandidate, ForgetMode, ForgetOutcome, ForgetPlan, ForgetRule, RetentionPolicy,

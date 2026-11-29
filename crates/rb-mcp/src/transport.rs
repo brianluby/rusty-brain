@@ -230,6 +230,7 @@ mod tests {
         async fn call(&mut self, request: Request) -> rb_types::Result<Response> {
             Ok(match request {
                 Request::Remember { .. } => Response::Remembered {
+                    replay: false,
                     id: self.id.clone(),
                 },
                 _ => Response::Pong {

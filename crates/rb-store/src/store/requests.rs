@@ -1,0 +1,485 @@
+//! Request-id ledger for idempotent remembers (openspec `idempotent-writes`,
+//! migration 016).
+//!
+//! The ledger maps `(namespace, request id)` to the memory the first request
+//! stored and a digest of its arguments. The decision (first use, replay, or
+//! reuse with different arguments) is made INSIDE the write transaction, so
+//! two concurrent writers with the same id can never both store a memory.
+
+use super::internal::{immediate_tx, parse_id};
+use super::*;
+use crate::error::storage_err;
+use rb_types::{KeyedWrite, RequestKey, RequestRecord, REQUEST_ID_RETENTION_SECS};
+use rusqlite::OptionalExtension;
+
+/// Oplog sequences of a stored keyed write: the insert, and the supersede's
+/// archive when one ran. `None` for a replay (nothing was written).
+pub type KeyedWriteSeqs = Option<(u64, Option<u64>)>;
+
+impl SqliteStore {
+    /// The ledger row for `request_id` in `ns`, if the id is still remembered
+    /// at `now`. A row past the retention window is treated as forgotten even
+    /// before a prune removes it, so an expired id behaves the same whether
+    /// or not maintenance has run.
+    pub fn request_record(
+        &self,
+        ns: &Namespace,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<RequestRecord>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT memory_id, args_digest FROM remember_requests
+                 WHERE namespace = ?1 AND request_id = ?2 AND created_at >= ?3",
+                rusqlite::params![
+                    ns.as_db_string(),
+                    request_id,
+                    now - REQUEST_ID_RETENTION_SECS
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        row.map(|(memory_id, args_digest)| {
+            Ok(RequestRecord {
+                memory_id: parse_id(&memory_id)?,
+                args_digest,
+            })
+        })
+        .transpose()
+    }
+
+    /// Insert `note` under a request id, optionally superseding `supersedes`,
+    /// all in ONE transaction with the ledger row.
+    ///
+    /// - First use: the memory (and supersede) is written and the ledger row
+    ///   recorded with `now` as its first-use time → [`KeyedWrite::Stored`].
+    /// - The id is already recorded with the same argument digest: nothing is
+    ///   written → [`KeyedWrite::Replay`] naming the original memory.
+    /// - The id is recorded with a different digest: nothing is written →
+    ///   `Error::RequestIdReused`.
+    ///
+    /// Any failure rolls the whole transaction back, so a rejected or failed
+    /// write never consumes its id. Rows past the retention window are pruned
+    /// first, so an id that has aged out is treated as a first use.
+    pub fn insert_memory_keyed(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        supersedes: Option<(&MemoryId, bool)>,
+        key: &RequestKey,
+        now: i64,
+    ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
+        rb_types::validate_request_id(&key.id)?;
+        if let Some((old, _)) = supersedes {
+            if note.id == *old {
+                return Err(Error::InvalidArgument(
+                    "a memory cannot supersede itself".to_string(),
+                ));
+            }
+        }
+        rb_types::validate_importance(note.importance)?;
+        rb_types::validate_confidence(note.confidence)?;
+        for anchor in &note.anchors {
+            anchor.validate()?;
+        }
+        immediate_tx(&self.conn, || {
+            self.prune_request_ledger_in_tx(now)?;
+            if let Some(record) = self.request_record(&note.namespace, &key.id, now)? {
+                return Ok((KeyedWrite::Replay(record.replay(key)?), None));
+            }
+            let seqs = match supersedes {
+                Some((old, allow_curated_supersede)) => {
+                    self.insert_superseding_tx_body(note, embedding, old, allow_curated_supersede)?
+                }
+                None => {
+                    self.insert_memory_tx_body(note, embedding)?;
+                    let created = self
+                        .latest_oplog_seq_for(&note.id)?
+                        .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
+                    (created, None)
+                }
+            };
+            self.conn
+                .execute(
+                    "INSERT INTO remember_requests
+                       (namespace, request_id, memory_id, args_digest, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        note.namespace.as_db_string(),
+                        key.id,
+                        note.id.to_string(),
+                        key.args_digest,
+                        now
+                    ],
+                )
+                .map_err(storage_err)?;
+            Ok((KeyedWrite::Stored, Some(seqs)))
+        })
+    }
+
+    /// Point the ledger row for `request_id` at `memory_id`. Used when a
+    /// post-write step replaced the memory the request stored (the hook
+    /// near-duplicate collapse keeps an older survivor): a replay must name
+    /// the same memory the first response named, never an archived row.
+    /// Returns whether a row was updated.
+    pub fn repoint_request(
+        &self,
+        ns: &Namespace,
+        request_id: &str,
+        memory_id: &MemoryId,
+    ) -> Result<bool> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE remember_requests SET memory_id = ?3
+                 WHERE namespace = ?1 AND request_id = ?2",
+                rusqlite::params![ns.as_db_string(), request_id, memory_id.to_string()],
+            )
+            .map_err(storage_err)?;
+        Ok(updated > 0)
+    }
+
+    /// Forget request ids first used more than the retention window before
+    /// `now`. Returns how many rows were dropped. Never touches a memory.
+    pub fn prune_request_ledger(&self, now: i64) -> Result<u64> {
+        immediate_tx(&self.conn, || self.prune_request_ledger_in_tx(now))
+    }
+
+    fn prune_request_ledger_in_tx(&self, now: i64) -> Result<u64> {
+        let dropped = self
+            .conn
+            .execute(
+                "DELETE FROM remember_requests WHERE created_at < ?1",
+                rusqlite::params![now - REQUEST_ID_RETENTION_SECS],
+            )
+            .map_err(storage_err)?;
+        Ok(dropped as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use rb_types::MemoryType;
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 1_800_000_000;
+
+    fn store() -> SqliteStore {
+        SqliteStore::open_in_memory(4).unwrap()
+    }
+
+    fn note(ns: &Namespace, content: &str) -> MemoryNote {
+        MemoryNote::new(ns.clone(), content.to_string(), MemoryType::Insight, 5)
+    }
+
+    fn key(id: &str, args: &str) -> RequestKey {
+        RequestKey::new(id.to_string(), args.as_bytes()).unwrap()
+    }
+
+    fn count(store: &SqliteStore, ns: &Namespace) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1",
+                rusqlite::params![ns.as_db_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn first_use_stores_and_an_identical_repeat_replays() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let first = note(&ns, "the decision");
+        let (outcome, seqs) = s
+            .insert_memory_keyed(&first, None, None, &key("r1", "a"), NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+        assert!(seqs.is_some());
+
+        let second = note(&ns, "the decision");
+        let (outcome, seqs) = s
+            .insert_memory_keyed(&second, None, None, &key("r1", "a"), NOW + 5)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(first.id.clone()));
+        assert!(seqs.is_none());
+        assert_eq!(count(&s, &ns), 1);
+        assert!(s.get_memory(&second.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn ledger_insert_failure_rolls_back_the_memory_supersede_and_oplog() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let old = note(&ns, "original");
+        let replacement = note(&ns, "replacement");
+        let k = key("sup", "replacement arguments");
+        s.insert_memory(&old, None).unwrap();
+        let original_seq = s.latest_oplog_seq_for(&old.id).unwrap().unwrap();
+
+        // Fail at the last write, after the insert and supersede have run.
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_ledger_insert BEFORE INSERT ON remember_requests
+                 BEGIN SELECT RAISE(ABORT, 'injected ledger failure'); END;",
+            )
+            .unwrap();
+        let err = s
+            .insert_memory_keyed(&replacement, None, Some((&old.id, false)), &k, NOW)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Storage(ref msg) if msg.contains("injected ledger failure")),
+            "unexpected failure: {err:?}"
+        );
+        assert!(s.get_memory(&replacement.id).unwrap().is_none());
+        assert!(s.latest_oplog_seq_for(&replacement.id).unwrap().is_none());
+        let original = s.get_memory(&old.id).unwrap().unwrap();
+        assert!(original.archived_at.is_none());
+        assert!(original.superseded_by.is_none());
+        assert_eq!(s.latest_oplog_seq_for(&old.id).unwrap(), Some(original_seq));
+        assert!(s.request_record(&ns, &k.id, NOW).unwrap().is_none());
+
+        s.conn
+            .execute_batch("DROP TRIGGER fail_ledger_insert")
+            .unwrap();
+        let (outcome, _) = s
+            .insert_memory_keyed(&replacement, None, Some((&old.id, false)), &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+    }
+
+    #[test]
+    fn replay_at_the_retention_boundary_does_not_extend_the_window() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let original = note(&ns, "original");
+        let retry = note(&ns, "original");
+        let k = key("r1", "original arguments");
+        let boundary = NOW + 30 * DAY;
+        s.insert_memory_keyed(&original, None, None, &k, NOW)
+            .unwrap();
+
+        assert_eq!(s.prune_request_ledger(boundary).unwrap(), 0);
+        let (outcome, _) = s
+            .insert_memory_keyed(&retry, None, None, &k, boundary)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(original.id.clone()));
+
+        let (outcome, _) = s
+            .insert_memory_keyed(&retry, None, None, &k, boundary + 1)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+        assert_eq!(count(&s, &ns), 2);
+    }
+
+    #[test]
+    fn different_arguments_under_the_same_id_are_rejected_and_store_nothing() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let first = note(&ns, "original");
+        s.insert_memory_keyed(&first, None, None, &key("r1", "a"), NOW)
+            .unwrap();
+        let err = s
+            .insert_memory_keyed(&note(&ns, "changed"), None, None, &key("r1", "b"), NOW)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::RequestIdReused { request_id, memory_id }
+                if request_id == "r1" && memory_id.as_ref() == Some(&first.id)
+        ));
+        assert_eq!(count(&s, &ns), 1);
+        assert_eq!(
+            s.get_memory(&first.id).unwrap().unwrap().content,
+            "original"
+        );
+    }
+
+    #[test]
+    fn the_same_id_is_independent_across_namespaces() {
+        let s = store();
+        let a = Namespace::Project("a".into());
+        let b = Namespace::Project("b".into());
+        for ns in [&a, &b] {
+            let (outcome, _) = s
+                .insert_memory_keyed(&note(ns, "x"), None, None, &key("r1", "a"), NOW)
+                .unwrap();
+            assert_eq!(outcome, KeyedWrite::Stored);
+        }
+        assert_eq!(count(&s, &a), 1);
+        assert_eq!(count(&s, &b), 1);
+    }
+
+    #[test]
+    fn a_replayed_supersede_archives_the_target_once() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let old = note(&ns, "old truth");
+        s.insert_memory(&old, None).unwrap();
+        let new = note(&ns, "new truth");
+        let k = key("sup", "a");
+        let (outcome, seqs) = s
+            .insert_memory_keyed(&new, None, Some((&old.id, false)), &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+        assert!(seqs.unwrap().1.is_some(), "the supersede was logged");
+        let oplog_rows = |s: &SqliteStore| -> i64 {
+            s.conn
+                .query_row("SELECT COUNT(*) FROM memory_oplog", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = oplog_rows(&s);
+
+        let (outcome, _) = s
+            .insert_memory_keyed(
+                &note(&ns, "new truth"),
+                None,
+                Some((&old.id, false)),
+                &k,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(new.id.clone()));
+        assert_eq!(count(&s, &ns), 2, "one target and one replacement");
+        let archived = s.get_memory(&old.id).unwrap().unwrap();
+        assert_eq!(archived.superseded_by, Some(new.id.clone()));
+        assert_eq!(
+            oplog_rows(&s),
+            before,
+            "a replay appends nothing to the oplog"
+        );
+    }
+
+    #[test]
+    fn a_replay_after_the_memory_was_archived_names_the_original() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let first = note(&ns, "kept then archived");
+        let k = key("r1", "a");
+        s.insert_memory_keyed(&first, None, None, &k, NOW).unwrap();
+        s.archive_memory(&first.id).unwrap();
+        let (outcome, _) = s
+            .insert_memory_keyed(&note(&ns, "kept then archived"), None, None, &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(first.id));
+        assert_eq!(count(&s, &ns), 1);
+    }
+
+    #[test]
+    fn a_failed_first_attempt_leaves_the_id_unused() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let mut bad = note(&ns, "bad importance");
+        bad.importance = 0;
+        let k = key("r2", "a");
+        assert!(s.insert_memory_keyed(&bad, None, None, &k, NOW).is_err());
+        assert!(s.request_record(&ns, "r2", NOW).unwrap().is_none());
+
+        // A supersede refused inside the transaction rolls the ledger row back too.
+        let mut curated = note(&ns, "curated");
+        curated.human_curated = true;
+        s.insert_memory(&curated, None).unwrap();
+        let refused = s.insert_memory_keyed(
+            &note(&ns, "replacement"),
+            None,
+            Some((&curated.id, false)),
+            &k,
+            NOW,
+        );
+        assert!(matches!(refused, Err(Error::StalePlan(_))));
+        assert!(s.request_record(&ns, "r2", NOW).unwrap().is_none());
+
+        let good = note(&ns, "corrected");
+        let (outcome, _) = s
+            .insert_memory_keyed(&good, None, None, &key("r2", "b"), NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+    }
+
+    #[test]
+    fn an_expired_id_is_forgotten_by_lookup_before_any_prune_runs() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let aged = note(&ns, "old");
+        s.insert_memory_keyed(&aged, None, None, &key("aged", "a"), NOW - 31 * DAY)
+            .unwrap();
+        // No prune has run: the row is still in the table.
+        let rows: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM remember_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(s.request_record(&ns, "aged", NOW).unwrap().is_none());
+        assert!(
+            s.request_record(&ns, "aged", NOW - 2 * DAY)
+                .unwrap()
+                .is_some(),
+            "still honored inside its window"
+        );
+    }
+
+    #[test]
+    fn repointing_makes_a_replay_name_the_surviving_memory() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let survivor = note(&ns, "kept");
+        s.insert_memory(&survivor, None).unwrap();
+        let written = note(&ns, "kept");
+        let k = key("r1", "a");
+        s.insert_memory_keyed(&written, None, None, &k, NOW)
+            .unwrap();
+        // A post-write dedup archived `written` in favour of `survivor`.
+        s.archive_memory(&written.id).unwrap();
+        assert!(s.repoint_request(&ns, "r1", &survivor.id).unwrap());
+        let (outcome, _) = s
+            .insert_memory_keyed(&note(&ns, "kept"), None, None, &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(survivor.id.clone()));
+        assert!(!s.repoint_request(&ns, "unknown", &survivor.id).unwrap());
+        assert!(
+            !s.repoint_request(&Namespace::Project("other".into()), "r1", &written.id)
+                .unwrap(),
+            "another namespace cannot repoint this id"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_a_ten_day_row_drops_a_thirty_one_day_row_and_keeps_memories() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let recent = note(&ns, "ten days old");
+        let aged = note(&ns, "thirty-one days old");
+        s.insert_memory_keyed(&recent, None, None, &key("recent", "a"), NOW - 10 * DAY)
+            .unwrap();
+        s.insert_memory_keyed(&aged, None, None, &key("aged", "a"), NOW - 31 * DAY)
+            .unwrap();
+
+        assert_eq!(s.prune_request_ledger(NOW).unwrap(), 1);
+        assert!(s.request_record(&ns, "recent", NOW).unwrap().is_some());
+        assert!(s.request_record(&ns, "aged", NOW).unwrap().is_none());
+        assert!(
+            s.get_memory(&aged.id).unwrap().is_some(),
+            "memory outlives its id"
+        );
+
+        // Within the window the id still replays; once forgotten it is a first use.
+        let (outcome, _) = s
+            .insert_memory_keyed(
+                &note(&ns, "ten days old"),
+                None,
+                None,
+                &key("recent", "a"),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(recent.id));
+        let (outcome, _) = s
+            .insert_memory_keyed(&note(&ns, "again"), None, None, &key("aged", "z"), NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+    }
+}
