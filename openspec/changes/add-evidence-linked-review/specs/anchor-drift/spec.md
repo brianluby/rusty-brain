@@ -67,7 +67,7 @@ Before the hooks inject memories at session start or prompt submission, they SHA
 - **THEN** the injection is delivered on time with the daemon's staleness verdict and the hook reports success
 
 ### Requirement: A background pass verifies the whole namespace
-At session start the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL cover every hashed anchor however many there are, verifying those that have gone longest without verification first, so that passes which each stop early still reach the whole namespace. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
+At session start the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
 
 #### Scenario: Session start is not delayed
 - **WHEN** a session starts in a namespace with thousands of hashed anchors
@@ -84,6 +84,17 @@ At session start the hooks SHALL launch a verification of all hashed file anchor
 #### Scenario: Overlapping passes are prevented
 - **WHEN** a second session starts while a pass for the same namespace is running
 - **THEN** no second pass is started
+
+### Requirement: Repeated passes cover every hashed anchor
+A verification pass SHALL take every hashed file anchor in the namespace as its work list, however many there are, and SHALL verify the anchors that have gone longest without verification first.
+
+#### Scenario: Namespace larger than one listing page
+- **WHEN** a pass runs in a namespace with more hashed anchors than the daemon returns in one reply
+- **THEN** the pass verifies the anchors beyond the first reply as well
+
+#### Scenario: Next pass continues after a pass that stopped early
+- **WHEN** a pass stops at its limit having verified only some anchors, and another pass then runs
+- **THEN** the second pass verifies the anchors the first did not reach before any the first verified
 
 ### Requirement: Staleness uses verified anchors when available
 For a memory with at least one hashed file anchor, recall SHALL decide staleness from the anchor observations when every hashed anchor has an observation taken at the current HEAD with a clean worktree: stale if any is `changed` or `missing`, otherwise current. When such observations are not available, or the memory has no hashed anchor, the existing commit-anchor rule SHALL apply unchanged.
