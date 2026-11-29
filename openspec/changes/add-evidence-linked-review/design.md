@@ -112,6 +112,11 @@ A ledger table maps `(namespace, request_id)` to the stored memory id and a SHA-
 
 - **Why a digest**: detects reuse with different arguments without storing a second copy of the content.
 - The SessionEnd id is derived from the harness session id, the capture kind and a per-session fold counter kept in the scratch file. The counter was added during implementation: a session can end, resume and end again, and without it the second, legitimately new summary would collide with the first id and be dropped as "already captured". The counter advances only when a fold is settled (stored, replayed, or rejected as reused), so retries of one fold still share an id.
+- Review follow-ups (2026-11-29):
+  - `request_id_reused` now carries the id of the memory the first request stored. The hook uses it to supersede a summary whose response was lost, instead of treating the changed retry as already captured: the earlier rule dropped whatever the session observed between the two attempts and left the next fold pointing at the wrong predecessor.
+  - A fold is settled only if the scratch is still at the generation that was folded, so a late response cannot clear observations recorded after another hook run settled the same fold.
+  - When hook duplicate suppression keeps an older memory, the ledger row is repointed at the survivor so a replay returns the id the first response returned.
+  - Lookup applies the 30-day cutoff itself, so an expired id is forgotten even when no prune has run.
 - A write-path prune runs inside each keyed write as well as in the maintenance jobs, because every job is opt-in and the ledger must stay bounded without them. When the retry's summary text differs, the daemon answers `request_id_reused`; the hook treats that as "already captured".
 
 ### D13. Verify at injection, sweep in the background
@@ -127,7 +132,11 @@ Two verification paths, decided 2026-11-28:
 - Implementation notes (2026-11-28):
   - The injection check is all-or-nothing. If it does not finish inside the budget the hook keeps the daemon's verdicts and reports nothing, rather than applying a partial result.
   - Stable context entries carry no anchors, so at session start the hook fetches the hashed anchors of exactly the entries it is about to inject with one extra request (`HashedAnchors` restricted by memory id).
-  - The observations sent from the injection path reuse the daemon's own repository snapshot from the context reply when the hook has one. Without it they carry no HEAD, so they feed the review queue but are never trusted for recall staleness.
+  - The observations sent from the injection path carry no HEAD and no clean-worktree claim. The hook does not read the repository state at the moment it compares the files, and the daemon's snapshot from the earlier context reply could describe a different checkout. They feed the review queue; the background pass supplies the state-bound observations that recall staleness may trust.
+  - The background pass labels its observations with a repository state only when that state is the same before and after the scan.
+  - An injected entry whose label the check changed is left out of the delivery ledger, because its fingerprint encodes the daemon's verdict, not the label the host saw.
+  - The pass lock is an OS file lock held for the whole pass, so a crashed pass leaves nothing stale and two starters cannot both take over.
+  - The search for a moved line range is bounded at 64 MiB of hashing per anchor. Past that the anchor is reported changed.
   - When every hashed anchor of an injected memory is read and unchanged, the hook removes a `[stale]` label the daemon's commit rule had set. A memory with an unreadable anchor keeps the daemon's verdict.
   - The background pass is launched only when the hook reached a daemon that advertises anchor-hash support, so the pass is never what starts a daemon.
   - The hard purge now deletes a memory's anchors and observations first. Before this change it deleted the memory row while anchor rows still referenced it.

@@ -1782,6 +1782,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_backend_without_a_request_ledger_refuses_keyed_writes() {
+        // The mock backend keeps the trait defaults: no ledger. A keyed
+        // write must be refused, not stored as if it were idempotent.
+        let eng = engine();
+        let key = rb_types::RequestKey::new("r1".into(), b"args").unwrap();
+        let err = eng
+            .remember_keyed(input("keyed", 5), None, key)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, rb_types::Error::InvalidArgument(m) if m.contains("request ids")),
+            "expected the unsupported-backend refusal, got {err:?}"
+        );
+        assert!(eng
+            .list(&rb_types::RecallFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn remember_rejects_invalid_anchors_fail_closed() {
         let eng = engine();
         let mut bad = input("bad anchor", 5);

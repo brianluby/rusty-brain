@@ -47,17 +47,29 @@ pub enum Error {
     #[error("permission denied: {0}")]
     PermissionDenied(String),
     /// A remember reused a request id with different arguments (openspec
-    /// `idempotent-writes`). Carries the request id. Client-safe guidance:
-    /// nothing was stored and the original memory is unchanged. Distinct
-    /// variant so a retrying client (the session-end hook) can classify it
-    /// as "already captured" without matching message text.
-    #[error("request id reused with different arguments: {0}")]
-    RequestIdReused(String),
+    /// `idempotent-writes`). Client-safe guidance: nothing was stored and the
+    /// original memory is unchanged. `memory_id` names the memory the first
+    /// request stored, so a retrying client (the session-end hook) can pick
+    /// up from it; it is `None` only when a peer omitted it.
+    #[error("request id reused with different arguments: {request_id}{}", first_stored(.memory_id))]
+    RequestIdReused {
+        request_id: String,
+        memory_id: Option<MemoryId>,
+    },
     #[error("io error ({kind:?}): {message}")]
     IoKind {
         kind: std::io::ErrorKind,
         message: String,
     },
+}
+
+/// Display suffix naming the memory a reused request id first stored. The
+/// exact shape is parsed back by rb-proto; keep the two in lockstep.
+fn first_stored(memory_id: &Option<MemoryId>) -> String {
+    memory_id
+        .as_ref()
+        .map(|id| format!(" (first stored as {id})"))
+        .unwrap_or_default()
 }
 
 impl Error {

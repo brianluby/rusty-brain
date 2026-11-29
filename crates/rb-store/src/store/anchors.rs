@@ -408,4 +408,96 @@ mod tests {
             .is_err());
         assert!(s.anchor_observations(&ns, &note.id).unwrap().is_empty());
     }
+
+    #[test]
+    fn a_namespace_rename_carries_observations_and_the_request_ledger() {
+        let s = SqliteStore::open_in_memory(4).unwrap();
+        let old = Namespace::Project("rename-old".into());
+        let new = Namespace::Project("rename-new".into());
+        let anchor = hashed("src/db.rs", 'a');
+        let mut note = MemoryNote::new(old.clone(), "anchored".into(), MemoryType::Insight, 5);
+        note.anchors = vec![anchor.clone()];
+        let key = rb_types::RequestKey::new("r1".into(), b"args").unwrap();
+        s.insert_memory_keyed(&note, None, None, &key, NOW).unwrap();
+        let changed = AnchorObservation::of(
+            note.id.clone(),
+            &anchor,
+            AnchorStatus::Changed,
+            Some(hash('f')),
+            None,
+        );
+        s.record_anchor_observations(&old, &[changed], &state("h1"), NOW)
+            .unwrap();
+        // The destination already used the same request id for another memory.
+        let other = MemoryNote::new(new.clone(), "other".into(), MemoryType::Insight, 5);
+        let clash = rb_types::RequestKey::new("r1".into(), b"other args").unwrap();
+        s.insert_memory_keyed(&other, None, None, &clash, NOW)
+            .unwrap();
+        let fresh = rb_types::RequestKey::new("r2".into(), b"args").unwrap();
+        let second = MemoryNote::new(old.clone(), "second".into(), MemoryType::Insight, 5);
+        s.insert_memory_keyed(&second, None, None, &fresh, NOW)
+            .unwrap();
+
+        s.rename_namespace(&old, &new, true).unwrap();
+
+        assert_eq!(s.anchor_observations(&new, &note.id).unwrap().len(), 1);
+        assert!(s.anchor_observations(&old, &note.id).unwrap().is_empty());
+        assert_eq!(s.hashed_anchors(&new, 100, &[]).unwrap().len(), 1);
+        // A non-clashing id follows the rename; on a clash the destination's
+        // row wins and no row is left under the old namespace.
+        assert_eq!(
+            s.request_record(&new, "r2", NOW)
+                .unwrap()
+                .unwrap()
+                .memory_id,
+            second.id
+        );
+        assert_eq!(
+            s.request_record(&new, "r1", NOW)
+                .unwrap()
+                .unwrap()
+                .memory_id,
+            other.id
+        );
+        let stranded: i64 = s
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM remember_requests WHERE namespace = ?1)
+                      + (SELECT COUNT(*) FROM anchor_observations WHERE namespace = ?1)",
+                rusqlite::params![old.as_db_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stranded, 0);
+    }
+
+    #[test]
+    fn a_hard_purge_removes_an_anchored_memory_with_its_anchors_and_observations() {
+        let s = SqliteStore::open_in_memory(4).unwrap();
+        let ns = Namespace::Project("purge".into());
+        let anchor = hashed("src/db.rs", 'a');
+        let note = seed(&s, &ns, vec![anchor.clone()]);
+        let changed = AnchorObservation::of(
+            note.id.clone(),
+            &anchor,
+            AnchorStatus::Changed,
+            Some(hash('f')),
+            None,
+        );
+        s.record_anchor_observations(&ns, &[changed], &state("h1"), NOW)
+            .unwrap();
+
+        assert!(s.purge_memory_for_retention(&note.id, "").unwrap());
+
+        assert!(s.get_memory(&note.id).unwrap().is_none());
+        let left: i64 = s
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM memory_anchors) + (SELECT COUNT(*) FROM anchor_observations)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "no anchor or observation row outlives the memory");
+    }
 }

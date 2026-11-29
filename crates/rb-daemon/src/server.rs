@@ -1979,6 +1979,7 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
+            let keyed_request_id = request_key.as_ref().map(|key| key.id.clone());
             let remembered = match (request_key, supersedes) {
                 (Some(key), supersedes) => {
                     engine
@@ -2003,7 +2004,22 @@ where
                     // Automatic hook dedup remains separately guarded in the
                     // transactional store seam.
                     if provenance.origin_source.as_deref() == Some("hook") {
+                        let written = id.clone();
                         id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
+                        // The collapse kept an older memory and archived the
+                        // one this request wrote. The ledger must name the
+                        // survivor, so a retry returns the same id as this
+                        // response and never an archived row.
+                        if id != written {
+                            if let Some(request_id) = keyed_request_id {
+                                if let Err(e) = job_store
+                                    .repoint_request(namespace.clone(), request_id, id.clone())
+                                    .await
+                                {
+                                    tracing::warn!(error = %e, "request ledger repoint failed");
+                                }
+                            }
+                        }
                     }
                     Response::Remembered { id, replay: false }
                 }

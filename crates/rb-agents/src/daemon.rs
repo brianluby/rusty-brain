@@ -23,6 +23,10 @@ pub struct AutoStart {
     pub db: PathBuf,
 }
 
+/// Most hashed anchors requested for an injection-time check. Matches the
+/// daemon's own listing cap.
+const HASHED_ANCHOR_FETCH_LIMIT: usize = 5_000;
+
 /// Outcome of an idempotent capture ([`DaemonClient::remember_anchored_keyed`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyedCapture {
@@ -30,8 +34,9 @@ pub enum KeyedCapture {
     /// this is the id of the one stored memory.
     Stored(MemoryId),
     /// An earlier attempt with the same request id but different content was
-    /// already stored. Nothing was written and the first capture stands.
-    AlreadyCaptured,
+    /// already stored. Nothing was written now. Carries the id of the memory
+    /// that earlier attempt stored, when the daemon reported it.
+    AlreadyCaptured(Option<MemoryId>),
     /// Not stored (no daemon, timeout, or a daemon error). Safe to retry.
     Failed,
 }
@@ -205,7 +210,9 @@ impl DaemonClient {
             Ok(id) => KeyedCapture::Stored(id),
             // The id is taken by an earlier attempt whose content differed
             // (the fold changed between retries). The first capture stands.
-            Err(Some(rb_types::Error::RequestIdReused(_))) => KeyedCapture::AlreadyCaptured,
+            Err(Some(rb_types::Error::RequestIdReused { memory_id, .. })) => {
+                KeyedCapture::AlreadyCaptured(memory_id)
+            }
             Err(_) => KeyedCapture::Failed,
         }
     }
@@ -271,10 +278,19 @@ impl DaemonClient {
         if memory_ids.is_empty() || !self.client.supports_anchor_hashes() {
             return Vec::new();
         }
-        let limit = memory_ids.len().saturating_mul(32);
-        let fut = self.client.hashed_anchors_for(limit, memory_ids);
+        // Ask for every anchor of these memories. A reply that fills the
+        // limit may have been cut off, and a partial anchor set must never be
+        // mistaken for a complete one (an unseen anchor could have drifted),
+        // so it is treated as "no answer".
+        let fut = self
+            .client
+            .hashed_anchors_for(HASHED_ANCHOR_FETCH_LIMIT, memory_ids);
         match tokio::time::timeout(self.timeout, fut).await {
-            Ok(Ok(anchors)) => anchors,
+            Ok(Ok(anchors)) if anchors.len() < HASHED_ANCHOR_FETCH_LIMIT => anchors,
+            Ok(Ok(_)) => {
+                tracing::debug!("hashed anchor list may be truncated; skipping the check");
+                Vec::new()
+            }
             Ok(Err(_)) | Err(_) => Vec::new(),
         }
     }

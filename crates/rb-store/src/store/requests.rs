@@ -17,18 +17,26 @@ use rusqlite::OptionalExtension;
 pub type KeyedWriteSeqs = Option<(u64, Option<u64>)>;
 
 impl SqliteStore {
-    /// The ledger row for `request_id` in `ns`, if the id is still remembered.
+    /// The ledger row for `request_id` in `ns`, if the id is still remembered
+    /// at `now`. A row past the retention window is treated as forgotten even
+    /// before a prune removes it, so an expired id behaves the same whether
+    /// or not maintenance has run.
     pub fn request_record(
         &self,
         ns: &Namespace,
         request_id: &str,
+        now: i64,
     ) -> Result<Option<RequestRecord>> {
         let row: Option<(String, String)> = self
             .conn
             .query_row(
                 "SELECT memory_id, args_digest FROM remember_requests
-                 WHERE namespace = ?1 AND request_id = ?2",
-                rusqlite::params![ns.as_db_string(), request_id],
+                 WHERE namespace = ?1 AND request_id = ?2 AND created_at >= ?3",
+                rusqlite::params![
+                    ns.as_db_string(),
+                    request_id,
+                    now - REQUEST_ID_RETENTION_SECS
+                ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -78,7 +86,7 @@ impl SqliteStore {
         }
         immediate_tx(&self.conn, || {
             self.prune_request_ledger_in_tx(now)?;
-            if let Some(record) = self.request_record(&note.namespace, &key.id)? {
+            if let Some(record) = self.request_record(&note.namespace, &key.id, now)? {
                 return Ok((KeyedWrite::Replay(record.replay(key)?), None));
             }
             let seqs = match supersedes {
@@ -109,6 +117,28 @@ impl SqliteStore {
                 .map_err(storage_err)?;
             Ok((KeyedWrite::Stored, Some(seqs)))
         })
+    }
+
+    /// Point the ledger row for `request_id` at `memory_id`. Used when a
+    /// post-write step replaced the memory the request stored (the hook
+    /// near-duplicate collapse keeps an older survivor): a replay must name
+    /// the same memory the first response named, never an archived row.
+    /// Returns whether a row was updated.
+    pub fn repoint_request(
+        &self,
+        ns: &Namespace,
+        request_id: &str,
+        memory_id: &MemoryId,
+    ) -> Result<bool> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE remember_requests SET memory_id = ?3
+                 WHERE namespace = ?1 AND request_id = ?2",
+                rusqlite::params![ns.as_db_string(), request_id, memory_id.to_string()],
+            )
+            .map_err(storage_err)?;
+        Ok(updated > 0)
     }
 
     /// Forget request ids first used more than the retention window before
@@ -192,7 +222,11 @@ mod tests {
         let err = s
             .insert_memory_keyed(&note(&ns, "changed"), None, None, &key("r1", "b"), NOW)
             .unwrap_err();
-        assert!(matches!(err, Error::RequestIdReused(id) if id == "r1"));
+        assert!(matches!(
+            err,
+            Error::RequestIdReused { request_id, memory_id }
+                if request_id == "r1" && memory_id.as_ref() == Some(&first.id)
+        ));
         assert_eq!(count(&s, &ns), 1);
         assert_eq!(
             s.get_memory(&first.id).unwrap().unwrap().content,
@@ -278,7 +312,7 @@ mod tests {
         bad.importance = 0;
         let k = key("r2", "a");
         assert!(s.insert_memory_keyed(&bad, None, None, &k, NOW).is_err());
-        assert!(s.request_record(&ns, "r2").unwrap().is_none());
+        assert!(s.request_record(&ns, "r2", NOW).unwrap().is_none());
 
         // A supersede refused inside the transaction rolls the ledger row back too.
         let mut curated = note(&ns, "curated");
@@ -292,13 +326,60 @@ mod tests {
             NOW,
         );
         assert!(matches!(refused, Err(Error::StalePlan(_))));
-        assert!(s.request_record(&ns, "r2").unwrap().is_none());
+        assert!(s.request_record(&ns, "r2", NOW).unwrap().is_none());
 
         let good = note(&ns, "corrected");
         let (outcome, _) = s
             .insert_memory_keyed(&good, None, None, &key("r2", "b"), NOW)
             .unwrap();
         assert_eq!(outcome, KeyedWrite::Stored);
+    }
+
+    #[test]
+    fn an_expired_id_is_forgotten_by_lookup_before_any_prune_runs() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let aged = note(&ns, "old");
+        s.insert_memory_keyed(&aged, None, None, &key("aged", "a"), NOW - 31 * DAY)
+            .unwrap();
+        // No prune has run: the row is still in the table.
+        let rows: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM remember_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(s.request_record(&ns, "aged", NOW).unwrap().is_none());
+        assert!(
+            s.request_record(&ns, "aged", NOW - 2 * DAY)
+                .unwrap()
+                .is_some(),
+            "still honored inside its window"
+        );
+    }
+
+    #[test]
+    fn repointing_makes_a_replay_name_the_surviving_memory() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let survivor = note(&ns, "kept");
+        s.insert_memory(&survivor, None).unwrap();
+        let written = note(&ns, "kept");
+        let k = key("r1", "a");
+        s.insert_memory_keyed(&written, None, None, &k, NOW)
+            .unwrap();
+        // A post-write dedup archived `written` in favour of `survivor`.
+        s.archive_memory(&written.id).unwrap();
+        assert!(s.repoint_request(&ns, "r1", &survivor.id).unwrap());
+        let (outcome, _) = s
+            .insert_memory_keyed(&note(&ns, "kept"), None, None, &k, NOW)
+            .unwrap();
+        assert_eq!(outcome, KeyedWrite::Replay(survivor.id.clone()));
+        assert!(!s.repoint_request(&ns, "unknown", &survivor.id).unwrap());
+        assert!(
+            !s.repoint_request(&Namespace::Project("other".into()), "r1", &written.id)
+                .unwrap(),
+            "another namespace cannot repoint this id"
+        );
     }
 
     #[test]
@@ -313,8 +394,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(s.prune_request_ledger(NOW).unwrap(), 1);
-        assert!(s.request_record(&ns, "recent").unwrap().is_some());
-        assert!(s.request_record(&ns, "aged").unwrap().is_none());
+        assert!(s.request_record(&ns, "recent", NOW).unwrap().is_some());
+        assert!(s.request_record(&ns, "aged", NOW).unwrap().is_none());
         assert!(
             s.get_memory(&aged.id).unwrap().is_some(),
             "memory outlives its id"

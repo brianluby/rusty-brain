@@ -2412,4 +2412,26 @@ mod tests {
             serde_json::from_str(&json).expect("valid restore preview JSON");
         assert_eq!(parsed["items"][0]["legacy_unknown"], true);
     }
+
+    #[test]
+    fn remembered_marks_a_replay_only_in_json_and_only_when_it_is_one() {
+        let id = rb_types::MemoryId::new();
+        assert_eq!(
+            render_remembered(&id, false, true),
+            format!("{{\"id\":\"{id}\"}}")
+        );
+        assert_eq!(
+            render_remembered(&id, true, true),
+            format!("{{\"id\":\"{id}\",\"replay\":true}}")
+        );
+        // The human line is the same either way; the note goes to stderr.
+        assert_eq!(
+            render_remembered(&id, false, false),
+            format!("Remembered {id}")
+        );
+        assert_eq!(
+            render_remembered(&id, true, false),
+            format!("Remembered {id}")
+        );
+    }
 }

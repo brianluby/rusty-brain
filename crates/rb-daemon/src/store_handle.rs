@@ -159,6 +159,14 @@ enum WriteCommand {
         state: rb_types::ObservedRepoState,
         reply: oneshot::Sender<Result<u64>>,
     },
+    /// Point a request id's ledger row at the memory that survived a
+    /// post-write dedup.
+    RepointRequest {
+        namespace: Namespace,
+        request_id: String,
+        memory_id: MemoryId,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     /// Forget request ids past their retention window.
     PruneRequestLedger {
         reply: oneshot::Sender<Result<u64>>,
@@ -1294,6 +1302,25 @@ impl StoreHandle {
         .await
     }
 
+    /// Point `request_id`'s ledger row at `memory_id` (the survivor of a
+    /// post-write dedup), so a replay names the memory the first response
+    /// named.
+    pub async fn repoint_request(
+        &self,
+        namespace: Namespace,
+        request_id: String,
+        memory_id: MemoryId,
+    ) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::RepointRequest {
+            namespace,
+            request_id,
+            memory_id,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     /// Forget idempotent-write request ids past their 30-day retention
     /// window (openspec `idempotent-writes`). Returns how many were dropped;
     /// never touches a memory. Runs through the single writer.
@@ -1910,6 +1937,29 @@ fn writer_loop(
                 );
                 let writer_usable = report.writer_usable;
                 let _ = reply.send(report.result.map(|()| recorded));
+                if !writer_usable {
+                    break;
+                }
+            }
+            WriteCommand::RepointRequest {
+                namespace,
+                request_id,
+                memory_id,
+                reply,
+            } => {
+                let mut updated = false;
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        updated = s.repoint_request(&namespace, &request_id, &memory_id)?;
+                        Ok(())
+                    },
+                );
+                let writer_usable = report.writer_usable;
+                let _ = reply.send(report.result.map(|()| updated));
                 if !writer_usable {
                     break;
                 }
@@ -2683,8 +2733,10 @@ impl MemoryBackend for StoreHandle {
         ns: Namespace,
         request_id: String,
     ) -> Result<Option<rb_types::RequestRecord>> {
-        self.with_read(move |store| store.request_record(&ns, &request_id))
-            .await
+        self.with_read(move |store| {
+            store.request_record(&ns, &request_id, chrono::Utc::now().timestamp())
+        })
+        .await
     }
 
     async fn write_keyed(

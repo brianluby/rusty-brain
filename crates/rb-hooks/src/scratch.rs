@@ -154,22 +154,58 @@ impl Scratch {
         Self { path, session }
     }
 
-    /// Deterministic request id for this session's CURRENT summary fold of
-    /// `kind` (e.g. `session_end`). Stable across retries of the same fold;
-    /// changes once the fold is recorded ([`Scratch::mark_folded`],
-    /// [`Scratch::mark_checkpointed`], [`Scratch::advance_fold`]).
-    pub fn fold_request_id(&self, kind: &str) -> String {
-        let generation = self.read().fold_generation.to_string();
-        rb_types::derived_request_id(&[&self.session, kind, &generation])
+    /// Deterministic request id for summary fold number `generation` of
+    /// `kind` (e.g. `session_end`) in this session. The caller passes the
+    /// generation from the SAME scratch snapshot it is folding, so the id
+    /// always describes the content being sent: every retry of that snapshot
+    /// shares it, and the next fold gets a new one.
+    pub fn fold_request_id(&self, kind: &str, generation: u64) -> String {
+        rb_types::derived_request_id(&[&self.session, kind, &generation.to_string()])
     }
 
-    /// Advance the fold counter without changing anything else: the fold is
-    /// settled (an earlier attempt already captured it) but produced no new
-    /// summary id to record.
-    pub fn advance_fold(&self) {
-        let mut data = self.read();
-        data.fold_generation = data.fold_generation.saturating_add(1);
+    /// Settle summary fold `expected_generation`: move the fold counter to
+    /// `next_generation` and record `summary_id` as the summary the next
+    /// fold supersedes (a `None` leaves the recorded one unchanged). With
+    /// `clear`, also drop the buffered observations, as a true session end
+    /// does once they are durably stored.
+    ///
+    /// Does nothing and returns `false` when the scratch has already moved
+    /// past `expected_generation`: another hook process settled this fold,
+    /// and the session may have recorded new observations since. Settling
+    /// again would discard them.
+    pub fn settle_fold(
+        &self,
+        expected_generation: u64,
+        next_generation: u64,
+        summary_id: Option<&str>,
+        clear: bool,
+    ) -> bool {
+        let prior = self.read();
+        if prior.fold_generation != expected_generation {
+            return false;
+        }
+        let prior_summary_id = summary_id
+            .map(str::to_string)
+            .or_else(|| prior.prior_summary_id.clone());
+        let data = if clear {
+            ScratchData {
+                prior_summary_id,
+                fold_generation: next_generation,
+                facts: prior.facts,
+                context_delivery: prior.context_delivery,
+                context_known: prior.context_known,
+                context_currentness_unknown: prior.context_currentness_unknown,
+                ..Default::default()
+            }
+        } else {
+            ScratchData {
+                prior_summary_id,
+                fold_generation: next_generation,
+                ..prior
+            }
+        };
         self.write(&data);
+        true
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -263,6 +299,7 @@ impl Scratch {
     /// same session. A checkpoint racing a concurrent `append` could drop the
     /// just-appended entry — an accepted file-level posture for coarse-grained,
     /// best-effort capture, not a correctness guarantee.
+    #[cfg(test)]
     pub fn mark_checkpointed(&self, summary_id: &str) {
         let mut data = self.read();
         data.prior_summary_id = Some(summary_id.to_string());
@@ -742,5 +779,41 @@ mod tests {
         scratch.mark_folded(Some("summary-2"));
         assert_eq!(scratch.read().facts, before);
         assert!(scratch.read().is_empty());
+    }
+
+    #[test]
+    fn fold_request_ids_are_stable_per_generation_and_distinct_across_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Scratch::at(dir.path().join("scratch.json"));
+        let first = s.fold_request_id("session_end", 0);
+        assert_eq!(first, s.fold_request_id("session_end", 0));
+        rb_types::validate_request_id(&first).unwrap();
+        assert_ne!(first, s.fold_request_id("session_end", 1));
+        assert_ne!(first, s.fold_request_id("session_checkpoint", 0));
+        let other = Scratch::at(dir.path().join("other.json"));
+        assert_ne!(first, other.fold_request_id("session_end", 0));
+    }
+
+    #[test]
+    fn settling_a_fold_records_the_summary_and_optionally_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Scratch::at(dir.path().join("scratch.json"));
+        s.append(Kind::File, "src/lib.rs");
+        // A checkpoint keeps the buffer.
+        assert!(s.settle_fold(0, 1, Some("cp"), false));
+        let kept = s.read();
+        assert_eq!(kept.files, vec!["src/lib.rs"]);
+        assert_eq!(kept.prior_summary_id.as_deref(), Some("cp"));
+        assert_eq!(kept.fold_generation, 1);
+        // Settling with no id leaves the recorded summary in place.
+        assert!(s.settle_fold(1, 2, None, false));
+        assert_eq!(s.read().prior_summary_id.as_deref(), Some("cp"));
+        // A session end clears the buffer; a stale generation is refused.
+        assert!(!s.settle_fold(0, 9, Some("stale"), true));
+        assert!(s.settle_fold(2, 3, Some("end"), true));
+        let cleared = s.read();
+        assert!(cleared.is_empty());
+        assert_eq!(cleared.prior_summary_id.as_deref(), Some("end"));
+        assert_eq!(cleared.fold_generation, 3);
     }
 }

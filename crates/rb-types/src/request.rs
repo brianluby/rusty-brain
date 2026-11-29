@@ -85,7 +85,10 @@ impl RequestRecord {
         if self.args_digest == key.args_digest {
             Ok(self.memory_id.clone())
         } else {
-            Err(Error::RequestIdReused(key.id.clone()))
+            Err(Error::RequestIdReused {
+                request_id: key.id.clone(),
+                memory_id: Some(self.memory_id.clone()),
+            })
         }
     }
 }
@@ -144,6 +147,9 @@ mod tests {
             args_digest: a.args_digest.clone(),
         };
         assert_eq!(record.replay(&a).unwrap(), record.memory_id);
-        assert!(matches!(record.replay(&b), Err(Error::RequestIdReused(_))));
+        assert!(matches!(
+            record.replay(&b),
+            Err(Error::RequestIdReused { memory_id: Some(id), .. }) if id == record.memory_id
+        ));
     }
 }

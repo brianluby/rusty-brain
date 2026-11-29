@@ -510,20 +510,18 @@ async fn session_start_checked(
         }
         None => None,
     };
-    if let Some(check) = &check {
-        for entry in &mut context.stable {
-            if let Some(stale) = check.verdicts.get(&entry.id) {
-                entry.stale = *stale;
-            }
-        }
-    }
+    let overridden = check
+        .as_ref()
+        .map(|check| apply_context_verdicts(&mut context, check))
+        .unwrap_or_default();
     let message = format_session_start(&context, mode);
-    report_injection_observations(client, check, context.repo_state.as_ref()).await;
+    report_injection_observations(client, check).await;
     if let Some(scratch) = scratch {
         let mut delivery = rb_tokens::context::ContextDelivery::default();
         if let Some(message) = &message {
             delivery.record(&context, message);
         }
+        forget_overridden(&mut delivery, &overridden);
         scratch.record_context(delivery);
     }
     HookResult {
@@ -533,28 +531,58 @@ async fn session_start_checked(
     }
 }
 
+/// Apply the injection-time verdicts to the stable context entries about to
+/// be rendered. Returns the entries whose `[stale]` label now differs from
+/// the daemon's.
+fn apply_context_verdicts(
+    context: &mut rb_types::ProjectContext,
+    check: &drift::InjectionCheck,
+) -> std::collections::HashSet<MemoryId> {
+    let mut overridden = std::collections::HashSet::new();
+    for entry in &mut context.stable {
+        if let Some(stale) = check.verdicts.get(&entry.id) {
+            if entry.stale != *stale {
+                entry.stale = *stale;
+                overridden.insert(entry.id.clone());
+            }
+        }
+    }
+    overridden
+}
+
+/// Drop overridden entries from the delivery ledger. An entry's fingerprint
+/// is the daemon's and encodes the daemon's staleness verdict, not the label
+/// the host was actually shown. Recording it would let a later recall with
+/// the daemon's original verdict be suppressed as "already delivered" when
+/// the host only ever saw the other label. Without a ledger entry the memory
+/// is simply injected again when it is next recalled.
+fn forget_overridden(
+    delivery: &mut rb_tokens::context::ContextDelivery,
+    overridden: &std::collections::HashSet<MemoryId>,
+) {
+    delivery.entries.retain(|(id, _)| !overridden.contains(id));
+}
+
 /// Send what the injection-time check observed, without waiting for the
-/// daemon's reply so the injection is not delayed. `repo_state` is the
-/// daemon's own snapshot of this connection's working directory when the
-/// hook has one; without it the observations carry no HEAD and are used for
-/// the review queue only, never for recall staleness. Must be the LAST use
-/// of `client`.
+/// daemon's reply so the injection is not delayed. The observations carry no
+/// HEAD and no clean-worktree claim: the hook did not read the repository
+/// state at the moment it compared the files, and a snapshot taken earlier
+/// (the daemon's, from the context reply) could describe a different
+/// checkout. Stateless observations feed the review queue and are never
+/// trusted for recall staleness; the background pass supplies state-bound
+/// ones. Must be the LAST use of `client`.
 async fn report_injection_observations(
     client: &mut DaemonClient,
     check: Option<drift::InjectionCheck>,
-    repo_state: Option<&rb_types::RepoSnapshot>,
 ) {
     let Some(check) = check else {
         return;
     };
-    let state = repo_state
-        .map(|snapshot| rb_types::ObservedRepoState {
-            head_commit: snapshot.head.clone(),
-            worktree_clean: snapshot.clean_worktree,
-        })
-        .unwrap_or_default();
     client
-        .report_anchor_observations_no_reply(check.observations, state)
+        .report_anchor_observations_no_reply(
+            check.observations,
+            rb_types::ObservedRepoState::default(),
+        )
         .await;
 }
 
@@ -689,16 +717,11 @@ async fn prepare_prompt(
                 result.stale = *stale;
             }
         }
-        if startup {
-            if let Some(context) = context.as_mut() {
-                for entry in &mut context.stable {
-                    if let Some(stale) = check.verdicts.get(&entry.id) {
-                        entry.stale = *stale;
-                    }
-                }
-            }
-        }
     }
+    let overridden = match (&check, context.as_mut()) {
+        (Some(check), Some(context)) if startup => apply_context_verdicts(context, check),
+        _ => Default::default(),
+    };
     // Only unchanged previews actually prepared earlier cover query-specific evidence.
     results.retain(|result| {
         !context.as_ref().is_some_and(|context| {
@@ -735,16 +758,10 @@ async fn prepare_prompt(
     if startup {
         if let Some(context) = &context {
             delivery.record(context, message.as_deref().unwrap_or_default());
+            forget_overridden(&mut delivery, &overridden);
         }
     }
-    report_injection_observations(
-        client,
-        check,
-        context
-            .as_ref()
-            .and_then(|context| context.repo_state.as_ref()),
-    )
-    .await;
+    report_injection_observations(client, check).await;
     let result = HookResult {
         system_message: message,
         continue_execution: true,
@@ -1074,43 +1091,66 @@ async fn fold_session_summary(
     let Some(client) = client else {
         return continue_only();
     };
-    // Every attempt at THIS fold sends the same request id (openspec
-    // `idempotent-writes`), so a retry after a lost response is answered with
-    // the first summary instead of storing a second one.
-    let request_id = scratch.fold_request_id(match mode {
+    // Idempotent store (openspec `idempotent-writes`). The request id comes
+    // from the generation of the scratch snapshot being folded, so every
+    // retry of THIS snapshot shares it and a retry after a lost response is
+    // answered with the first summary instead of storing a second one.
+    let kind = match mode {
         FoldMode::End => "session_end",
         FoldMode::Checkpoint => "session_checkpoint",
-    });
-    match store_session_summary(
-        client,
-        request_id,
-        content,
-        data.prior_summary_id.as_deref(),
-        anchors,
-    )
-    .await
-    {
-        KeyedCapture::Stored(new_id) => {
-            let new_id = new_id.to_string();
-            match mode {
-                // Stored: reset the buffer, retaining the new id so a resumed session
-                // supersedes THIS summary instead of duplicating it.
-                FoldMode::End => scratch.mark_folded(Some(&new_id)),
-                // Stored: retain observations so the next checkpoint summary includes
-                // both early and late turns while superseding this live summary.
-                FoldMode::Checkpoint => scratch.mark_checkpointed(&new_id),
+    };
+    let folded_generation = data.fold_generation;
+    let mut generation = folded_generation;
+    let mut prior_summary_id = data.prior_summary_id.clone();
+    // At most one refold: see `AlreadyCaptured` below.
+    for attempt in 0..2 {
+        let outcome = store_session_summary(
+            client,
+            scratch.fold_request_id(kind, generation),
+            content.clone(),
+            prior_summary_id.as_deref(),
+            anchors.clone(),
+        )
+        .await;
+        match outcome {
+            // Stored (or replayed from an identical earlier attempt): record
+            // the id so the next fold supersedes THIS summary. A session end
+            // resets the buffer; a checkpoint keeps it so later checkpoints
+            // still include early turns. Settling is refused when another
+            // hook process already settled this fold.
+            KeyedCapture::Stored(new_id) => {
+                scratch.settle_fold(
+                    folded_generation,
+                    generation + 1,
+                    Some(&new_id.to_string()),
+                    mode == FoldMode::End,
+                );
+                break;
             }
+            // An earlier attempt at this fold committed a summary with
+            // different content and its response was lost. That summary is
+            // real, so supersede it with the current fold (which carries
+            // everything observed since) under the next generation's id.
+            KeyedCapture::AlreadyCaptured(Some(earlier)) if attempt == 0 => {
+                prior_summary_id = Some(earlier.to_string());
+                generation += 1;
+            }
+            // The earlier summary's id is unknown (an older daemon), or the
+            // refold collided too. Move past this generation but KEEP the
+            // buffer: nothing observed is dropped, and the next fold stores
+            // it under a fresh id.
+            KeyedCapture::AlreadyCaptured(_) => {
+                scratch.settle_fold(
+                    folded_generation,
+                    generation + 1,
+                    prior_summary_id.as_deref(),
+                    false,
+                );
+                break;
+            }
+            // Degraded write: leave the scratch intact for a retry.
+            KeyedCapture::Failed => break,
         }
-        // An earlier attempt at this fold was stored with different text (the
-        // fold changed between retries). The first summary stands: settle the
-        // fold so the next one gets a fresh request id. Its memory id is not
-        // known here, so the prior summary id is left as it was.
-        KeyedCapture::AlreadyCaptured => match mode {
-            FoldMode::End => scratch.mark_folded(data.prior_summary_id.as_deref()),
-            FoldMode::Checkpoint => scratch.advance_fold(),
-        },
-        // Degraded write: leave the scratch intact for a retry.
-        KeyedCapture::Failed => {}
     }
     continue_only()
 }
@@ -1360,6 +1400,8 @@ mod tests {
         request_ids_supported: bool,
         /// Advertise anchor-hash support.
         anchor_hashes_supported: bool,
+        /// Answer a reused request id without naming the first memory.
+        reused_hides_memory: bool,
         /// The request id on each Remember that arrived, in order.
         request_ids: Vec<Option<String>>,
         /// request id -> (content it was first used with, memory id issued).
@@ -1420,9 +1462,15 @@ mod tests {
                         Some((first, id)) if first == content => {
                             Response::Remembered { replay: true, id }
                         }
-                        Some(_) => Response::Error {
+                        Some((_, first)) => Response::Error {
                             kind: "request_id_reused".into(),
-                            message: "request id reused with different arguments: mock".into(),
+                            message: if s.reused_hides_memory {
+                                "request id reused with different arguments: mock".into()
+                            } else {
+                                format!(
+                                    "request id reused with different arguments: mock (first stored as {first})"
+                                )
+                            },
                         },
                         None => {
                             let id = MemoryId::new();
@@ -3510,7 +3558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_end_retry_with_changed_text_keeps_the_first_summary() {
+    async fn session_end_retry_with_changed_text_supersedes_the_lost_summary() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
         let scratch = scratch_at(tmp.path());
@@ -3518,25 +3566,106 @@ mod tests {
         let before_fold = scratch.read();
         session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
 
-        // Lost response, and the retry folds different text.
+        // The response was lost, and the session observed more before the
+        // retry, so the retry folds different text under the same id.
         scratch.write(&before_fold);
         scratch.append(scratch::Kind::Command, "cargo clippy");
         let result = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
         assert!(result.continue_execution, "the hook reports success");
 
-        let stored = state.lock().await.remembers.len();
-        assert_eq!(stored, 1, "the first summary stands; nothing new stored");
+        let observed = state.lock().await;
+        assert_eq!(
+            observed.remembers.len(),
+            2,
+            "the committed summary is recovered and superseded, not left behind"
+        );
+        assert!(
+            observed.remembers[1].0.contains("cargo clippy"),
+            "what was observed after the first write is in the replacement"
+        );
+        assert_eq!(
+            observed.remembers[1].1.as_ref(),
+            Some(&observed.issued[0]),
+            "the replacement supersedes the summary the lost response had stored"
+        );
+        assert_ne!(observed.request_ids[1], observed.request_ids[2]);
         let settled = scratch.read();
-        assert!(settled.is_empty(), "already captured: the buffer is reset");
-        assert_eq!(settled.fold_generation, 1, "the fold is settled");
+        assert!(
+            settled.is_empty(),
+            "everything is durably stored: buffer reset"
+        );
+        assert_eq!(
+            settled.prior_summary_id,
+            Some(observed.issued[1].to_string()),
+            "the next fold will supersede the replacement"
+        );
+        assert_eq!(settled.fold_generation, 2);
+        server.abort();
+    }
 
-        // The session resumes: its next fold is a new one, not a retry.
-        scratch.append(scratch::Kind::File, "src/next.rs");
+    #[tokio::test]
+    async fn a_reused_id_without_the_first_memory_keeps_every_observation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        state.lock().await.reused_hides_memory = true;
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        let before_fold = scratch.read();
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        scratch.write(&before_fold);
+        scratch.append(scratch::Kind::Command, "cargo clippy");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        assert_eq!(
+            state.lock().await.remembers.len(),
+            1,
+            "nothing new stored yet"
+        );
+        let kept = scratch.read();
+        assert_eq!(
+            kept.commands,
+            vec!["cargo clippy"],
+            "nothing observed is dropped"
+        );
+        assert_eq!(kept.fold_generation, 1, "the next fold uses a fresh id");
+
+        // The next fold stores everything under the new id.
         session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
         let observed = state.lock().await;
-        assert_eq!(observed.remembers.len(), 2, "the resumed fold is stored");
-        assert_ne!(observed.request_ids[1], observed.request_ids[2]);
+        assert_eq!(observed.remembers.len(), 2);
+        assert!(observed.remembers[1].0.contains("cargo clippy"));
+        assert!(scratch.read().is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_fold_another_process_already_settled_does_not_clear_newer_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        let snapshot = scratch.read();
+        // Another hook process settled generation 0 and the session resumed.
+        assert!(scratch.settle_fold(0, 1, Some("summary-a"), true));
+        scratch.append(scratch::Kind::Command, "cargo test");
+
+        // The slow process now settles the same generation it captured.
+        assert!(
+            !scratch.settle_fold(snapshot.fold_generation, 1, Some("summary-b"), true),
+            "a stale settlement is refused"
+        );
+        let kept = scratch.read();
+        assert_eq!(
+            kept.commands,
+            vec!["cargo test"],
+            "newer observations survive"
+        );
+        assert_eq!(kept.prior_summary_id.as_deref(), Some("summary-a"));
+        assert_eq!(kept.fold_generation, 1);
+        // The request id follows the snapshot's generation, not the file's.
+        assert_ne!(
+            scratch.fold_request_id("session_end", snapshot.fold_generation),
+            scratch.fold_request_id("session_end", kept.fold_generation)
+        );
     }
 
     #[tokio::test]

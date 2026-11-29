@@ -35,7 +35,7 @@ fn error_kind(err: &Error) -> &'static str {
         Error::InvalidArgument(_) => "invalid_argument",
         Error::PermissionDenied(_) => "permission_denied",
         Error::StalePlan(_) => "stale_plan",
-        Error::RequestIdReused(_) => "request_id_reused",
+        Error::RequestIdReused { .. } => "request_id_reused",
     }
 }
 
@@ -75,10 +75,27 @@ pub fn response_error_to_error(kind: &str, message: &str) -> Error {
         // An old peer's "stale review plan: " message strips nothing here --
         // the documented no-op degradation, cosmetic only.
         "stale_plan" => Error::StalePlan(unprefixed(message, "stale plan: ")),
-        "request_id_reused" => Error::RequestIdReused(unprefixed(
-            message,
-            "request id reused with different arguments: ",
-        )),
+        "request_id_reused" => {
+            // Display is "<prefix><request id>[ (first stored as <memory id>)]".
+            let rest = unprefixed(message, "request id reused with different arguments: ");
+            match rest
+                .strip_suffix(')')
+                .and_then(|r| r.rsplit_once(" (first stored as "))
+            {
+                Some((request_id, memory_id))
+                    if memory_id.parse::<rb_types::MemoryId>().is_ok() =>
+                {
+                    Error::RequestIdReused {
+                        request_id: request_id.to_string(),
+                        memory_id: memory_id.parse().ok(),
+                    }
+                }
+                _ => Error::RequestIdReused {
+                    request_id: rest,
+                    memory_id: None,
+                },
+            }
+        }
         // not_found / dimension_mismatch / anything unrecognized: preserve the
         // message under Storage rather than fabricate structured fields.
         _ => Error::Storage(message.to_string()),
@@ -106,6 +123,43 @@ mod tests {
             Response::Error { kind, message } => response_error_to_error(&kind, &message),
             other => panic!("expected Response::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_id_reused_round_trips_with_and_without_the_stored_memory() {
+        let id = MemoryId::new();
+        let with = Error::RequestIdReused {
+            request_id: "sess-42:end".into(),
+            memory_id: Some(id.clone()),
+        };
+        let display = with.to_string();
+        match round_trip(with) {
+            Error::RequestIdReused {
+                request_id,
+                memory_id,
+            } => {
+                assert_eq!(request_id, "sess-42:end");
+                assert_eq!(memory_id, Some(id));
+            }
+            other => panic!("expected RequestIdReused, got {other:?}"),
+        }
+        let without = Error::RequestIdReused {
+            request_id: "r1".into(),
+            memory_id: None,
+        };
+        let round = round_trip(without);
+        assert_eq!(
+            round.to_string(),
+            "request id reused with different arguments: r1"
+        );
+        assert!(matches!(
+            round,
+            Error::RequestIdReused {
+                memory_id: None,
+                ..
+            }
+        ));
+        assert!(display.ends_with(')'), "{display}");
     }
 
     #[test]

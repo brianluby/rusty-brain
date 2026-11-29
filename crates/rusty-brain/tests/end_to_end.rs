@@ -1507,13 +1507,15 @@ fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
     assert_eq!(limited["partial"], true);
 
     // While another pass holds the namespace lock, a second one does nothing.
-    let lock = socket.parent().unwrap().join(format!(
-        "anchors-verify-{}.lock",
-        &rb_types::content_hash(b"project:anchors")[..16]
-    ));
-    std::fs::write(&lock, "").unwrap();
+    let held = rusty_brain::anchors::PassLock::acquire(socket.parent().unwrap(), "project:anchors")
+        .unwrap()
+        .expect("this test holds the lock");
     let blocked = run(&["anchors", "verify", "--json"]);
     assert_eq!(blocked["already_running"], true);
     assert_eq!(blocked["verified"], 0);
-    assert!(lock.exists(), "the other pass's lock is left alone");
+    // Once the holder is gone the next pass runs; nothing has to be cleaned up.
+    drop(held);
+    let after = run(&["anchors", "verify", "--json"]);
+    assert_eq!(after["already_running"], false);
+    assert_eq!(after["verified"], 3);
 }

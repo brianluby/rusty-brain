@@ -795,6 +795,61 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn remember_request_id_is_validated_and_incompatible_with_batch() {
+        let cli = Cli::try_parse_from(["rusty-brain", "remember", "x", "--request-id", "deploy:1"])
+            .unwrap();
+        match cli.command {
+            Command::Remember { request_id, .. } => {
+                assert_eq!(request_id.as_deref(), Some("deploy:1"));
+            }
+            other => panic!("expected remember, got {other:?}"),
+        }
+        let bare = Cli::try_parse_from(["rusty-brain", "remember", "x"]).unwrap();
+        assert!(matches!(
+            bare.command,
+            Command::Remember {
+                request_id: None,
+                ..
+            }
+        ));
+        for bad in ["has space", "", &"x".repeat(65)] {
+            assert!(
+                Cli::try_parse_from(["rusty-brain", "remember", "x", "--request-id", bad]).is_err(),
+                "{bad:?} must be refused at parse time"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["rusty-brain", "remember", "--batch", "--request-id", "r1"])
+                .is_err(),
+            "one id cannot cover a batch of writes"
+        );
+    }
+
+    #[test]
+    fn anchors_verify_parses_with_and_without_a_time_limit() {
+        let cli = Cli::try_parse_from(["rusty-brain", "anchors", "verify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Anchors {
+                command: AnchorsCommand::Verify {
+                    time_limit_ms: None
+                }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["rusty-brain", "anchors", "verify", "--time-limit-ms", "250"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Anchors {
+                command: AnchorsCommand::Verify {
+                    time_limit_ms: Some(250)
+                }
+            }
+        ));
+    }
+
+    #[test]
     fn parses_subscribe_subcommand() {
         let cli = Cli::parse_from(["rusty-brain", "subscribe"]);
         assert!(

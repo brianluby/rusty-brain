@@ -191,7 +191,10 @@ pub fn verify_anchor(
     };
     let current = content_hash(&bytes);
     let current_range = range_hash_of(&bytes, anchor);
+    // Cheapest answers first: the file is byte-identical, or the anchored
+    // lines are exactly where they were. Only then search for moved text.
     let unchanged = current == stored
+        || (anchor.range_hash.is_some() && current_range == anchor.range_hash)
         || match (&anchor.range_hash, anchor.start_line) {
             (Some(range_hash), Some(start)) => {
                 let line_count = (anchor.end_line.unwrap_or(start) - start + 1) as usize;

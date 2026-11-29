@@ -38,6 +38,7 @@ pub use anchor::{
 pub use anchor_observation::{
     content_hash, range_text_hash, range_text_survives, AnchorObservation, AnchorStatus,
     HashedAnchor, ObservedRepoState, ANCHOR_HASH_MAX_BYTES, ANCHOR_OBSERVATION_BATCH_MAX,
+    RANGE_SCAN_MAX_BYTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
 pub use embedding::EmbeddingInputFingerprint;

@@ -45,17 +45,39 @@ pub fn range_text_hash(text: &str, start: u32, end: u32) -> Option<String> {
     Some(lines_hash(&lines[start - 1..end]))
 }
 
+/// Most bytes [`range_text_survives`] will hash while looking for a moved
+/// range. Every candidate window has to be hashed whole, so a large range in
+/// a large file costs (lines x range size); without a bound one such anchor
+/// could hash hundreds of gigabytes. This allows a few hundred milliseconds
+/// of work.
+pub const RANGE_SCAN_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// Whether a run of `line_count` consecutive lines hashing to `range_hash`
 /// still appears anywhere in `text`: the anchored text survived, wherever it
 /// moved to. Line numbers shift on almost every edit, so the position is
 /// deliberately ignored.
+///
+/// The search is bounded by [`RANGE_SCAN_MAX_BYTES`]. When the bound is hit
+/// before a match, the answer is `false`: the caller then reports the anchor
+/// as changed, which asks a person to look, instead of scanning without
+/// limit.
 #[must_use]
 pub fn range_text_survives(text: &str, line_count: usize, range_hash: &str) -> bool {
     let lines: Vec<&str> = text.lines().collect();
-    line_count > 0
-        && lines
-            .windows(line_count)
-            .any(|window| lines_hash(window) == range_hash)
+    if line_count == 0 || line_count > lines.len() {
+        return false;
+    }
+    let mut hashed = 0usize;
+    for window in lines.windows(line_count) {
+        hashed += window.iter().map(|line| line.len() + 1).sum::<usize>();
+        if hashed > RANGE_SCAN_MAX_BYTES {
+            return false;
+        }
+        if lines_hash(window) == range_hash {
+            return true;
+        }
+    }
+    false
 }
 
 /// Result of verifying one hashed file anchor.
@@ -241,7 +263,30 @@ mod tests {
         // The anchored text itself was edited.
         assert!(!range_text_survives("a\nb\nC\nd\n", 2, &hash));
         assert!(!range_text_survives(original, 0, &hash));
+        assert!(
+            !range_text_survives(original, 99, &hash),
+            "range longer than the file"
+        );
         assert_eq!(content_hash(b"").len(), 64);
+    }
+
+    #[test]
+    fn a_range_scan_is_bounded_and_gives_up_as_not_surviving() {
+        // 40,000 lines with a 20,000-line range: about 20,000 windows of
+        // roughly 1 MiB each, far past the scan bound. The anchored text IS
+        // present, at the very end, where an unbounded scan would find it.
+        let line = "x".repeat(50);
+        let lines: Vec<&str> = std::iter::repeat_n(line.as_str(), 39_999)
+            .chain(["tail"])
+            .collect();
+        let text = lines.join("\n");
+        let hash = range_text_hash(&text, 20_001, 40_000).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!range_text_survives(&text, 20_000, &hash));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the scan stops at its bound"
+        );
     }
 
     #[test]

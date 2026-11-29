@@ -37,18 +37,22 @@ When a remember request carries a request id already used in the namespace with 
 - **THEN** the response names the original memory id and no new memory is created
 
 ### Requirement: Reusing an id with different arguments is rejected
-When a remember request carries a request id already used in the namespace with different arguments, the system SHALL reject it with a `request_id_reused` error and SHALL NOT store anything. Arguments SHALL be compared on every caller-supplied field of the write.
+When a remember request carries a request id already used in the namespace with different arguments, the system SHALL reject it with a `request_id_reused` error that names the memory the first request stored, and SHALL NOT store anything. Arguments SHALL be compared on every caller-supplied field of the write.
 
 #### Scenario: Different content under the same id
 - **WHEN** a client reuses request id `r1` with different content
 - **THEN** the write is rejected with `request_id_reused` and the original memory is unchanged
+
+#### Scenario: Replay after a hook write was collapsed into an older memory
+- **WHEN** a hook write with a request id is collapsed into an existing memory by duplicate suppression and the same request is sent again
+- **THEN** the replay names the surviving memory, the same id the first response named
 
 #### Scenario: Different tags under the same id
 - **WHEN** a client reuses request id `r1` with the same content and different tags
 - **THEN** the write is rejected with `request_id_reused`
 
 ### Requirement: Request ids are remembered for a bounded time
-The system SHALL honor a request id for at least 30 days after its first use. After that the id MAY be forgotten, and a later write with it SHALL be treated as a first use. Forgetting request ids SHALL NOT affect the memories they produced.
+The system SHALL honor a request id for 30 days after its first use. After that the id SHALL be treated as forgotten, whether or not maintenance has removed its record, and a later write with it SHALL be treated as a first use. Forgetting request ids SHALL NOT affect the memories they produced.
 
 #### Scenario: Replay within the window
 - **WHEN** a request is replayed 10 days after the original
@@ -73,8 +77,16 @@ The session-end hook SHALL send a request id derived from the session identity, 
 - **THEN** the store contains one summary for that session
 
 #### Scenario: Summary content changed between attempts
-- **WHEN** the session-end hook retries with the same request id and a different summary text
-- **THEN** the hook treats the `request_id_reused` rejection as already captured, keeps the first summary, and reports success
+- **WHEN** the session-end hook retries with the same request id and a different summary text because the first response was lost
+- **THEN** the hook learns the first summary's id from the `request_id_reused` rejection, stores the current summary under the next fold's request id as superseding it, and reports success
+
+#### Scenario: Nothing observed is dropped when the first summary is unknown
+- **WHEN** a `request_id_reused` rejection does not name the first summary
+- **THEN** the hook keeps its buffered observations, moves to the next fold's request id, and reports success
+
+#### Scenario: A fold settled by another hook run is not settled again
+- **WHEN** a hook run receives its response after another run already settled the same fold and the session recorded new observations
+- **THEN** the late run leaves the scratch unchanged
 
 #### Scenario: Resumed session stores its next summary
 - **WHEN** a session whose summary was already stored resumes and ends again

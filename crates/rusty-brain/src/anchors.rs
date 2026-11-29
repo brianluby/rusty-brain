@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use rb_config::anchor_verify;
 use rb_types::{AnchorObservation, AnchorStatus, HashedAnchor};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Default self-limit of one pass.
 pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(10);
@@ -19,9 +19,12 @@ pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(10);
 const ANCHOR_LIMIT: usize = 5_000;
 /// Observations sent per report request.
 const REPORT_BATCH: usize = 500;
-/// A lock older than this belongs to a pass that died without cleaning up
-/// (a live pass limits itself to seconds), so it is taken over.
-const STALE_LOCK: Duration = Duration::from_secs(120);
+/// Time held back from the comparison loop so that what was compared can
+/// still be reported inside the limit.
+const REPORT_RESERVE: Duration = Duration::from_secs(1);
+/// Longest wait for one report request once the limit has passed. The pass
+/// has already stopped comparing; this only bounds delivering its results.
+const REPORT_GRACE: Duration = Duration::from_secs(5);
 
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -45,49 +48,40 @@ pub struct VerifyReport {
     pub already_running: bool,
 }
 
-/// Holds the per-namespace pass lock; released on drop.
+/// Holds the per-namespace pass lock for as long as it lives.
+///
+/// The lock is an OS advisory lock on a stable per-namespace file, not the
+/// existence of that file: the operating system releases it when the handle
+/// closes, including when the holder crashes, so there is no stale lock to
+/// detect and no window in which two starters can both take over. The file
+/// itself is never deleted.
 #[derive(Debug)]
-pub struct PassLock(PathBuf);
+pub struct PassLock(#[allow(dead_code)] std::fs::File);
 
 impl PassLock {
-    /// Take the lock for `namespace` in `dir`, or `None` when a live pass
-    /// holds it. Created with `create_new`, so two starters cannot both win.
-    pub fn acquire(dir: &Path, namespace: &str) -> std::io::Result<Option<PassLock>> {
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!(
+    /// Path of the lock file for `namespace` in `dir`.
+    pub fn path(dir: &Path, namespace: &str) -> PathBuf {
+        dir.join(format!(
             "anchors-verify-{}.lock",
             &rb_types::content_hash(namespace.as_bytes())[..16]
-        ));
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Some(PassLock(path))),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let age = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-                    match age {
-                        // Abandoned by a pass that died: clear it and retry once.
-                        Some(age) if age > STALE_LOCK => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(None)
+        ))
     }
-}
 
-impl Drop for PassLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    /// Take the lock for `namespace` in `dir`, or `None` when a live pass
+    /// holds it.
+    pub fn acquire(dir: &Path, namespace: &str) -> std::io::Result<Option<PassLock>> {
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Self::path(dir, namespace))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(PassLock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 
@@ -126,6 +120,11 @@ pub fn verify_until(
 }
 
 /// Run one pass for the client's namespace against the project at `cwd`.
+///
+/// `time_limit` bounds the whole pass, not just the comparisons: listing the
+/// anchors and the git calls count against it, and the comparison loop stops
+/// early enough to leave room to report. A pass that runs out of time
+/// reports what it compared and says it was partial.
 pub async fn verify_namespace(
     client: &mut rb_proto::Client,
     cwd: &Path,
@@ -133,6 +132,8 @@ pub async fn verify_namespace(
     namespace: &str,
     time_limit: Duration,
 ) -> anyhow::Result<VerifyReport> {
+    // Held until this function returns, which is after the blocking
+    // comparison task has finished and the results are reported.
     let Some(_lock) =
         PassLock::acquire(lock_dir, namespace).context("taking the verification lock")?
     else {
@@ -141,30 +142,68 @@ pub async fn verify_namespace(
             ..Default::default()
         });
     };
-    let started = Instant::now();
-    let anchors = client
-        .hashed_anchors(ANCHOR_LIMIT)
-        .await
-        .context("listing hashed anchors")?;
+    let deadline = Instant::now() + time_limit;
+    let remaining = move || deadline.saturating_duration_since(Instant::now());
+    let out_of_time = || VerifyReport {
+        partial: true,
+        ..Default::default()
+    };
+
+    let anchors = match tokio::time::timeout(remaining(), client.hashed_anchors(ANCHOR_LIMIT)).await
+    {
+        Ok(listed) => listed.context("listing hashed anchors")?,
+        // The connection may hold a half-read reply; nothing was compared,
+        // so there is nothing to report on it either.
+        Err(_) => return Ok(out_of_time()),
+    };
+    if remaining().is_zero() {
+        return Ok(VerifyReport {
+            anchors: anchors.len(),
+            ..out_of_time()
+        });
+    }
 
     let cwd = cwd.to_path_buf();
     let (observations, mut report, state) = tokio::task::spawn_blocking(move || {
-        let git_timeout = Duration::from_secs(2).min(time_limit);
-        let root = anchor_verify::project_root(&cwd, git_timeout);
-        let state = anchor_verify::observed_repo_state(&root, git_timeout);
+        let git_timeout = || Duration::from_secs(2).min(remaining());
+        let root = anchor_verify::project_root(&cwd, git_timeout());
+        let before = anchor_verify::repo_snapshot(&root, git_timeout());
+        let compare_until = deadline
+            .checked_sub(REPORT_RESERVE.min(time_limit / 10))
+            .unwrap_or(deadline);
         let (observations, report) =
-            verify_until(&anchors, &root, || started.elapsed() >= time_limit);
+            verify_until(&anchors, &root, || Instant::now() >= compare_until);
+        // The observations describe the files as they were DURING the scan.
+        // They may be labelled with a repository state only if that state
+        // was the same before and after; a checkout that moved underneath
+        // the scan leaves them with no state, so they are never trusted for
+        // recall staleness.
+        let after = anchor_verify::repo_snapshot(&root, Duration::from_secs(2));
+        let state = match (before, after) {
+            (Some(before), Some(after)) if before == after => rb_types::ObservedRepoState {
+                head_commit: after.head,
+                worktree_clean: after.clean_worktree,
+            },
+            _ => rb_types::ObservedRepoState::default(),
+        };
         (observations, report, state)
     })
     .await
     .context("verification task failed")?;
 
-    // Whatever was compared is reported, even when the limit cut the pass short.
+    // Whatever was compared is reported, even when the limit cut the pass
+    // short. Each request gets the time left, or a short grace once the
+    // limit has passed, so a stalled daemon cannot hold the pass open.
     for batch in observations.chunks(REPORT_BATCH) {
-        report.recorded += client
-            .report_anchor_observations(batch.to_vec(), state.clone())
-            .await
-            .context("reporting anchor observations")?;
+        let wait = remaining().max(REPORT_GRACE);
+        let sent = client.report_anchor_observations(batch.to_vec(), state.clone());
+        match tokio::time::timeout(wait, sent).await {
+            Ok(recorded) => report.recorded += recorded.context("reporting anchor observations")?,
+            Err(_) => {
+                report.partial = true;
+                break;
+            }
+        }
     }
     Ok(report)
 }

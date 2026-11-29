@@ -185,7 +185,7 @@ fn run() -> serde_json::Value {
     // queue. Never waited on; a failure to launch is ignored. Only when this
     // hook reached a daemon that supports anchor hashes: without one there
     // is nothing to verify, and the pass must not be what starts a daemon.
-    if anchor_hashes && starts_session(&ctx.event) {
+    if launches_anchor_pass(anchor_hashes, &ctx.event) {
         let db = db_path().ok();
         if let Err(e) = rb_agents::spawn_anchor_verify(
             &daemon_bin(),
@@ -281,6 +281,40 @@ fn starts_session(event: &HookEvent) -> bool {
         event,
         HookEvent::SessionStart { .. } | HookEvent::BeforeAgentStart { startup: true, .. }
     )
+}
+
+/// Whether this hook run should launch the background anchor verification:
+/// only at a session start, and only when the hook reached a daemon that
+/// supports anchor hashes.
+fn launches_anchor_pass(anchor_hashes: bool, event: &HookEvent) -> bool {
+    anchor_hashes && starts_session(event)
+}
+
+#[cfg(test)]
+mod anchor_pass_tests {
+    use super::*;
+
+    #[test]
+    fn the_pass_is_launched_only_at_session_start_with_a_capable_daemon() {
+        let start = HookEvent::SessionStart { source: None };
+        let omp_start = HookEvent::BeforeAgentStart {
+            prompt: None,
+            startup: true,
+        };
+        let omp_turn = HookEvent::BeforeAgentStart {
+            prompt: None,
+            startup: false,
+        };
+        let prompt = HookEvent::UserPromptSubmit { prompt: None };
+        assert!(launches_anchor_pass(true, &start));
+        assert!(launches_anchor_pass(true, &omp_start));
+        assert!(
+            !launches_anchor_pass(false, &start),
+            "no capable daemon was reached"
+        );
+        assert!(!launches_anchor_pass(true, &omp_turn));
+        assert!(!launches_anchor_pass(true, &prompt));
+    }
 }
 
 /// Resolve the `rusty-brain` DAEMON binary for auto-start.

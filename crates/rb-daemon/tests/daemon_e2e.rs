@@ -3608,7 +3608,11 @@ async fn request_id_replays_an_identical_write_and_rejects_a_changed_one() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::RequestIdReused(id) if id == "sess-42:end"),
+            matches!(
+                &err,
+                Error::RequestIdReused { request_id, memory_id }
+                    if request_id == "sess-42:end" && memory_id.as_ref() == Some(&first)
+            ),
             "expected request_id_reused, got {err:?}"
         );
     }

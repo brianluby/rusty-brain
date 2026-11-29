@@ -1604,6 +1604,23 @@ mod tests {
         );
         assert_eq!(remembered.structured["id"], id.to_string());
 
+        // The anchor-verification replies are never produced by an MCP tool,
+        // but a raw caller still gets structured JSON, not a panic.
+        let listed = response_to_content(
+            Response::HashedAnchors {
+                anchors: vec![rb_types::HashedAnchor {
+                    memory_id: id.clone(),
+                    anchor: rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, "a.rs")
+                        .unwrap(),
+                }],
+            },
+            now,
+        );
+        assert_eq!(listed.structured["anchors"][0]["memory_id"], id.to_string());
+        let recorded =
+            response_to_content(Response::AnchorObservationsRecorded { recorded: 3 }, now);
+        assert_eq!(recorded.structured["recorded"], 3);
+
         let recalled = response_to_content(
             Response::Recalled {
                 results: vec![SearchResult {
