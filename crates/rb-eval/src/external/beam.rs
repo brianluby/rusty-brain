@@ -95,7 +95,13 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 pub fn load_manifest(path: &Path) -> Result<Manifest> {
-    let m: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+    parse_manifest(&std::fs::read(path)?)
+}
+
+/// Parse and validate manifest bytes. Callers that record a manifest digest
+/// hash these same bytes, so the digest always identifies the parsed input.
+pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
+    let m: Manifest = serde_json::from_slice(bytes)?;
     ensure!(
         m.schema_version == 1 && m.split == "100K",
         "unsupported BEAM manifest"

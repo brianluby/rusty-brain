@@ -50,9 +50,14 @@ def payload(job, cap=None):
         if s.get("reasoning_effort"):
             body["reasoning_effort"] = s["reasoning_effort"]
     else:
+        # claude-opus-5-5 rejects thinking={"type": "disabled"}, so a frozen plan
+        # without thinking cannot be honoured; refuse it instead of silently
+        # enabling thinking the plan never recorded.
+        require(s.get("thinking") == "enabled" and s.get("reasoning_effort"),
+                "claude-opus-5-5 cannot run with thinking disabled; freeze --judge-effort")
         body = dict(common, system=p["system"], messages=[{"role": "user", "content": p["user"]}],
                     thinking={"type": "adaptive", "display": "omitted"},
-                    output_config={"effort": s.get("reasoning_effort", "low")})
+                    output_config={"effort": s["reasoning_effort"]})
     if "temperature" in s:
         require(provider != "anthropic", "Opus 5.5 requires omitting temperature; freeze --judge-no-temperature")
         body["temperature"] = s["temperature"]
@@ -77,6 +82,14 @@ def parse(provider, body, raw_bytes):
     return {"text": text, "finish_reason": finish, "usage": usage, "provider_model": data["model"],
             "provider_response_id": data.get("id"), "raw_response_sha256": digest(raw_bytes),
             "cost_micro_usd_upper_bound": micro_cost(provider, tokens_in, tokens_out, cache_write, cache_read)}
+
+
+def sync_path(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class Budget:
@@ -109,8 +122,27 @@ class Budget:
             write_json(path / "reservation.json", {"job_id": job["job_id"], "request_sha256": job["request_sha256"],
                        "payload_sha256": digest(canonical(body)), "reserved_micro_usd": amount, "provider": provider,
                        "max_tokens": body["max_tokens"]})
+            # The reservation must survive power loss before any paid call is
+            # sent, or a restart could spend past the ceiling.
+            for durable in (path / "reservation.json", path, self.root):
+                sync_path(durable)
             self.used += amount
         return path, amount
+
+    def recorded(self, attempt, job, body):
+        """Receipt of an attempt whose provider outcome is already on disk.
+
+        A reservation without a receipt has an unknown outcome and stays
+        blocked; `reserve` refuses it.
+        """
+        path = self.root / attempt
+        if not (path / "receipt.json").exists():
+            return None
+        reservation = read_json(path / "reservation.json")
+        require(reservation["request_sha256"] == job["request_sha256"]
+                and reservation["payload_sha256"] == digest(canonical(body)),
+                "recorded attempt belongs to a different request")
+        return read_json(path / "receipt.json")
 
     def settle(self, path, reserved, receipt):
         with self.lock:
@@ -127,12 +159,17 @@ class Runner:
         self.next_start = 0
         self.stop = threading.Event()
 
-    def call(self, provider, body):
+    def pace(self):
+        # Wait for the dispatch slot before reserving, then re-check the stop
+        # flag: another worker may have failed while this one slept.
         with self.clock_lock:
             delay = max(0, self.next_start - time.monotonic())
             self.next_start = max(time.monotonic(), self.next_start) + self.interval
         if delay:
             time.sleep(delay)
+        require(not self.stop.is_set(), "execution stopped")
+
+    def call(self, provider, body):
         key = os.environ[KEY_ENV[provider]]
         headers = {"Content-Type": "application/json"}
         if provider.startswith("deepseek"):
@@ -156,13 +193,17 @@ class Runner:
         caps = [job["settings"]["max_output_tokens"], job["settings"]["retry_max_output_tokens"]]
         for retry, cap in enumerate(caps):
             provider, body = payload(job, cap)
-            path, reserved = self.budget.reserve(f"{job['job_id']}-{retry}", job, provider, body)
-            started = time.monotonic()
-            raw = self.call(provider, body)
-            receipt = parse(provider, body, raw)
-            receipt["elapsed_s"] = time.monotonic() - started
-            self.budget.settle(path, reserved, receipt)
-            attempts.append(str(path.name))
+            attempt = f"{job['job_id']}-{retry}"
+            receipt = self.budget.recorded(attempt, job, body)
+            if receipt is None:
+                self.pace()
+                path, reserved = self.budget.reserve(attempt, job, provider, body)
+                started = time.monotonic()
+                raw = self.call(provider, body)
+                receipt = parse(provider, body, raw)
+                receipt["elapsed_s"] = time.monotonic() - started
+                self.budget.settle(path, reserved, receipt)
+            attempts.append(attempt)
             if receipt["finish_reason"] in ("length", "max_tokens"):
                 continue
             require(receipt["finish_reason"] in ("stop", "end_turn"), "unexpected provider finish reason")

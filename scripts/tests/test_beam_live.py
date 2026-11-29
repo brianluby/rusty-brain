@@ -13,6 +13,8 @@ def job(model="deepseek-flash", kind="answer"):
     settings = {"model": model, "max_output_tokens": 1024, "retry_max_output_tokens": 2048}
     if model == "deepseek-flash":
         settings.update(thinking="enabled", reasoning_effort="high")
+    if model == "claude-opus-5-5":
+        settings.update(thinking="enabled", reasoning_effort="low")
     return M["M"]["job"](kind, "fixture", settings, {"system": "fixture", "user": "Reply READY"})
 
 
@@ -50,6 +52,12 @@ class LiveTest(unittest.TestCase):
         j = job("claude-opus-5-5", "judge")
         j["settings"]["temperature"] = 0
         with self.assertRaisesRegex(ValueError, "omitting temperature"):
+            M["payload"](j)
+
+    def test_opus_plan_without_thinking_is_rejected_not_silently_changed(self):
+        j = job("claude-opus-5-5", "judge")
+        del j["settings"]["thinking"], j["settings"]["reasoning_effort"]
+        with self.assertRaisesRegex(ValueError, "cannot run with thinking disabled"):
             M["payload"](j)
 
     def test_private_reasoning_not_persisted_and_cost_rounds_up(self):
@@ -110,6 +118,52 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(len(result["attempts"]), 2)
         self.assertEqual(runner.budget.used, 36)
         self.assertEqual(call.call_args_list[1].args[1]["max_tokens"], 2048)
+
+    def test_length_receipt_resumes_at_the_declared_retry(self):
+        runner = M["Runner"](self.budget(), 0)
+        with mock.patch.object(runner, "call", side_effect=[deepseek("length"), TimeoutError()]):
+            with self.assertRaises(TimeoutError):
+                runner.execute(job())
+        # Attempt 0 has a receipt; attempt 1 is reservation-only and stays blocked.
+        with mock.patch.object(runner, "call") as call:
+            with self.assertRaisesRegex(ValueError, "attempt already exists"):
+                runner.execute(job())
+            call.assert_not_called()
+
+    def test_interrupted_length_receipt_continues_without_repaying(self):
+        runner = M["Runner"](self.budget(), 0)
+        j = job()
+        with mock.patch.object(runner, "call", return_value=deepseek("length")):
+            with mock.patch.object(runner, "pace", side_effect=[None, KeyboardInterrupt()]):
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.execute(j)
+        with mock.patch.object(runner, "call", return_value=deepseek()) as call:
+            result = runner.execute(j)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[1]["max_tokens"], 2048)
+        self.assertEqual(len(result["attempts"]), 2)
+        self.assertEqual(runner.budget.used, 36)
+
+    def test_success_receipt_rebuilds_the_final_response_without_a_call(self):
+        runner = M["Runner"](self.budget(), 0)
+        j = job()
+        with mock.patch.object(runner, "call", return_value=deepseek()):
+            first = runner.execute(j)
+        (runner.budget.root / (j["job_id"] + ".json")).unlink()
+        with mock.patch.object(runner, "call") as call:
+            self.assertEqual(runner.execute(j), first)
+            call.assert_not_called()
+
+    def test_stop_set_during_the_dispatch_wait_prevents_the_call(self):
+        runner = M["Runner"](self.budget(), 0)
+        runner.next_start = M["time"].monotonic() + 0.05
+        with mock.patch.dict(runner.pace.__func__.__globals__["time"].__dict__,
+                             {"sleep": lambda _s: runner.stop.set()}):
+            with mock.patch.object(runner, "call") as call:
+                with self.assertRaisesRegex(ValueError, "execution stopped"):
+                    runner.execute(job())
+                call.assert_not_called()
+        self.assertEqual(runner.budget.used, 0)
 
     def test_judge_output_must_be_valid_before_completion(self):
         runner = M["Runner"](self.budget(), 0)

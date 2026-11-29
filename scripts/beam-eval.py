@@ -57,7 +57,7 @@ def read_lines(path):
 
 
 def write_json(path, value):
-    with Path(path).open("x") as f:
+    with Path(path).open("x", encoding="utf-8") as f:
         json.dump(value, f, indent=2, ensure_ascii=False, allow_nan=False)
         f.write("\n")
 
@@ -139,7 +139,7 @@ def fetch(args):
         with prompt_path.open("xb") as f:
             f.write(data)
     if args.embedding_cache:
-        source = (REPO / "crates/rb-embed/src/local.rs").read_text()
+        source = (REPO / "crates/rb-embed/src/local.rs").read_text(encoding="utf-8")
         block = source.split("pub const ALL_MINILM_L6_V2:", 1)[1].split("/// Map a model", 1)[0]
         revision = re.search(r'revision: "([a-f0-9]{40})"', block)[1]
         pins = re.findall(r'name: "([^"/]+)",\s*sha256: "([a-f0-9]{64})"', block)
@@ -151,9 +151,9 @@ def fetch(args):
         reference = root.parent.parent / "refs" / revision
         reference.parent.mkdir(parents=True, exist_ok=True)
         if reference.exists():
-            require(reference.read_text() == revision, "embedding cache ref differs")
+            require(reference.read_text(encoding="utf-8") == revision, "embedding cache ref differs")
         else:
-            with reference.open("x") as f:
+            with reference.open("x", encoding="utf-8") as f:
                 f.write(revision)
     print("Pinned inputs verified; no model calls made.")
 
@@ -252,7 +252,7 @@ def judges(args):
     reader_jobs = read_lines(args.plan / "reader-jobs.jsonl")
     answers = responses(args.responses, reader_jobs)
     questions = index(read_json(args.plan / "questions.json"), "question_id")
-    template = (args.plan / "judge_prompt.txt").read_text()
+    template = (args.plan / "judge_prompt.txt").read_text(encoding="utf-8")
     require("<rubric_item>" in template and "<llm_response>" in template, "invalid judge template")
     jobs = []
     for reader in reader_jobs:
