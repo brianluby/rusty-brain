@@ -202,7 +202,7 @@ fn record_and_respond(req: Request, observed: &mut Observed, corpus: &MockCorpus
                 issued_id: id.to_string(),
                 anchors,
             });
-            Response::Remembered { id }
+            Response::Remembered { replay: false, id }
         }
         Request::Context => Response::ContextResult {
             context: rb_types::ProjectContext {

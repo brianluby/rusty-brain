@@ -38,6 +38,13 @@ pub struct Client<S = UnixStream> {
     /// Whether the daemon accepts durable curation intent on write requests.
     supports_human_curation: bool,
     supports_legacy_quarantine: bool,
+    /// Whether the daemon advertised [`crate::CAP_REQUEST_IDS`].
+    supports_request_ids: bool,
+    /// Request id for the NEXT remember only (see
+    /// [`Client::set_next_request_id`]).
+    next_request_id: Option<String>,
+    /// Whether the most recent remember was answered as a replay.
+    last_remember_replayed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +140,9 @@ where
                 .capabilities
                 .iter()
                 .any(|c| c == crate::CAP_LEGACY_QUARANTINE),
+            supports_request_ids: ack.capabilities.iter().any(|c| c == crate::CAP_REQUEST_IDS),
+            next_request_id: None,
+            last_remember_replayed: false,
         })
     }
 
@@ -143,6 +153,37 @@ where
     #[must_use]
     pub fn supports_anchors(&self) -> bool {
         self.supports_anchors
+    }
+
+    /// Whether the daemon honors `Remember.request_id`
+    /// ([`crate::CAP_REQUEST_IDS`]).
+    #[must_use]
+    pub fn supports_request_ids(&self) -> bool {
+        self.supports_request_ids
+    }
+
+    /// Attach an idempotency key to the NEXT remember on this client (any of
+    /// the `remember*` methods); it is consumed by that call. A malformed id
+    /// is rejected here, before anything touches the wire. When the daemon
+    /// did not advertise [`crate::CAP_REQUEST_IDS`] the id is dropped and the
+    /// write behaves as it always has: an old daemon would ignore the field,
+    /// so sending it would only pretend to be idempotent. Returns whether the
+    /// id will be sent.
+    pub fn set_next_request_id(&mut self, request_id: String) -> Result<bool> {
+        rb_types::validate_request_id(&request_id)?;
+        if !self.supports_request_ids {
+            self.next_request_id = None;
+            return Ok(false);
+        }
+        self.next_request_id = Some(request_id);
+        Ok(true)
+    }
+
+    /// Whether the most recent remember was answered as a replay of an
+    /// earlier request id (nothing was written; the id names the original).
+    #[must_use]
+    pub fn last_remember_replayed(&self) -> bool {
+        self.last_remember_replayed
     }
 
     /// Whether the daemon advertised support for persistent human curation.
@@ -486,6 +527,10 @@ where
         allow_curated_supersede: bool,
         legacy_unknown: bool,
     ) -> Result<MemoryId> {
+        // Consumed up front so an early rejection cannot leak the id onto a
+        // later, unrelated remember.
+        let request_id = self.next_request_id.take();
+        self.last_remember_replayed = false;
         // Mirrors the engine-side check so a bad EXPLICIT value fails fast and
         // with the same error class the daemon would round-trip back. None
         // carries no prior and is always valid.
@@ -512,10 +557,14 @@ where
                 evidence,
                 human_curated: human_curated.then_some(true),
                 allow_curated_supersede: allow_curated_supersede.then_some(true),
+                request_id,
             })
             .await?;
         match resp {
-            Resp::Remembered { id } => Ok(id),
+            Resp::Remembered { id, replay } => {
+                self.last_remember_replayed = replay;
+                Ok(id)
+            }
             other => Err(self.unexpected(other)),
         }
     }
@@ -1262,6 +1311,7 @@ mod wrapper_tests {
                         assert_eq!(anchors[0].start_line, Some(3));
                     }
                     Response::Remembered {
+                        replay: false,
                         id: fixed_id.clone(),
                     }
                 }

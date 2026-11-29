@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::str::FromStr;
 
-use rb_agents::DaemonClient;
+use rb_agents::{DaemonClient, KeyedCapture};
 use rb_agents::{HookResult, InjectionEvent};
 use rb_types::{MemoryId, MemoryType};
 
@@ -928,18 +928,43 @@ async fn fold_session_summary(
     let Some(client) = client else {
         return continue_only();
     };
-    if let Some(new_id) =
-        store_session_summary(client, content, data.prior_summary_id.as_deref(), anchors).await
+    // Every attempt at THIS fold sends the same request id (openspec
+    // `idempotent-writes`), so a retry after a lost response is answered with
+    // the first summary instead of storing a second one.
+    let request_id = scratch.fold_request_id(match mode {
+        FoldMode::End => "session_end",
+        FoldMode::Checkpoint => "session_checkpoint",
+    });
+    match store_session_summary(
+        client,
+        request_id,
+        content,
+        data.prior_summary_id.as_deref(),
+        anchors,
+    )
+    .await
     {
-        let new_id = new_id.to_string();
-        match mode {
-            // Stored: reset the buffer, retaining the new id so a resumed session
-            // supersedes THIS summary instead of duplicating it.
-            FoldMode::End => scratch.mark_folded(Some(&new_id)),
-            // Stored: retain observations so the next checkpoint summary includes
-            // both early and late turns while superseding this live summary.
-            FoldMode::Checkpoint => scratch.mark_checkpointed(&new_id),
+        KeyedCapture::Stored(new_id) => {
+            let new_id = new_id.to_string();
+            match mode {
+                // Stored: reset the buffer, retaining the new id so a resumed session
+                // supersedes THIS summary instead of duplicating it.
+                FoldMode::End => scratch.mark_folded(Some(&new_id)),
+                // Stored: retain observations so the next checkpoint summary includes
+                // both early and late turns while superseding this live summary.
+                FoldMode::Checkpoint => scratch.mark_checkpointed(&new_id),
+            }
         }
+        // An earlier attempt at this fold was stored with different text (the
+        // fold changed between retries). The first summary stands: settle the
+        // fold so the next one gets a fresh request id. Its memory id is not
+        // known here, so the prior summary id is left as it was.
+        KeyedCapture::AlreadyCaptured => match mode {
+            FoldMode::End => scratch.mark_folded(data.prior_summary_id.as_deref()),
+            FoldMode::Checkpoint => scratch.advance_fold(),
+        },
+        // Degraded write: leave the scratch intact for a retry.
+        KeyedCapture::Failed => {}
     }
     continue_only()
 }
@@ -983,10 +1008,11 @@ fn session_file_anchors(data: &ScratchData, git_files: &[String]) -> Vec<rb_type
 /// or `None` on any best-effort failure.
 async fn store_session_summary(
     client: &mut DaemonClient,
+    request_id: String,
     content: String,
     prior_summary_id: Option<&str>,
     anchors: Vec<rb_types::MemoryAnchor>,
-) -> Option<MemoryId> {
+) -> KeyedCapture {
     let tags = vec!["hook".to_string(), "session-summary".to_string()];
     // A non-None id that fails to parse is a (rare) corrupt scratch: log it and
     // degrade to a plain store. The prior summary may then go un-superseded —
@@ -1001,7 +1027,8 @@ async fn store_session_summary(
     // A mixed session summary is agent-attested. An observed command does not
     // prove every bundled claim; result statuses are stated separately in text.
     client
-        .remember_anchored(
+        .remember_anchored_keyed(
+            request_id,
             content,
             None,
             MemoryType::Insight,
@@ -1164,6 +1191,12 @@ mod tests {
         issued: Vec<MemoryId>,
         archives: Vec<MemoryId>,
         refused_archives: Vec<MemoryId>,
+        /// Advertise request-id support and keep a ledger like the daemon's.
+        request_ids_supported: bool,
+        /// The request id on each Remember that arrived, in order.
+        request_ids: Vec<Option<String>>,
+        /// request id -> (content it was first used with, memory id issued).
+        ledger: std::collections::HashMap<String, (String, MemoryId)>,
     }
 
     /// Accept ONE connection, handshake-ack, then answer every Remember on it with
@@ -1187,7 +1220,14 @@ mod tests {
                 // The mock plays a CURRENT daemon: advertise anchor support
                 // so the fail-open DaemonClient forwards anchors and the
                 // auto-anchor e2e below can assert them.
-                capabilities: vec![rb_proto::CAP_ANCHORS.to_string()],
+                capabilities: if state.lock().await.request_ids_supported {
+                    vec![
+                        rb_proto::CAP_ANCHORS.to_string(),
+                        rb_proto::CAP_REQUEST_IDS.to_string(),
+                    ]
+                } else {
+                    vec![rb_proto::CAP_ANCHORS.to_string()]
+                },
             },
         )
         .await;
@@ -1198,14 +1238,33 @@ mod tests {
                     supersedes,
                     anchors,
                     evidence,
+                    request_id,
                     ..
                 } => {
-                    let id = MemoryId::new();
                     let mut s = state.lock().await;
-                    s.remembers.push((content, supersedes, anchors));
-                    s.evidence.push(evidence);
-                    s.issued.push(id.clone());
-                    Response::Remembered { id }
+                    s.request_ids.push(request_id.clone());
+                    // The daemon's ledger rule: an identical repeat replays,
+                    // a repeat with different content is rejected.
+                    let known = request_id.as_ref().and_then(|r| s.ledger.get(r).cloned());
+                    match known {
+                        Some((first, id)) if first == content => {
+                            Response::Remembered { replay: true, id }
+                        }
+                        Some(_) => Response::Error {
+                            kind: "request_id_reused".into(),
+                            message: "request id reused with different arguments: mock".into(),
+                        },
+                        None => {
+                            let id = MemoryId::new();
+                            if let Some(r) = request_id {
+                                s.ledger.insert(r, (content.clone(), id.clone()));
+                            }
+                            s.remembers.push((content, supersedes, anchors));
+                            s.evidence.push(evidence);
+                            s.issued.push(id.clone());
+                            Response::Remembered { replay: false, id }
+                        }
+                    }
                 }
                 Request::Delete { id } => {
                     let mut s = state.lock().await;
@@ -2941,6 +3000,138 @@ mod tests {
         assert!(!scratch.read().facts[0].retired);
         assert_eq!(state.lock().await.archives.last(), Some(&protected));
         assert_eq!(state.lock().await.archives.len(), 3);
+        server.abort();
+    }
+
+    /// Connect a hook client to a mock daemon with the given request-id support.
+    async fn keyed_mock(
+        dir: &Path,
+        request_ids_supported: bool,
+    ) -> (
+        DaemonClient,
+        Arc<Mutex<MockObserved>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let socket = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(MockObserved {
+            request_ids_supported,
+            ..Default::default()
+        }));
+        let server = tokio::spawn(serve_remembers(listener, Arc::clone(&state)));
+        let client = DaemonClient::connect(
+            &socket,
+            Namespace::Project("rb-request-id-test".into()),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .expect("connect to the mock daemon");
+        (client, state, server)
+    }
+
+    #[tokio::test]
+    async fn session_end_run_twice_after_a_lost_response_stores_one_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        scratch.append(scratch::Kind::Command, "cargo test");
+        let before_fold = scratch.read();
+
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let first_id = scratch.read().prior_summary_id.expect("summary stored");
+
+        // The response was lost: the hook never recorded the fold, so the
+        // scratch is exactly as it was and the whole fold runs again.
+        scratch.write(&before_fold);
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1, "one summary stored");
+        assert_eq!(observed.request_ids.len(), 2, "two attempts were sent");
+        assert!(observed.request_ids[0].is_some());
+        assert_eq!(
+            observed.request_ids[0], observed.request_ids[1],
+            "every attempt at the same fold sends the same request id"
+        );
+        let after = scratch.read();
+        assert_eq!(
+            after.prior_summary_id.as_deref(),
+            Some(first_id.as_str()),
+            "the replay names the first summary"
+        );
+        assert!(
+            after.is_empty(),
+            "the replayed fold still resets the buffer"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_end_retry_with_changed_text_keeps_the_first_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        let before_fold = scratch.read();
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        // Lost response, and the retry folds different text.
+        scratch.write(&before_fold);
+        scratch.append(scratch::Kind::Command, "cargo clippy");
+        let result = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        assert!(result.continue_execution, "the hook reports success");
+
+        let stored = state.lock().await.remembers.len();
+        assert_eq!(stored, 1, "the first summary stands; nothing new stored");
+        let settled = scratch.read();
+        assert!(settled.is_empty(), "already captured: the buffer is reset");
+        assert_eq!(settled.fold_generation, 1, "the fold is settled");
+
+        // The session resumes: its next fold is a new one, not a retry.
+        scratch.append(scratch::Kind::File, "src/next.rs");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 2, "the resumed fold is stored");
+        assert_ne!(observed.request_ids[1], observed.request_ids[2]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resumed_session_gets_a_new_request_id_and_supersedes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        scratch.append(scratch::Kind::File, "src/more.rs");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 2);
+        assert_ne!(observed.request_ids[0], observed.request_ids[1]);
+        assert_eq!(
+            observed.remembers[1].1.as_ref(),
+            observed.issued.first(),
+            "the resumed fold supersedes the first summary"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_the_capability_is_sent_no_request_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path(), false).await;
+        let scratch = scratch_at(tmp.path());
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1, "stored as it always was");
+        assert_eq!(observed.request_ids, vec![None]);
+        assert!(scratch.read().prior_summary_id.is_some());
         server.abort();
     }
 

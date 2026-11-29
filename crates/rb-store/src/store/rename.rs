@@ -139,6 +139,23 @@ impl SqliteStore {
                 )
                 .map_err(storage_err)?;
 
+            // Re-key the request-id ledger (migration 016) so a retry after
+            // the rename still replays. On a merge the destination may already
+            // hold the same request id; its row wins and the stranded source
+            // row is dropped.
+            self.conn
+                .execute(
+                    "UPDATE OR IGNORE remember_requests SET namespace = ?1 WHERE namespace = ?2",
+                    rusqlite::params![new_str, old_str],
+                )
+                .map_err(storage_err)?;
+            self.conn
+                .execute(
+                    "DELETE FROM remember_requests WHERE namespace = ?1",
+                    rusqlite::params![old_str],
+                )
+                .map_err(storage_err)?;
+
             // Re-key the vec0 partition rows: point DELETE + INSERT per row,
             // unchanged embedding bytes.
             let mut vectors: u64 = 0;

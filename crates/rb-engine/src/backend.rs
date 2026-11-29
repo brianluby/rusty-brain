@@ -151,6 +151,33 @@ pub trait MemoryBackend: Send + Sync {
     ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
         Ok(None)
     }
+
+    /// The ledger record for an idempotent-write request id (openspec
+    /// `idempotent-writes`), if the backend remembers it. The default is a
+    /// backend without a ledger: nothing is ever remembered.
+    async fn request_record(
+        &self,
+        _ns: Namespace,
+        _request_id: String,
+    ) -> rb_types::Result<Option<rb_types::RequestRecord>> {
+        Ok(None)
+    }
+
+    /// Write `note` under a request id, optionally superseding a prior
+    /// memory, deciding first-use vs replay vs reuse atomically with the
+    /// write. Backends without a ledger refuse: silently storing would
+    /// pretend to an idempotency guarantee they cannot keep.
+    async fn write_keyed(
+        &self,
+        _note: MemoryNote,
+        _embedding: Option<Vec<f32>>,
+        _supersedes: Option<(MemoryId, bool)>,
+        _key: rb_types::RequestKey,
+    ) -> rb_types::Result<rb_types::KeyedWrite> {
+        Err(rb_types::Error::InvalidArgument(
+            "this backend does not support request ids".to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]

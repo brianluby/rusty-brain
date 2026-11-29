@@ -1168,6 +1168,7 @@ async fn handle_connection(
             rb_proto::CAP_ANCHORS.to_string(),
             CAP_HUMAN_CURATION.to_string(),
             rb_proto::CAP_LEGACY_QUARANTINE.to_string(),
+            rb_proto::CAP_REQUEST_IDS.to_string(),
         ],
     };
     write_frame(&mut framed, &ack).await?;
@@ -1925,7 +1926,43 @@ where
             evidence,
             human_curated,
             allow_curated_supersede,
+            request_id,
         } => {
+            // Idempotent writes (openspec `idempotent-writes`): validate the
+            // id and digest every caller-supplied field BEFORE anything is
+            // moved, so a repeat can be told apart from a reuse with
+            // different arguments. The digest covers the wire request with
+            // the id itself removed.
+            let request_key = match request_id {
+                None => None,
+                Some(request_id) => {
+                    let args = Request::Remember {
+                        legacy_unknown,
+                        content: content.clone(),
+                        context: context.clone(),
+                        memory_type,
+                        importance,
+                        keywords: keywords.clone(),
+                        tags: tags.clone(),
+                        related_files: related_files.clone(),
+                        confidence,
+                        supersedes: supersedes.clone(),
+                        anchors: anchors.clone(),
+                        evidence: evidence.clone(),
+                        human_curated,
+                        allow_curated_supersede,
+                        request_id: None,
+                    };
+                    let canonical = match serde_json::to_vec(&args) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return error_to_response(Error::Serialization(e.to_string())),
+                    };
+                    match rb_types::RequestKey::new(request_id, &canonical) {
+                        Ok(key) => Some(key),
+                        Err(e) => return error_to_response(e),
+                    }
+                }
+            };
             // Trust-class ladder (Vikunja #63): NO caller states a class on
             // the wire — only evidence. The daemon derives the class
             // server-side against the kernel-verified channel; an
@@ -1968,22 +2005,33 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
-            let remembered = match supersedes {
-                Some(old) => {
+            let remembered = match (request_key, supersedes) {
+                (Some(key), supersedes) => {
                     engine
-                        .remember_superseding(input, old, allow_curated_supersede)
+                        .remember_keyed(
+                            input,
+                            supersedes.map(|old| (old, allow_curated_supersede)),
+                            key,
+                        )
                         .await
                 }
-                None => engine.remember(input).await,
+                (None, Some(old)) => engine
+                    .remember_superseding(input, old, allow_curated_supersede)
+                    .await
+                    .map(|id| (id, false)),
+                (None, None) => engine.remember(input).await.map(|id| (id, false)),
             };
             match remembered {
-                Ok(mut id) => {
+                // A replay wrote nothing: it returns the first request's
+                // memory id and skips the post-write hook dedup.
+                Ok((id, true)) => Response::Remembered { id, replay: true },
+                Ok((mut id, false)) => {
                     // Automatic hook dedup remains separately guarded in the
                     // transactional store seam.
                     if provenance.origin_source.as_deref() == Some("hook") {
                         id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
                     }
-                    Response::Remembered { id }
+                    Response::Remembered { id, replay: false }
                 }
                 Err(e) => error_to_response(e),
             }

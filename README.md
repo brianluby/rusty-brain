@@ -214,6 +214,11 @@ rusty-brain remember "We use a single-writer daemon over SQLite WAL" \
 rusty-brain remember "cargo test -p rb-store passes in 41s on CI #4821" \
   --type bug_fix --commit $(git rev-parse HEAD) --evidence-ci "run-4821"
 
+# make a write safe to retry (scripts, flaky networks): the same --request-id
+# with the same arguments returns the first memory and stores nothing new
+rusty-brain remember "Deploys go out on Tuesdays" --type insight \
+  --request-id deploy-day-2026-11
+
 
 # recall by free-text query (hybrid keyword + vector + graph)
 rusty-brain recall "how is writing serialized?" --limit 5
@@ -263,6 +268,15 @@ echo "$JSON" | rusty-brain restore -
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
+and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
+`remember` with the same id and identical arguments prints the original memory
+id (with `"replay":true` under `--json`) and writes nothing; the same id with
+any different argument is rejected as `request id reused with different
+arguments`. A write that fails does not use up its id. The daemon must be
+upgraded and restarted to honor request ids; against an older daemon the CLI
+warns and stores without one.
 
 `human_curated` defaults to false. It protects authored state from automatic
 duplicate collapse, policy review, importance/confidence maintenance and retention.

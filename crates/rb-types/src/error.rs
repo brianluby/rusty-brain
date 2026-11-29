@@ -46,6 +46,13 @@ pub enum Error {
     /// anything the client declares). Client-safe: the message is guidance.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    /// A remember reused a request id with different arguments (openspec
+    /// `idempotent-writes`). Carries the request id. Client-safe guidance:
+    /// nothing was stored and the original memory is unchanged. Distinct
+    /// variant so a retrying client (the session-end hook) can classify it
+    /// as "already captured" without matching message text.
+    #[error("request id reused with different arguments: {0}")]
+    RequestIdReused(String),
     #[error("io error ({kind:?}): {message}")]
     IoKind {
         kind: std::io::ErrorKind,

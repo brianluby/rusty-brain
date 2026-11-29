@@ -28,7 +28,7 @@ pub use capability::{
 pub use claude_code::ClaudeCodeCli;
 pub use cli::{agent_for, AgentCli, AgentId};
 pub use codex::CodexCli;
-pub use daemon::{AutoStart, DaemonClient};
+pub use daemon::{AutoStart, DaemonClient, KeyedCapture};
 pub use event::{HookContext, HookEvent, HookResult, InjectionEvent};
 pub use gemini::GeminiCli;
 pub use install::{

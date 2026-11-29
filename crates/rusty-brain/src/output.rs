@@ -193,8 +193,11 @@ pub fn render_get(memory: &Option<MemoryNote>, json: bool) -> String {
 }
 
 /// Render a remembered id (json: an object `{ "id": "<uuid>" }`).
-pub fn render_remembered(id: &rb_types::MemoryId, json: bool) -> String {
-    if json {
+pub fn render_remembered(id: &rb_types::MemoryId, replay: bool, json: bool) -> String {
+    if json && replay {
+        // A repeated `--request-id`: `id` is the memory the first call stored.
+        format!("{{\"id\":\"{id}\",\"replay\":true}}")
+    } else if json {
         format!("{{\"id\":\"{id}\"}}")
     } else {
         format!("Remembered {id}")

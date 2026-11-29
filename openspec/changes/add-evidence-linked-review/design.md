@@ -111,7 +111,8 @@ The CLI opens one connection bound to the project namespace and one bound to glo
 A ledger table maps `(namespace, request_id)` to the stored memory id and a SHA-256 digest of the canonicalized caller-supplied arguments. The ledger row is written in the same transaction as the memory. Rows older than 30 days are pruned by an existing maintenance job.
 
 - **Why a digest**: detects reuse with different arguments without storing a second copy of the content.
-- The SessionEnd id is derived from the harness session id and the capture kind. When the retry's summary text differs, the daemon answers `request_id_reused`; the hook treats that as "already captured".
+- The SessionEnd id is derived from the harness session id, the capture kind and a per-session fold counter kept in the scratch file. The counter was added during implementation: a session can end, resume and end again, and without it the second, legitimately new summary would collide with the first id and be dropped as "already captured". The counter advances only when a fold is settled (stored, replayed, or rejected as reused), so retries of one fold still share an id.
+- A write-path prune runs inside each keyed write as well as in the maintenance jobs, because every job is opt-in and the ledger must stay bounded without them. When the retry's summary text differs, the daemon answers `request_id_reused`; the hook treats that as "already captured".
 
 ### D13. Verify at injection, sweep in the background
 

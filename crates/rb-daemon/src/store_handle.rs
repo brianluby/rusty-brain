@@ -143,6 +143,19 @@ enum WriteCommand {
         allow_curated_supersede: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Insert under an idempotent-write request id (openspec
+    /// `idempotent-writes`), optionally superseding.
+    InsertKeyed {
+        note: Box<MemoryNote>,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<(MemoryId, bool)>,
+        key: rb_types::RequestKey,
+        reply: oneshot::Sender<Result<rb_types::KeyedWrite>>,
+    },
+    /// Forget request ids past their retention window.
+    PruneRequestLedger {
+        reply: oneshot::Sender<Result<u64>>,
+    },
     Update {
         namespace: Namespace,
         id: MemoryId,
@@ -1245,6 +1258,15 @@ impl StoreHandle {
         .await
     }
 
+    /// Forget idempotent-write request ids past their 30-day retention
+    /// window (openspec `idempotent-writes`). Returns how many were dropped;
+    /// never touches a memory. Runs through the single writer.
+    pub async fn prune_request_ledger(&self) -> Result<u64> {
+        let (reply, rx) = oneshot::channel();
+        self.send_write(WriteCommand::PruneRequestLedger { reply }, rx)
+            .await
+    }
+
     /// Every namespace with memory rows, for the scheduled retention job's
     /// per-namespace pass. Reads via the pool.
     pub async fn retention_namespaces(&self) -> Result<Vec<Namespace>> {
@@ -1756,6 +1778,92 @@ fn writer_loop(
                         let _ = reply.send(Err(e));
                     }
                 }
+                if !writer_usable {
+                    break;
+                }
+            }
+            WriteCommand::InsertKeyed {
+                note,
+                embedding,
+                supersedes,
+                key,
+                reply,
+            } => {
+                let namespace = note.namespace.clone();
+                let id = note.id.clone();
+                let mut written = None;
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        written = Some(s.insert_memory_keyed(
+                            &note,
+                            embedding.as_deref(),
+                            supersedes.as_ref().map(|(old, allow)| (old, *allow)),
+                            &key,
+                            chrono::Utc::now().timestamp(),
+                        )?);
+                        Ok(())
+                    },
+                );
+                let writer_usable = report.writer_usable;
+                let result = report.result.and_then(|()| {
+                    written.ok_or_else(|| {
+                        Error::Storage("keyed write completed without an outcome".to_string())
+                    })
+                });
+                match result {
+                    Ok((outcome, seqs)) => {
+                        // A replay wrote nothing, so it publishes nothing.
+                        if let Some((created_seq, archived_seq)) = seqs {
+                            publish_change(
+                                &events,
+                                MemoryChanged {
+                                    id,
+                                    namespace: namespace.clone(),
+                                    kind: ChangeKind::Created,
+                                    seq: Some(created_seq),
+                                },
+                            );
+                            if let (Some(archived_seq), Some((old, _))) = (archived_seq, supersedes)
+                            {
+                                publish_change(
+                                    &events,
+                                    MemoryChanged {
+                                        id: old,
+                                        namespace,
+                                        kind: ChangeKind::Archived,
+                                        seq: Some(archived_seq),
+                                    },
+                                );
+                            }
+                        }
+                        let _ = reply.send(Ok(outcome));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
+                if !writer_usable {
+                    break;
+                }
+            }
+            WriteCommand::PruneRequestLedger { reply } => {
+                let mut dropped = 0;
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        dropped = s.prune_request_ledger(chrono::Utc::now().timestamp())?;
+                        Ok(())
+                    },
+                );
+                let writer_usable = report.writer_usable;
+                let _ = reply.send(report.result.map(|()| dropped));
                 if !writer_usable {
                     break;
                 }
@@ -2501,6 +2609,33 @@ impl MemoryBackend for StoreHandle {
             embedding,
             old,
             allow_curated_supersede,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
+    async fn request_record(
+        &self,
+        ns: Namespace,
+        request_id: String,
+    ) -> Result<Option<rb_types::RequestRecord>> {
+        self.with_read(move |store| store.request_record(&ns, &request_id))
+            .await
+    }
+
+    async fn write_keyed(
+        &self,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<(MemoryId, bool)>,
+        key: rb_types::RequestKey,
+    ) -> Result<rb_types::KeyedWrite> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::InsertKeyed {
+            note: Box::new(note),
+            embedding,
+            supersedes,
+            key,
             reply,
         };
         self.send_write(cmd, rx).await

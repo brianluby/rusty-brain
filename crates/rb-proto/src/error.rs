@@ -35,6 +35,7 @@ fn error_kind(err: &Error) -> &'static str {
         Error::InvalidArgument(_) => "invalid_argument",
         Error::PermissionDenied(_) => "permission_denied",
         Error::StalePlan(_) => "stale_plan",
+        Error::RequestIdReused(_) => "request_id_reused",
     }
 }
 
@@ -74,6 +75,10 @@ pub fn response_error_to_error(kind: &str, message: &str) -> Error {
         // An old peer's "stale review plan: " message strips nothing here --
         // the documented no-op degradation, cosmetic only.
         "stale_plan" => Error::StalePlan(unprefixed(message, "stale plan: ")),
+        "request_id_reused" => Error::RequestIdReused(unprefixed(
+            message,
+            "request id reused with different arguments: ",
+        )),
         // not_found / dimension_mismatch / anything unrecognized: preserve the
         // message under Storage rather than fabricate structured fields.
         _ => Error::Storage(message.to_string()),

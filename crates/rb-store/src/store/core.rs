@@ -405,6 +405,20 @@ impl SqliteStore {
             anchor.validate()?;
         }
         immediate_tx(&self.conn, || {
+            self.insert_superseding_tx_body(note, embedding, old, allow_curated_supersede)
+        })
+    }
+
+    /// Transaction body of [`Self::insert_superseding_memory`]; the caller
+    /// owns the transaction and has already validated `note`.
+    pub(crate) fn insert_superseding_tx_body(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        old: &MemoryId,
+        allow_curated_supersede: bool,
+    ) -> Result<(u64, Option<u64>)> {
+        {
             let old_note = self.get_memory(old)?;
             if let Some(old_note) = &old_note {
                 if old_note.namespace != note.namespace {
@@ -428,7 +442,7 @@ impl SqliteStore {
                 .latest_oplog_seq_for(old)?
                 .ok_or_else(|| Error::Storage("supersede oplog row is missing".to_string()))?;
             Ok((created_seq, Some(archived_seq)))
-        })
+        }
     }
 
     /// General supersede error mapping shared by explicit and automatic writes.

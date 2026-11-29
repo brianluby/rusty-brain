@@ -120,6 +120,13 @@ fn parse_file_anchor(s: &str) -> Result<rb_types::MemoryAnchor, String> {
     rb_types::MemoryAnchor::parse_file_spec(s).map_err(|e| e.to_string())
 }
 
+/// Parse a `remember --request-id` value (the idempotent-write key).
+fn parse_request_id(s: &str) -> Result<String, String> {
+    rb_types::validate_request_id(s)
+        .map(|()| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
 /// Parse a `remember --commit` anchor value (a commit SHA string).
 fn parse_commit_anchor(s: &str) -> Result<rb_types::MemoryAnchor, String> {
     rb_types::MemoryAnchor::new(rb_types::AnchorKind::Commit, s).map_err(|e| e.to_string())
@@ -348,6 +355,13 @@ pub enum Command {
         /// is the UUID of the memory being replaced.
         #[arg(long)]
         supersedes: Option<String>,
+        /// Make this write safe to retry: 1 to 64 characters from A-Z, a-z,
+        /// 0-9, `-`, `_`, `.` and `:`. Repeating the command with the same id
+        /// and the same arguments returns the first memory and stores nothing;
+        /// the same id with different arguments is rejected. Ids are scoped to
+        /// the namespace and honored for 30 days.
+        #[arg(long, conflicts_with = "batch", value_parser = parse_request_id)]
+        request_id: Option<String>,
         /// Mark this deliberately written memory as protected from unattended maintenance.
         #[arg(long, conflicts_with = "batch")]
         curated: bool,

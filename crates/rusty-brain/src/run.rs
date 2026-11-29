@@ -370,6 +370,7 @@ async fn run_client(
             context,
             tags,
             supersedes,
+            request_id,
             curated,
             file,
             commit,
@@ -446,6 +447,19 @@ async fn run_client(
                     // attribution); `Some(Some(by))` names who.
                     evidence_confirmed.map(|by| rb_types::CaptureEvidence::HumanConfirmed { by })
                 };
+                // Idempotent write: the id rides only to a daemon that honors
+                // it. An older daemon would ignore the field, so say so rather
+                // than let the caller believe a retry is safe.
+                if let Some(request_id) = request_id {
+                    let sent = client
+                        .set_next_request_id(request_id)
+                        .context("--request-id is invalid")?;
+                    if !sent {
+                        eprintln!(
+                            "warning: this daemon does not support request ids; storing without one (a retry may store a duplicate). Upgrade and restart the daemon."
+                        );
+                    }
+                }
                 let id = client
                     .remember_anchored_with_intent(
                         content,
@@ -465,7 +479,13 @@ async fn run_client(
                     )
                     .await
                     .context("remember failed")?;
-                println!("{}", output::render_remembered(&id, json));
+                let replay = client.last_remember_replayed();
+                if replay && !json {
+                    eprintln!(
+                        "note: this request id was already used; returning the original memory, nothing new was stored"
+                    );
+                }
+                println!("{}", output::render_remembered(&id, replay, json));
             }
         }
         Command::Recall {

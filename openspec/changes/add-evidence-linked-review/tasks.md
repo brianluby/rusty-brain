@@ -2,13 +2,13 @@
 
 ## 1. Idempotent writes
 
-- [ ] 1.1 Add the request-id ledger migration (namespace, request id, memory id, argument digest, created time) and verify a fresh database builds from committed SQL in CI
-- [ ] 1.2 Add the optional `request_id` field to the remember request, its validation rule, and a daemon capability flag; verify an old-shape frame is byte-identical and `rb-contract-guard` snapshots pass after regeneration
-- [ ] 1.3 Write the ledger row in the same transaction as the memory, and return the original result marked as a replay on an identical repeat; verify with tests for plain replay, replayed supersede (archives once) and replay after archive
-- [ ] 1.4 Reject a reused id with different arguments as `request_id_reused` and leave a failed first attempt unrecorded; verify with tests for changed content, changed tags and retry-after-validation-failure
-- [ ] 1.5 Prune ledger rows older than 30 days in an existing maintenance job; verify a test with a fixed clock keeps a 10-day row, drops a 31-day row and leaves the memory readable
-- [ ] 1.6 Send a deterministic request id from the SessionEnd hook, treat `request_id_reused` as already captured, and add `--request-id` to the CLI; verify a double-run hook test stores one summary and a no-capability daemon receives no id
-- [ ] 1.7 Document request ids in the CLI reference and verify the documented command runs as written
+- [x] 1.1 Add the request-id ledger migration (namespace, request id, memory id, argument digest, created time) and verify a fresh database builds from committed SQL in CI
+- [x] 1.2 Add the optional `request_id` field to the remember request, its validation rule, and a daemon capability flag; verify an old-shape frame is byte-identical and `rb-contract-guard` snapshots pass after regeneration
+- [x] 1.3 Write the ledger row in the same transaction as the memory, and return the original result marked as a replay on an identical repeat; verify with tests for plain replay, replayed supersede (archives once) and replay after archive
+- [x] 1.4 Reject a reused id with different arguments as `request_id_reused` and leave a failed first attempt unrecorded; verify with tests for changed content, changed tags and retry-after-validation-failure
+- [x] 1.5 Prune ledger rows older than 30 days in an existing maintenance job; verify a test with a fixed clock keeps a 10-day row, drops a 31-day row and leaves the memory readable
+- [x] 1.6 Send a deterministic request id from the SessionEnd hook, treat `request_id_reused` as already captured, and add `--request-id` to the CLI; verify a double-run hook test stores one summary and a no-capability daemon receives no id
+- [x] 1.7 Document request ids in the CLI reference and verify the documented command runs as written
 
 ## 2. Anchor hashes and verification
 

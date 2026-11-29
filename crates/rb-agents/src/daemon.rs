@@ -23,6 +23,19 @@ pub struct AutoStart {
     pub db: PathBuf,
 }
 
+/// Outcome of an idempotent capture ([`DaemonClient::remember_anchored_keyed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyedCapture {
+    /// Stored now, or replayed from an identical earlier attempt; either way
+    /// this is the id of the one stored memory.
+    Stored(MemoryId),
+    /// An earlier attempt with the same request id but different content was
+    /// already stored. Nothing was written and the first capture stands.
+    AlreadyCaptured,
+    /// Not stored (no daemon, timeout, or a daemon error). Safe to retry.
+    Failed,
+}
+
 /// A connected, fail-open daemon client. Holds the live `rb_proto::Client` and a
 /// per-call timeout. All methods return `Option`, never `Result`.
 pub struct DaemonClient {
@@ -136,6 +149,82 @@ impl DaemonClient {
         supersedes: Option<MemoryId>,
         evidence: Option<rb_types::CaptureEvidence>,
     ) -> Option<MemoryId> {
+        self.remember_anchored_result(
+            content,
+            context,
+            memory_type,
+            importance,
+            tags,
+            confidence,
+            anchors,
+            supersedes,
+            evidence,
+        )
+        .await
+        .ok()
+    }
+
+    /// [`Self::remember_anchored`] made idempotent with a request id
+    /// (openspec `idempotent-writes`): every attempt to store the same
+    /// capture sends the same id, so a retry after a lost response cannot
+    /// store a second copy. Still fail-open. A daemon that does not advertise
+    /// request-id support is sent a plain write, exactly as before.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_anchored_keyed(
+        &mut self,
+        request_id: String,
+        content: String,
+        context: Option<String>,
+        memory_type: MemoryType,
+        importance: u8,
+        tags: Vec<String>,
+        confidence: Option<f32>,
+        anchors: Vec<rb_types::MemoryAnchor>,
+        supersedes: Option<MemoryId>,
+        evidence: Option<rb_types::CaptureEvidence>,
+    ) -> KeyedCapture {
+        // A malformed id (never expected from a derived one) degrades to a
+        // plain write instead of losing the capture.
+        if let Err(e) = self.client.set_next_request_id(request_id) {
+            tracing::debug!(error = %e, "request id rejected locally; storing without one");
+        }
+        match self
+            .remember_anchored_result(
+                content,
+                context,
+                memory_type,
+                importance,
+                tags,
+                confidence,
+                anchors,
+                supersedes,
+                evidence,
+            )
+            .await
+        {
+            Ok(id) => KeyedCapture::Stored(id),
+            // The id is taken by an earlier attempt whose content differed
+            // (the fold changed between retries). The first capture stands.
+            Err(Some(rb_types::Error::RequestIdReused(_))) => KeyedCapture::AlreadyCaptured,
+            Err(_) => KeyedCapture::Failed,
+        }
+    }
+
+    /// Shared body: `Err(Some(e))` is a daemon/transport error, `Err(None)` a
+    /// timeout.
+    #[allow(clippy::too_many_arguments)]
+    async fn remember_anchored_result(
+        &mut self,
+        content: String,
+        context: Option<String>,
+        memory_type: MemoryType,
+        importance: u8,
+        tags: Vec<String>,
+        confidence: Option<f32>,
+        anchors: Vec<rb_types::MemoryAnchor>,
+        supersedes: Option<MemoryId>,
+        evidence: Option<rb_types::CaptureEvidence>,
+    ) -> Result<MemoryId, Option<rb_types::Error>> {
         let anchors = if anchors.is_empty() || self.client.supports_anchors() {
             anchors
         } else {
@@ -159,8 +248,9 @@ impl DaemonClient {
             evidence,
         );
         match tokio::time::timeout(self.timeout, fut).await {
-            Ok(Ok(id)) => Some(id),
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Ok(id)) => Ok(id),
+            Ok(Err(e)) => Err(Some(e)),
+            Err(_) => Err(None),
         }
     }
 

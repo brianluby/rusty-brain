@@ -312,6 +312,48 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .await
     }
 
+    /// Idempotent remember (openspec `idempotent-writes`): store `input`
+    /// under `key`, optionally superseding `supersedes`. A repeat of the same
+    /// id with identical arguments returns the first memory's id with
+    /// `replay = true` and writes nothing; a repeat with different arguments
+    /// is `Error::RequestIdReused`. A rejected or failed write leaves the id
+    /// unused.
+    pub async fn remember_keyed(
+        &self,
+        input: RememberInput,
+        supersedes: Option<(MemoryId, bool)>,
+        key: rb_types::RequestKey,
+    ) -> rb_types::Result<(MemoryId, bool)> {
+        // Fast path: a known id is answered before any enrichment or
+        // embedding work. The store re-checks inside the write transaction,
+        // which is what makes two concurrent first uses safe.
+        if let Some(record) = self
+            .backend
+            .request_record(self.namespace.clone(), key.id.clone())
+            .await?
+        {
+            return Ok((record.replay(&key)?, true));
+        }
+        let (note, embedding) = self.compose_note(input).await?;
+        let id = note.id.clone();
+        let embedding_for_links = embedding.clone();
+        match self
+            .backend
+            .write_keyed(note, embedding, supersedes, key)
+            .await?
+        {
+            rb_types::KeyedWrite::Replay(original) => Ok((original, true)),
+            rb_types::KeyedWrite::Stored => {
+                if let Some(emb) = embedding_for_links {
+                    if let Err(e) = self.generate_links(&id, emb).await {
+                        tracing::warn!(error = %e, memory_id = %id, "link generation failed; continuing");
+                    }
+                }
+                Ok((id, false))
+            }
+        }
+    }
+
     async fn remember_inner(
         &self,
         input: RememberInput,

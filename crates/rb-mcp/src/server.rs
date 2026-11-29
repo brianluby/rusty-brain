@@ -305,6 +305,7 @@ mod tests {
                     Response::HistoricalDuplicate { found: false }
                 }
                 Request::Remember { .. } => Response::Remembered {
+                    replay: false,
                     id: self.id.clone(),
                 },
                 Request::Recall { .. } => Response::Recalled {

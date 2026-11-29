@@ -1364,3 +1364,73 @@ fn historical_restore_dedup_crosses_list_limit_without_materializing_oversized_c
         "bounded restore must leave the daemon usable"
     );
 }
+
+#[test]
+fn remember_request_id_replays_and_rejects_reuse_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+
+    // The command exactly as the README documents it.
+    let documented = || {
+        cli(&exe, &socket, &db, dir.path(), "request-id")
+            .args([
+                "remember",
+                "Deploys go out on Tuesdays",
+                "--type",
+                "insight",
+            ])
+            .args(["--request-id", "deploy-day-2026-11", "--json"])
+            .output()
+            .expect("run remember")
+    };
+    let first = documented();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert!(first.get("replay").is_none(), "first use is not a replay");
+
+    let second = documented();
+    assert!(second.status.success());
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second["id"], first["id"], "the retry names the same memory");
+    assert_eq!(second["replay"], true);
+
+    let listed = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["list", "--json"])
+        .output()
+        .expect("run list");
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        listed.as_array().map(Vec::len),
+        Some(1),
+        "one memory stored"
+    );
+
+    let reused = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["remember", "Deploys go out on Fridays", "--type", "insight"])
+        .args(["--request-id", "deploy-day-2026-11"])
+        .output()
+        .expect("run remember");
+    assert!(!reused.status.success());
+    assert!(
+        String::from_utf8_lossy(&reused.stderr).contains("request id reused"),
+        "{}",
+        String::from_utf8_lossy(&reused.stderr)
+    );
+
+    let malformed = cli(&exe, &socket, &db, dir.path(), "request-id")
+        .args(["remember", "x", "--request-id", "has space"])
+        .output()
+        .expect("run remember");
+    assert!(
+        !malformed.status.success(),
+        "a malformed id is refused by the CLI"
+    );
+}

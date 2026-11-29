@@ -254,6 +254,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             let memory_type = parse_type(args, "type")?.unwrap_or(MemoryType::Insight);
             let importance = opt_importance(args, "importance")?.unwrap_or(5);
             Ok(Request::Remember {
+                request_id: None,
                 legacy_unknown: None,
                 content,
                 context: opt_string(args, "context")?,
@@ -535,7 +536,9 @@ pub(crate) fn context_to_content(context: &ProjectContext, notice: Option<&str>)
 
 pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
     match resp {
-        Response::Remembered { id } => ToolContent::json(json!({ "id": id.to_string() }), false),
+        Response::Remembered { id, .. } => {
+            ToolContent::json(json!({ "id": id.to_string() }), false)
+        }
         Response::HistoricalDuplicate { found } => {
             ToolContent::json(json!({ "found": found }), false)
         }
@@ -1582,7 +1585,13 @@ mod tests {
         use rb_proto::Response;
         let now = Utc::now();
         let id = MemoryId::new();
-        let remembered = response_to_content(Response::Remembered { id: id.clone() }, now);
+        let remembered = response_to_content(
+            Response::Remembered {
+                replay: false,
+                id: id.clone(),
+            },
+            now,
+        );
         assert_eq!(remembered.structured["id"], id.to_string());
 
         let recalled = response_to_content(

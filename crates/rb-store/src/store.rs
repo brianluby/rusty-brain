@@ -8,6 +8,7 @@ mod link_decay;
 mod oplog;
 mod reembed;
 mod rename;
+mod requests;
 mod retention;
 mod review;
 mod scrub;

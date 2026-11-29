@@ -82,6 +82,12 @@ pub struct ScratchData {
     /// so a resumed-then-re-ended session keeps ONE live summary, not two.
     #[serde(default)]
     pub prior_summary_id: Option<String>,
+    /// How many summary folds this session has completed. It is part of the
+    /// fold's request id (openspec `idempotent-writes`), so every RETRY of
+    /// one fold reuses an id while a resumed session's NEXT fold gets a new
+    /// one and is not mistaken for a retry.
+    #[serde(default)]
+    pub fold_generation: u64,
     #[serde(default)]
     pub facts: Vec<CapturedFact>,
     #[serde(default)]
@@ -118,6 +124,8 @@ pub enum Kind {
 /// A file-backed, per-(namespace, session) capture scratch.
 pub struct Scratch {
     path: PathBuf,
+    /// Session identity the fold request ids are derived from.
+    session: String,
 }
 
 impl Scratch {
@@ -135,13 +143,33 @@ impl Scratch {
         );
         Self {
             path: cache::cache_dir().join(file),
+            session: session_id.to_string(),
         }
     }
 
     /// Construct a scratch at an explicit path (tests).
     #[cfg(test)]
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        let session = path.to_string_lossy().into_owned();
+        Self { path, session }
+    }
+
+    /// Deterministic request id for this session's CURRENT summary fold of
+    /// `kind` (e.g. `session_end`). Stable across retries of the same fold;
+    /// changes once the fold is recorded ([`Scratch::mark_folded`],
+    /// [`Scratch::mark_checkpointed`], [`Scratch::advance_fold`]).
+    pub fn fold_request_id(&self, kind: &str) -> String {
+        let generation = self.read().fold_generation.to_string();
+        rb_types::derived_request_id(&[&self.session, kind, &generation])
+    }
+
+    /// Advance the fold counter without changing anything else: the fold is
+    /// settled (an earlier attempt already captured it) but produced no new
+    /// summary id to record.
+    pub fn advance_fold(&self) {
+        let mut data = self.read();
+        data.fold_generation = data.fold_generation.saturating_add(1);
+        self.write(&data);
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -214,6 +242,7 @@ impl Scratch {
         let prior = self.read();
         let data = ScratchData {
             prior_summary_id: summary_id.map(str::to_string),
+            fold_generation: prior.fold_generation.saturating_add(1),
             facts: prior.facts,
             context_delivery: prior.context_delivery,
             context_known: prior.context_known,
@@ -237,6 +266,7 @@ impl Scratch {
     pub fn mark_checkpointed(&self, summary_id: &str) {
         let mut data = self.read();
         data.prior_summary_id = Some(summary_id.to_string());
+        data.fold_generation = data.fold_generation.saturating_add(1);
         self.write(&data);
     }
 
@@ -286,7 +316,7 @@ impl Scratch {
     /// the same at-rest posture as the DB and socket: `docs/THREAT_MODEL.md`
     /// names file permissions (0600) as THE backstop for secrets that slip
     /// redaction, and the rename preserves the temp file's 0600 mode.
-    fn write(&self, data: &ScratchData) {
+    pub(crate) fn write(&self, data: &ScratchData) {
         if let Some(parent) = self.path.parent() {
             if create_private_dir(parent).is_err() {
                 return;

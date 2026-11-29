@@ -20,6 +20,7 @@ mod memory_id;
 mod memory_type;
 mod namespace;
 mod query;
+mod request;
 mod retention;
 mod review;
 mod staleness;
@@ -48,6 +49,10 @@ pub use namespace::Namespace;
 pub use query::{
     AnchorFilter, AnchorKind, ChannelHits, ChannelScores, ContextEntry, MemoryState, MemoryUpdates,
     ProjectContext, RecallFilter, SearchQuery, SearchResult,
+};
+pub use request::{
+    derived_request_id, validate_request_id, KeyedWrite, RequestKey, RequestRecord,
+    REQUEST_ID_MAX_LEN, REQUEST_ID_RETENTION_SECS,
 };
 pub use retention::{
     ForgetCandidate, ForgetMode, ForgetOutcome, ForgetPlan, ForgetRule, RetentionPolicy,

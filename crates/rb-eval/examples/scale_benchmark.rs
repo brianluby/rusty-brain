@@ -1456,6 +1456,7 @@ async fn run_mixed_operation(
                 http_addr,
                 "/remember",
                 Request::Remember {
+                    request_id: None,
                     legacy_unknown: None,
                     content: format!("mixed HTTP write {index}"),
                     context: None,
@@ -1490,7 +1491,7 @@ async fn run_mixed_operation(
 
 fn parse_http_remember_id(value: &serde_json::Value) -> anyhow::Result<rb_types::MemoryId> {
     match serde_json::from_value::<Response>(value.clone())? {
-        Response::Remembered { id } => Ok(id),
+        Response::Remembered { id, .. } => Ok(id),
         other => bail!("HTTP remember returned unexpected response: {other:?}"),
     }
 }
@@ -2066,6 +2067,7 @@ async fn exercise_provider_timeout(shape: &EmbeddingShape) -> anyhow::Result<req
             .await
     });
     let request = Request::Remember {
+        request_id: None,
         legacy_unknown: None,
         content: "provider timeout probe".into(),
         context: None,

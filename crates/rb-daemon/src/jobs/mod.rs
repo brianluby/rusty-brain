@@ -39,6 +39,13 @@ pub async fn run_once(
     config: &JobsConfig,
     retention: Option<&rb_types::RetentionPolicy>,
 ) -> rb_types::Result<JobSummary> {
+    // Every maintenance pass also forgets idempotent-write request ids past
+    // their retention window (openspec `idempotent-writes`). Housekeeping
+    // only: a failure is logged and never fails the job it rides on. Keyed
+    // writes prune too, so the ledger stays bounded with every job disabled.
+    if let Err(e) = store.prune_request_ledger().await {
+        tracing::warn!(error = %e, "request-id ledger prune failed; continuing");
+    }
     match kind {
         JobKind::LinkDecay => link_decay::run(store, &config.link_decay).await,
         JobKind::Consolidation => consolidation::run(store, &config.consolidation).await,
