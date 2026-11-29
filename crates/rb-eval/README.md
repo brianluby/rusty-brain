@@ -16,6 +16,18 @@ Run it:
 cargo test -p rb-eval
 ```
 
+## BEAM end-to-end evaluation preparation
+
+`beam-bench` exports paired native/BM25/full-context/no-memory contexts from
+checksum-pinned BEAM transcripts. `scripts/beam-eval.py` prepares reader and
+rubric judge jobs, validates imported response identities and completeness, and
+calculates paired results. Neither tool calls a hosted answer model;
+`scripts/beam-live.py` is the separate, opt-in executor that does (paid, and
+only with `--execute`). See the
+[protocol, limitations, and commands](../../docs/eval/beam.md). Real local
+embedding exports require `--features record-local`; deterministic exports are
+plumbing diagnostics only.
+
 ## Coding-memory development evidence (#85)
 
 `coding-memory` replays six predeclared cases with real local recorded vectors,

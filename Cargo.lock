@@ -2740,6 +2740,7 @@ dependencies = [
  "rb-redact",
  "rb-search",
  "rb-store",
+ "rb-tokens",
  "rb-types",
  "regex",
  "reqwest",

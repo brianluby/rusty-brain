@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "artifact_role": "BEAM preparation and retrieval diagnostics, not answer quality",
+  "captured_at": "2026-11-02T20:44:56.126001+00:00",
+  "dataset_revision": "b2da22eac88bb0874c64665f13457eb99835774a",
+  "conversation_ids": [
+    "6",
+    "1",
+    "13"
+  ],
+  "questions": 60,
+  "rubric_criteria": 169,
+  "reader_jobs": 240,
+  "expected_judge_jobs": 676,
+  "answer_generation": "not_run",
+  "judging": "not_run",
+  "embedding": {
+    "dim": 384,
+    "effective_max_tokens": 512,
+    "file_sha256": {
+      "config.json": "1b4d8e2a3988377ed8b519a31d8d31025a25f1c5f8606998e8014111438efcd7",
+      "model.onnx": "bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5",
+      "special_tokens_map.json": "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+      "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+      "tokenizer_config.json": "bd2e06a5b20fd1b13ca988bedc8763d332d242381b4fbc98f8fead4524158f79"
+    },
+    "model": "all-MiniLM-L6-v2",
+    "revision": "5f1b8cd78bc4fb444dd171e59b18f3a3af89a079"
+  },
+  "git_commit": "1694a389f1383b6a031005f7f4a5137a279b3359",
+  "git_dirty": true,
+  "binary_sha256": "6ac80d7ce5ed2134c955b47e408270d4613a79d060699310e85104deef566921",
+  "manifest_sha256": "22366769f3fcad4f875c957d4c1ed12556c306c51e3a6698914f621edef12943",
+  "run_sha256": "a78a6291ac0dd6d91ba0ddb5c354e64502a5892070af158a9c1d59186e7717f9",
+  "local_artifact_directory": ".cache/beam/native-20261102",
+  "artifact_files": {
+    "contexts.jsonl": "0eb25c3a7a53d0308fba3c39935ad77cb312a4d0b8ec0a42cf6d00b3e7c7f467",
+    "conversations.json": "0462ea14cd32fd7938d0c5788c11e286b3569ed8dee4f51436268563e2ecf63d",
+    "grading.json": "b64b977d02f841397bd680bd7190b59638a58965e022e3039f8c4e94490e44d5",
+    "judge_prompt.txt": "593373c642a288a7b590577d8a8fc92c3f9a2b70e2f64ad6e59a040a6c56b7f5"
+  },
+  "context_budget_proxy_tokens": 8000,
+  "token_counter": "rb-tokens o200k_base proxy; not reader-provider billed tokens",
+  "native_profile": "engine-direct CLI provenance, heuristic enrichment, default Linear; bypasses daemon/hook capture, redaction and daemon dedup",
+  "wall_s": 60.665373333,
+  "conversations": [
+    {
+      "id": "6",
+      "documents": 258,
+      "accepted": 258,
+      "rejected": 0,
+      "ingest_ms": 2597,
+      "bm25_index_us": 45071,
+      "logical_db_bytes": 3137536,
+      "seed_sha256": "141303c6c2388fa6c260113aee716fe4f1d51ab18d5c5c6c9af95ab39088dfc7",
+      "seed_unchanged": true
+    },
+    {
+      "id": "1",
+      "documents": 188,
+      "accepted": 188,
+      "rejected": 0,
+      "ingest_ms": 2425,
+      "bm25_index_us": 54079,
+      "logical_db_bytes": 2859008,
+      "seed_sha256": "c4599fc3882d5059d09a98d0f37e787d7f252679e093840d3eca90db96448556",
+      "seed_unchanged": true
+    },
+    {
+      "id": "13",
+      "documents": 310,
+      "accepted": 310,
+      "rejected": 0,
+      "ingest_ms": 3089,
+      "bm25_index_us": 45428,
+      "logical_db_bytes": 3067904,
+      "seed_sha256": "177e1ccba04b295094b0684f67a0f1452bafe5c7976021240abe3ab5f0b38bfe",
+      "seed_unchanged": true
+    }
+  ],
+  "arms": {
+    "rusty_brain": {
+      "cases": 60,
+      "context_proxy_tokens": {
+        "mean": 7850.12,
+        "min": 2474,
+        "max": 8000
+      },
+      "query_us": {
+        "p50": 11185,
+        "p95": 12843,
+        "p99": 13367
+      },
+      "render_us": {
+        "p50": 117848,
+        "p95": 131232
+      }
+    },
+    "bm25": {
+      "cases": 60,
+      "context_proxy_tokens": {
+        "mean": 7987.67,
+        "min": 7958,
+        "max": 8000
+      },
+      "query_us": {
+        "p50": 1065,
+        "p95": 1589,
+        "p99": 1723
+      },
+      "render_us": {
+        "p50": 687896,
+        "p95": 807714
+      }
+    },
+    "full_context": {
+      "cases": 60,
+      "context_proxy_tokens": {
+        "mean": 118724.0,
+        "min": 116965,
+        "max": 120448
+      },
+      "query_us": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "render_us": {
+        "p50": 0,
+        "p95": 0
+      }
+    },
+    "no_memory": {
+      "cases": 60,
+      "context_proxy_tokens": {
+        "mean": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "query_us": {
+        "p50": 0,
+        "p95": 0,
+        "p99": 0
+      },
+      "render_us": {
+        "p50": 0,
+        "p95": 0
+      }
+    }
+  },
+  "external_api_calls": 0,
+  "external_api_cost_usd": 0,
+  "free_disk_GiB_after": 55.31,
+  "limits": [
+    "engine transcript adapter bypasses daemon and hooks",
+    "debug build on shared machine; timing is diagnostic",
+    "proxy context counts are not provider tokens",
+    "no answer-quality score or comparison with the article"
+  ]
+}
