@@ -52,7 +52,7 @@ A client SHALL be able to verify the hashed file anchors of its namespace agains
 - **THEN** verification reports the anchor as `missing`
 
 ### Requirement: Injected memories are verified at the moment of injection
-Before the hooks inject memories at session start or prompt submission, they SHALL verify the hashed file anchors of those memories only, within 100 ms, and SHALL label a memory as stale in the injected text when an anchor is `changed` or `missing`. The observations SHALL be reported to the daemon without delaying the injection. On overrun or error the injection SHALL be delivered using the daemon's existing staleness verdict.
+Before the hooks inject memories at session start or prompt submission, they SHALL verify the hashed file anchors of those memories only, within 100 ms including any request that fetches those anchors from the daemon, and SHALL label a memory as stale in the injected text when an anchor is `changed` or `missing`. The observations SHALL be reported to the daemon without delaying the injection. On overrun or error the injection SHALL be delivered using the daemon's existing staleness verdict.
 
 #### Scenario: Changed file is labelled in the injection
 - **WHEN** a memory about to be injected has a hashed anchor whose file changed since capture
@@ -67,7 +67,7 @@ Before the hooks inject memories at session start or prompt submission, they SHA
 - **THEN** the injection is delivered on time with the daemon's staleness verdict and the hook reports success
 
 ### Requirement: A background pass verifies the whole namespace
-At session start the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
+At session start the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL cover every hashed anchor however many there are, verifying those that have gone longest without verification first, so that passes which each stop early still reach the whole namespace. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
 
 #### Scenario: Session start is not delayed
 - **WHEN** a session starts in a namespace with thousands of hashed anchors

@@ -753,10 +753,10 @@ pub enum AnchorsCommand {
     /// report which files were edited or deleted since the memories were
     /// written. Run it from inside the project: paths
     /// are relative to the git worktree root (or the current directory
-    /// outside a repository). Most recently recalled memories are checked
-    /// first. The pass stops itself after 10 seconds and reports what it
-    /// checked; run it again to continue. Only one pass runs per namespace
-    /// at a time.
+    /// outside a repository). Anchors that have gone longest without a
+    /// check go first. The pass stops itself after 10 seconds and reports
+    /// what it checked; run it again to continue with the rest. Only one
+    /// pass runs per namespace at a time.
     Verify {
         /// Stop after this many milliseconds instead of the default 10000.
         #[arg(long, hide = true)]

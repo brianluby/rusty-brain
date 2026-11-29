@@ -99,10 +99,14 @@ pub enum Request {
     },
     /// The work list of a client verification pass (openspec `anchor-drift`):
     /// the hashed file anchors of active memories in the connection
-    /// namespace, most recently recalled first, capped at `limit`. Requires
+    /// namespace, longest-unverified first, one page of at most `limit`
+    /// starting at `offset`. The daemon may return fewer than `limit` before
+    /// the end, so a client pages until it gets an empty page. Requires
     /// [`CAP_ANCHOR_HASHES`].
     HashedAnchors {
         limit: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: usize,
         /// When non-empty, only these memories' anchors are listed (the
         /// injection hooks verify just what they are about to inject).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -407,6 +411,10 @@ pub enum Request {
 }
 
 /// An absent `dry_run` on the wire must PREVIEW, never execute.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 fn default_forget_dry_run() -> bool {
     true
 }

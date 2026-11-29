@@ -3798,7 +3798,7 @@ async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
     assert_eq!(client.list(None, 50).await.unwrap().len(), 1);
 
     // The verification work list names the hashed anchor only.
-    let work = client.hashed_anchors(100).await.unwrap();
+    let work = client.hashed_anchors(100, 0).await.unwrap();
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].memory_id, id);
     assert_eq!(work[0].anchor, hashed);

@@ -290,8 +290,9 @@ hooks do the hashing; the daemon never reads project files.
 `rusty-brain anchors verify` re-reads those files and reports each anchor as
 unchanged, changed or missing. A line-range anchor counts as unchanged when
 its text still appears verbatim anywhere in the file, so edits elsewhere in
-the file do not flag it. The pass checks the most recently recalled memories
-first, stops itself after 10 seconds (run it again to continue) and never runs
+the file do not flag it. The pass checks the anchors that have gone longest
+without a check first, stops itself after 10 seconds (run it again to continue
+with the rest) and never runs
 twice at once for the same namespace. The hooks also do this for you: at
 session start they launch the same pass in the background, and before
 injecting memories they check just those memories' files (within 100 ms) and

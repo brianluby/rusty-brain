@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Default self-limit of one pass.
 pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(10);
-/// Most anchors requested from the daemon for one pass.
-const ANCHOR_LIMIT: usize = 5_000;
+/// Anchors requested from the daemon per page of the work list.
+const ANCHOR_PAGE: usize = 5_000;
 /// Observations sent per report request.
 const REPORT_BATCH: usize = 500;
 /// Time held back from the comparison loop so that what was compared can
@@ -29,7 +29,8 @@ const REPORT_GRACE: Duration = Duration::from_secs(5);
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct VerifyReport {
-    /// Hashed anchors the daemon listed.
+    /// Hashed anchors the daemon listed (every page of the work list, unless
+    /// the time limit stopped the listing, which sets `partial`).
     pub anchors: usize,
     /// Anchors compared with the working tree before the time limit.
     pub verified: usize,
@@ -124,13 +125,27 @@ pub fn verify_until(
 /// `time_limit` bounds the whole pass, not just the comparisons: listing the
 /// anchors and the git calls count against it, and the comparison loop stops
 /// early enough to leave room to report. A pass that runs out of time
-/// reports what it compared and says it was partial.
+/// reports what it compared and says it was partial. The daemon lists the
+/// longest-unverified anchors first, so the next pass starts with what this
+/// one did not reach.
 pub async fn verify_namespace(
     client: &mut rb_proto::Client,
     cwd: &Path,
     lock_dir: &Path,
     namespace: &str,
     time_limit: Duration,
+) -> anyhow::Result<VerifyReport> {
+    verify_namespace_paged(client, cwd, lock_dir, namespace, time_limit, ANCHOR_PAGE).await
+}
+
+/// [`verify_namespace`] with the work-list page size given.
+pub async fn verify_namespace_paged(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    lock_dir: &Path,
+    namespace: &str,
+    time_limit: Duration,
+    page_size: usize,
 ) -> anyhow::Result<VerifyReport> {
     // Held until this function returns, which is after the blocking
     // comparison task has finished and the results are reported.
@@ -149,13 +164,32 @@ pub async fn verify_namespace(
         ..Default::default()
     };
 
-    let anchors = match tokio::time::timeout(remaining(), client.hashed_anchors(ANCHOR_LIMIT)).await
-    {
-        Ok(listed) => listed.context("listing hashed anchors")?,
-        // The connection may hold a half-read reply; nothing was compared,
-        // so there is nothing to report on it either.
-        Err(_) => return Ok(out_of_time()),
-    };
+    // The whole work list is read before anything is reported: reporting
+    // reorders the list (verified anchors move to the back), so pages read
+    // afterwards would skip anchors.
+    let mut anchors = Vec::new();
+    loop {
+        let page = client.hashed_anchors(page_size, anchors.len());
+        match tokio::time::timeout(remaining(), page).await {
+            Ok(listed) => {
+                let listed = listed.context("listing hashed anchors")?;
+                // The daemon may cap a page below the size asked for, so
+                // only an empty page ends the list.
+                if listed.is_empty() {
+                    break;
+                }
+                anchors.extend(listed);
+            }
+            // The connection may hold a half-read reply; nothing was
+            // compared, so there is nothing to report on it either.
+            Err(_) => {
+                return Ok(VerifyReport {
+                    anchors: anchors.len(),
+                    ..out_of_time()
+                })
+            }
+        }
+    }
     if remaining().is_zero() {
         return Ok(VerifyReport {
             anchors: anchors.len(),
@@ -293,7 +327,7 @@ mod tests {
             2,
             "the two verified anchors are still reported"
         );
-        // The first anchors in the list (most recently recalled) went first.
+        // The first anchors in the list (longest unverified) went first.
         assert_eq!(observations[0].path, "f0.rs");
         assert_eq!(observations[1].path, "f1.rs");
     }

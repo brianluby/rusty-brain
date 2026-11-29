@@ -1518,4 +1518,31 @@ fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
     let after = run(&["anchors", "verify", "--json"]);
     assert_eq!(after["already_running"], false);
     assert_eq!(after["verified"], 3);
+
+    // The work list is read page by page, so a namespace with more anchors
+    // than one page holds is still covered in full.
+    let paged = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client =
+                rb_proto::Client::connect(&socket, rb_types::Namespace::Project("anchors".into()))
+                    .await
+                    .unwrap();
+            rusty_brain::anchors::verify_namespace_paged(
+                &mut client,
+                &project,
+                socket.parent().unwrap(),
+                "project:anchors",
+                Duration::from_secs(10),
+                1,
+            )
+            .await
+            .unwrap()
+        });
+    assert_eq!(
+        (paged.anchors, paged.verified, paged.partial),
+        (3, 3, false)
+    );
 }

@@ -124,7 +124,7 @@ A ledger table maps `(namespace, request_id)` to the stored memory id and a SHA-
 Two verification paths, decided 2026-11-28:
 
 - **At injection**: `session_start` and `user_prompt_submit` already hold the memories they are about to inject, with their anchors. The hook hashes only those files, capped at 100 ms, labels staleness in the injected text itself, and sends the observations without awaiting the reply.
-- **Background sweep**: `session_start` spawns a detached `rusty-brain anchors verify` for the namespace, most recently recalled memories first, self-limited to 10 seconds and guarded by a per-namespace lock file.
+- **Background sweep**: `session_start` spawns a detached `rusty-brain anchors verify` for the namespace, longest-unverified anchors first (most recently recalled memories first among equals; the work list is paged, so its size is not capped), self-limited to 10 seconds and guarded by a per-namespace lock file.
 
 - **Why**: an observation counts only at the commit it was taken on (D4), so a start-of-session sweep goes out of date at the next commit. Checking at the moment of use keeps the label right on what the agent reads; the sweep exists to feed the review queue for memories that are not being surfaced.
 - **Alternatives — inline sweep with a 250 ms or 1–2 s budget**: rejected. The small budget covers too little on a large store, and the large one eats into the 5-second hook budget that the injection itself needs (`crates/rb-hooks/src/main.rs`).

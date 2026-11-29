@@ -178,13 +178,31 @@ where
         }
     }
 
-    /// The hashed file anchors of active memories in this namespace, most
-    /// recently recalled first: the work list of a verification pass.
-    pub async fn hashed_anchors(&mut self, limit: usize) -> Result<Vec<rb_types::HashedAnchor>> {
-        self.hashed_anchors_for(limit, Vec::new()).await
+    /// One page of the hashed file anchors of active memories in this
+    /// namespace, longest-unverified first: the work list of a verification
+    /// pass. The daemon may cap a page below `limit`; the list ends at the
+    /// first empty page.
+    pub async fn hashed_anchors(
+        &mut self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<rb_types::HashedAnchor>> {
+        self.ensure_anchor_hash_capable()?;
+        match self
+            .request(Request::HashedAnchors {
+                limit,
+                offset,
+                memory_ids: Vec::new(),
+            })
+            .await?
+        {
+            Resp::HashedAnchors { anchors } => Ok(anchors),
+            other => Err(self.unexpected(other)),
+        }
     }
 
-    /// [`Client::hashed_anchors`] restricted to `memory_ids` (all when empty).
+    /// The hashed file anchors of `memory_ids` (all memories when empty),
+    /// capped at `limit`.
     pub async fn hashed_anchors_for(
         &mut self,
         limit: usize,
@@ -192,7 +210,11 @@ where
     ) -> Result<Vec<rb_types::HashedAnchor>> {
         self.ensure_anchor_hash_capable()?;
         match self
-            .request(Request::HashedAnchors { limit, memory_ids })
+            .request(Request::HashedAnchors {
+                limit,
+                offset: 0,
+                memory_ids,
+            })
             .await?
         {
             Resp::HashedAnchors { anchors } => Ok(anchors),

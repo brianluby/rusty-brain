@@ -1139,15 +1139,16 @@ impl StoreHandle {
         self.send_write(cmd, rx).await
     }
 
-    /// Hashed file anchors of active memories in `ns`, most recently recalled
-    /// first (openspec `anchor-drift`). Reads via the pool.
+    /// One page of the hashed file anchors of active memories in `ns`,
+    /// longest-unverified first (openspec `anchor-drift`). Reads via the pool.
     pub async fn hashed_anchors(
         &self,
         ns: Namespace,
         limit: usize,
+        offset: usize,
         only: Vec<MemoryId>,
     ) -> Result<Vec<rb_types::HashedAnchor>> {
-        self.with_read(move |store| store.hashed_anchors(&ns, limit, &only))
+        self.with_read(move |store| store.hashed_anchors(&ns, limit, offset, &only))
             .await
     }
 

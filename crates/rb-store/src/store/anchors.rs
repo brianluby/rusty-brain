@@ -22,16 +22,21 @@ pub struct StoredObservation {
 }
 
 impl SqliteStore {
-    /// Hashed file anchors of ACTIVE memories in `ns`, most recently recalled
-    /// memory first (never-recalled last, newest first), capped at `limit`.
-    /// This is the work list of a verification pass, which may stop early, so
-    /// the order puts the anchors most likely to be surfaced first. A
-    /// non-empty `only` restricts the list to those memories (the injection
-    /// hooks verify just what they are about to inject).
+    /// Hashed file anchors of ACTIVE memories in `ns`: one page of at most
+    /// `limit` anchors starting at `offset`. This is the work list of a
+    /// verification pass, which may stop early, so the order is the order of
+    /// need: anchors never observed first, then the longest-unobserved, and
+    /// within equal observation age the most recently recalled memory first
+    /// (never-recalled last, newest first). Recording an observation moves
+    /// its anchor to the back, so passes that each stop early still work
+    /// their way through the whole namespace. A non-empty `only` restricts
+    /// the list to those memories (the injection hooks verify just what they
+    /// are about to inject).
     pub fn hashed_anchors(
         &self,
         ns: &Namespace,
         limit: usize,
+        offset: usize,
         only: &[MemoryId],
     ) -> Result<Vec<HashedAnchor>> {
         // Bound the IN list; a caller asking about more memories than this is
@@ -40,7 +45,7 @@ impl SqliteStore {
         let restrict = if only.is_empty() {
             String::new()
         } else {
-            let marks: Vec<String> = (0..only.len()).map(|i| format!("?{}", i + 3)).collect();
+            let marks: Vec<String> = (0..only.len()).map(|i| format!("?{}", i + 4)).collect();
             format!(" AND a.memory_id IN ({})", marks.join(", "))
         };
         let sql = format!(
@@ -48,14 +53,19 @@ impl SqliteStore {
                     a.file_hash, a.range_hash
              FROM memory_anchors a
              JOIN memories m ON m.memory_id = a.memory_id
+             LEFT JOIN anchor_observations o ON o.anchor_id = a.id
              WHERE a.namespace = ?1 AND a.file_hash IS NOT NULL
                AND m.archived_at IS NULL AND m.superseded_by IS NULL{restrict}
-             ORDER BY COALESCE(m.last_accessed_at, 0) DESC, m.created_at DESC, a.id
-             LIMIT ?2"
+             ORDER BY COALESCE(o.observed_at, 0), COALESCE(m.last_accessed_at, 0) DESC,
+                      m.created_at DESC, a.id
+             LIMIT ?2 OFFSET ?3"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
-        let mut params: Vec<rusqlite::types::Value> =
-            vec![ns.as_db_string().into(), (limit as i64).into()];
+        let mut params: Vec<rusqlite::types::Value> = vec![
+            ns.as_db_string().into(),
+            (limit as i64).into(),
+            (offset as i64).into(),
+        ];
         params.extend(only.iter().map(|id| id.to_string().into()));
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |row| {
@@ -289,7 +299,7 @@ mod tests {
             .unwrap();
         let loaded = s.get_memory(&note.id).unwrap().unwrap();
         assert!(!loaded.anchors[2].is_hashed());
-        assert_eq!(s.hashed_anchors(&ns, 100, &[]).unwrap().len(), 1);
+        assert_eq!(s.hashed_anchors(&ns, 100, 0, &[]).unwrap().len(), 1);
     }
 
     #[test]
@@ -312,21 +322,70 @@ mod tests {
             )
             .unwrap();
 
-        let listed = s.hashed_anchors(&ns, 100, &[]).unwrap();
+        let listed = s.hashed_anchors(&ns, 100, 0, &[]).unwrap();
         let paths: Vec<_> = listed.iter().map(|h| h.anchor.value.as_str()).collect();
         assert_eq!(paths, vec!["recalled.rs", "never.rs"]);
         assert_eq!(listed[0].memory_id, recalled.id);
         assert_eq!(listed[1].memory_id, never.id);
         assert_eq!(
-            s.hashed_anchors(&ns, 1, &[]).unwrap().len(),
+            s.hashed_anchors(&ns, 1, 0, &[]).unwrap().len(),
             1,
             "limit is honored"
         );
         let only = s
-            .hashed_anchors(&ns, 100, std::slice::from_ref(&never.id))
+            .hashed_anchors(&ns, 100, 0, std::slice::from_ref(&never.id))
             .unwrap();
         assert_eq!(only.len(), 1, "restricted to the named memories");
         assert_eq!(only[0].memory_id, never.id);
+    }
+
+    #[test]
+    fn hashed_anchors_page_and_rotate_so_repeated_passes_cover_the_namespace() {
+        let s = SqliteStore::open_in_memory(4).unwrap();
+        let ns = Namespace::Project("anc".into());
+        let anchors: Vec<_> = (0..5).map(|i| hashed(&format!("f{i}.rs"), 'a')).collect();
+        let notes: Vec<_> = anchors
+            .iter()
+            .map(|anchor| seed(&s, &ns, vec![anchor.clone()]))
+            .collect();
+        let paths = |listed: Vec<HashedAnchor>| -> Vec<String> {
+            listed.into_iter().map(|h| h.anchor.value).collect()
+        };
+
+        // Pages are disjoint and together list every anchor once.
+        let all = paths(s.hashed_anchors(&ns, 100, 0, &[]).unwrap());
+        assert_eq!(all.len(), 5);
+        let mut paged = Vec::new();
+        for offset in [0, 2, 4, 6] {
+            paged.extend(paths(s.hashed_anchors(&ns, 2, offset, &[]).unwrap()));
+        }
+        assert_eq!(paged, all);
+
+        // A pass that stopped after the first two anchors reports them. The
+        // next pass starts with the three it never reached.
+        let first_two: Vec<_> = s
+            .hashed_anchors(&ns, 2, 0, &[])
+            .unwrap()
+            .into_iter()
+            .map(|h| {
+                AnchorObservation::of(
+                    h.memory_id,
+                    &h.anchor,
+                    AnchorStatus::Unchanged,
+                    Some(hash('a')),
+                    None,
+                )
+            })
+            .collect();
+        assert_eq!(
+            s.record_anchor_observations(&ns, &first_two, &state("h1"), NOW)
+                .unwrap(),
+            2
+        );
+        let next = paths(s.hashed_anchors(&ns, 100, 0, &[]).unwrap());
+        assert_eq!(next[..3], all[2..]);
+        assert_eq!(next[3..], all[..2]);
+        assert_eq!(notes.len(), 5);
     }
 
     #[test]
@@ -442,7 +501,7 @@ mod tests {
 
         assert_eq!(s.anchor_observations(&new, &note.id).unwrap().len(), 1);
         assert!(s.anchor_observations(&old, &note.id).unwrap().is_empty());
-        assert_eq!(s.hashed_anchors(&new, 100, &[]).unwrap().len(), 1);
+        assert_eq!(s.hashed_anchors(&new, 100, 0, &[]).unwrap().len(), 1);
         // A non-clashing id follows the rename; on a clash the destination's
         // row wins and no row is left under the old namespace.
         assert_eq!(

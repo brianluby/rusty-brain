@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rb_agents::{DaemonClient, KeyedCapture};
 use rb_agents::{HookResult, InjectionEvent};
@@ -505,8 +505,14 @@ async fn session_start_checked(
                 .iter()
                 .map(|entry| entry.id.clone())
                 .collect();
-            let targets = client.hashed_anchors_for(ids).await;
-            drift::check(cwd, targets, verify_budget).await
+            // One deadline covers the anchor fetch and the file comparison:
+            // a daemon that stalls on the fetch costs the budget, not its
+            // full request timeout.
+            let deadline = Instant::now() + verify_budget;
+            match client.hashed_anchors_for(ids, verify_budget).await {
+                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
+                None => None,
+            }
         }
         None => None,
     };
@@ -529,6 +535,11 @@ async fn session_start_checked(
         continue_execution: true,
         injection_event: InjectionEvent::SessionStart,
     }
+}
+
+/// Time left until `deadline`, zero once it has passed.
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 /// Apply the injection-time verdicts to the stable context entries about to
@@ -695,7 +706,10 @@ async fn prepare_prompt(
     // verdicts untouched.
     let check = match cwd {
         Some(cwd) => {
-            let mut targets = drift::targets_of(&results);
+            // One deadline covers the anchor fetch and the file comparison
+            // (see `session_start_checked`).
+            let deadline = Instant::now() + verify_budget;
+            let mut targets = Some(drift::targets_of(&results));
             if startup {
                 if let Some(context) = &context {
                     let ids = context
@@ -704,10 +718,21 @@ async fn prepare_prompt(
                         .map(|entry| entry.id.clone())
                         .filter(|id| !results.iter().any(|result| &result.memory.id == id))
                         .collect();
-                    targets.extend(client.hashed_anchors_for(ids).await);
+                    // No answer for the context entries means no answer at
+                    // all: the check is all-or-nothing.
+                    targets = match client.hashed_anchors_for(ids, verify_budget).await {
+                        Some(fetched) => targets.map(|mut targets| {
+                            targets.extend(fetched);
+                            targets
+                        }),
+                        None => None,
+                    };
                 }
             }
-            drift::check(cwd, targets, verify_budget).await
+            match targets {
+                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
+                None => None,
+            }
         }
         None => None,
     };
@@ -3316,6 +3341,9 @@ mod tests {
                     continue;
                 }
                 let Some(response) = responses.next() else {
+                    // Out of script: stall like a daemon that stopped
+                    // answering, keeping the connection open.
+                    std::future::pending::<()>().await;
                     break;
                 };
                 if write_frame(&mut framed, &response).await.is_err() {
@@ -3488,6 +3516,68 @@ mod tests {
             request,
             Request::HashedAnchors { memory_ids, .. } if memory_ids == &vec![hit.memory.id.clone()]
         )));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_anchor_fetch_costs_the_verification_budget_not_the_request_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let context = project_context(std::slice::from_ref(&hit.memory));
+        std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
+
+        // The daemon answers the context request, then never answers the
+        // anchor listing. The client's own request timeout is far longer
+        // than the verification budget.
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("a.sock"),
+            vec![Response::ContextResult {
+                context: context.clone(),
+            }],
+        )
+        .await;
+        let started = Instant::now();
+        let out = session_start_checked(
+            Some(&mut client),
+            None,
+            Some("startup"),
+            Some(tmp.path()),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the injection waited {:?} for the anchor listing",
+            started.elapsed()
+        );
+        let message = out.system_message.expect("the injection is delivered");
+        assert_eq!(stale_labels(&message), 0, "the daemon's verdict is kept");
+        assert!(reported(&seen).await.is_empty());
+        server.abort();
+
+        // The startup branch of the prompt preparation shares the deadline.
+        let (mut client, _seen, server) = drift_daemon(
+            &tmp.path().join("b.sock"),
+            vec![Response::ContextResult { context }],
+        )
+        .await;
+        let started = Instant::now();
+        let out = prepare_prompt(
+            Some(&mut client),
+            None,
+            None,
+            true,
+            InjectionEvent::BeforeAgentStart,
+            Some(tmp.path()),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the preparation waited {:?} for the anchor listing",
+            started.elapsed()
+        );
+        assert!(out.continue_execution);
         server.abort();
     }
 

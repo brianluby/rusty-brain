@@ -2062,9 +2062,18 @@ where
         // Anchor drift (openspec `anchor-drift`): clients hash and verify;
         // the daemon only lists hashed anchors and stores what is reported.
         // Both are scoped to the connection namespace.
-        Request::HashedAnchors { limit, memory_ids } => {
+        Request::HashedAnchors {
+            limit,
+            offset,
+            memory_ids,
+        } => {
             match job_store
-                .hashed_anchors(namespace.clone(), limit.min(MAX_HASHED_ANCHORS), memory_ids)
+                .hashed_anchors(
+                    namespace.clone(),
+                    limit.min(MAX_HASHED_ANCHORS),
+                    offset,
+                    memory_ids,
+                )
                 .await
             {
                 Ok(anchors) => Response::HashedAnchors { anchors },

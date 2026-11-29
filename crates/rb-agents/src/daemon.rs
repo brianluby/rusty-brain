@@ -269,14 +269,18 @@ impl DaemonClient {
     }
 
     /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
-    /// injection-time check. Empty on any failure, on a timeout, and against
-    /// a daemon without anchor-hash support.
+    /// injection-time check, waiting at most `wait` (and never longer than
+    /// the client's own timeout). `None` means "no answer": a failure, a
+    /// timeout, or a list that may be incomplete. After a timeout the
+    /// connection may still carry the late reply, so the caller must not
+    /// send another request that expects one.
     pub async fn hashed_anchors_for(
         &mut self,
         memory_ids: Vec<MemoryId>,
-    ) -> Vec<rb_types::HashedAnchor> {
+        wait: Duration,
+    ) -> Option<Vec<rb_types::HashedAnchor>> {
         if memory_ids.is_empty() || !self.client.supports_anchor_hashes() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         // Ask for every anchor of these memories. A reply that fills the
         // limit may have been cut off, and a partial anchor set must never be
@@ -285,13 +289,13 @@ impl DaemonClient {
         let fut = self
             .client
             .hashed_anchors_for(HASHED_ANCHOR_FETCH_LIMIT, memory_ids);
-        match tokio::time::timeout(self.timeout, fut).await {
-            Ok(Ok(anchors)) if anchors.len() < HASHED_ANCHOR_FETCH_LIMIT => anchors,
+        match tokio::time::timeout(self.timeout.min(wait), fut).await {
+            Ok(Ok(anchors)) if anchors.len() < HASHED_ANCHOR_FETCH_LIMIT => Some(anchors),
             Ok(Ok(_)) => {
                 tracing::debug!("hashed anchor list may be truncated; skipping the check");
-                Vec::new()
+                None
             }
-            Ok(Err(_)) | Err(_) => Vec::new(),
+            Ok(Err(_)) | Err(_) => None,
         }
     }
 

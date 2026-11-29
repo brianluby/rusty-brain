@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Time allowed for the whole check (worktree-root lookup plus file hashing).
+/// Time allowed for the whole check: fetching the anchors of stable context
+/// entries from the daemon, the worktree-root lookup and the file hashing.
 /// Measured on this repository at a 95th percentile well under the cap; see
 /// `injection_verification_stays_within_its_budget_on_this_repository`.
 pub const INJECTION_VERIFY_BUDGET: Duration = Duration::from_millis(100);
@@ -56,6 +57,9 @@ pub async fn check(
 ) -> Option<InjectionCheck> {
     if targets.is_empty() {
         return Some(InjectionCheck::default());
+    }
+    if budget.is_zero() {
+        return None;
     }
     let cwd = cwd.to_path_buf();
     let work = tokio::task::spawn_blocking(move || check_blocking(&cwd, &targets, budget));
