@@ -22,8 +22,9 @@ const REPORT_BATCH: usize = 500;
 /// Time held back from the comparison loop so that what was compared can
 /// still be reported inside the limit.
 const REPORT_RESERVE: Duration = Duration::from_secs(1);
-/// Longest wait for one report request once the limit has passed. The pass
-/// has already stopped comparing; this only bounds delivering its results.
+/// Shortest time allowed for reporting as a whole. A pass that reaches the
+/// reporting step with less than this left before its limit gets this much,
+/// once, for every report request together; it never restarts per request.
 const REPORT_GRACE: Duration = Duration::from_secs(5);
 
 /// What one pass did.
@@ -226,20 +227,50 @@ pub async fn verify_namespace_paged(
     .context("verification task failed")?;
 
     // Whatever was compared is reported, even when the limit cut the pass
-    // short. Each request gets the time left, or a short grace once the
-    // limit has passed, so a stalled daemon cannot hold the pass open.
-    for batch in observations.chunks(REPORT_BATCH) {
-        let wait = remaining().max(REPORT_GRACE);
-        let sent = client.report_anchor_observations(batch.to_vec(), state.clone());
-        match tokio::time::timeout(wait, sent).await {
-            Ok(recorded) => report.recorded += recorded.context("reporting anchor observations")?,
-            Err(_) => {
-                report.partial = true;
-                break;
-            }
+    // short. All report requests share one deadline: the pass limit, or one
+    // grace period from now when less than that is left. A daemon that is
+    // slow on every request therefore cannot hold the pass (and the
+    // namespace lock) open batch after batch.
+    let report_deadline = deadline.max(Instant::now() + REPORT_GRACE);
+    let (recorded, complete) = report_until(
+        &observations,
+        REPORT_BATCH,
+        report_deadline,
+        async |batch| {
+            client
+                .report_anchor_observations(batch, state.clone())
+                .await
+        },
+    )
+    .await
+    .context("reporting anchor observations")?;
+    report.recorded = recorded;
+    report.partial |= !complete;
+    Ok(report)
+}
+
+/// Send `observations` in batches of `batch_size` through `send` until
+/// `deadline`. Returns how many anchors the daemon recorded and whether every
+/// batch was acknowledged in time. A batch that is not acknowledged by the
+/// deadline ends the reporting; no later batch is sent.
+async fn report_until(
+    observations: &[AnchorObservation],
+    batch_size: usize,
+    deadline: Instant,
+    mut send: impl AsyncFnMut(Vec<AnchorObservation>) -> rb_types::Result<u64>,
+) -> rb_types::Result<(u64, bool)> {
+    let mut recorded = 0;
+    for batch in observations.chunks(batch_size) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok((recorded, false));
+        }
+        match tokio::time::timeout(left, send(batch.to_vec())).await {
+            Ok(acknowledged) => recorded += acknowledged?,
+            Err(_) => return Ok((recorded, false)),
         }
     }
-    Ok(report)
+    Ok((recorded, true))
 }
 
 /// Human / JSON rendering of a pass.
@@ -330,6 +361,51 @@ mod tests {
         // The first anchors in the list (longest unverified) went first.
         assert_eq!(observations[0].path, "f0.rs");
         assert_eq!(observations[1].path, "f1.rs");
+    }
+
+    #[tokio::test]
+    async fn slow_report_acknowledgements_share_one_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchors: Vec<_> = (0..10)
+            .map(|i| hashed(dir.path(), &format!("f{i}.rs"), "a\n"))
+            .collect();
+        let (observations, _) = verify_until(&anchors, dir.path(), || false);
+
+        // Each batch is acknowledged in 40 ms, well inside a per-request
+        // allowance, but ten of them do not fit in 150 ms overall.
+        let started = Instant::now();
+        let mut sent = 0;
+        let (recorded, complete) = report_until(
+            &observations,
+            1,
+            started + Duration::from_millis(150),
+            async |batch| {
+                sent += 1;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(batch.len() as u64)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!complete, "the pass is reported as partial");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "reporting ran {:?} past one shared deadline",
+            started.elapsed()
+        );
+        assert!((1..10).contains(&recorded), "recorded {recorded}");
+        assert!(sent < 10, "no batch is sent after the deadline");
+
+        // With time to spare every batch is delivered.
+        let (recorded, complete) = report_until(
+            &observations,
+            4,
+            Instant::now() + Duration::from_secs(5),
+            async |batch| Ok(batch.len() as u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!((recorded, complete), (10, true));
     }
 
     #[test]
