@@ -1476,6 +1476,7 @@ mod wrapper_tests {
                             channel_scores: None,
                             stale: false,
                             stale_reason: None,
+                            dependency_review: false,
                         }]
                     };
                     // Filter-parity probes: a hit comes back ONLY when the

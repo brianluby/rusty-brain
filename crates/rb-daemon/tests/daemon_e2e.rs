@@ -2708,6 +2708,241 @@ async fn cli_client(socket: &std::path::Path, ns: &Namespace) -> rb_types::Resul
     .await
 }
 
+/// openspec `dependency-review` (group 4) over the wire: `derived_from`
+/// links are stored and never move ranking; retiring or disputing a
+/// dependency puts its dependents up for review for clients that ask;
+/// recall and context mark them without moving them; keep clears the item
+/// and merge is rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dependency_review_flags_marks_and_resolves_over_the_wire() {
+    use rb_types::{DependencyEventKind, LinkType, MemoryId, ReviewAction, ReviewReason};
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("review-dependency".to_string());
+    let mut client = cli_client(&daemon.socket, &ns).await.unwrap();
+
+    let decision = client
+        .remember(
+            "The billing ledger uses integer cents everywhere".to_string(),
+            None,
+            MemoryType::ArchitectureDecision,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+    let rounding = store_plain(
+        &mut client,
+        "Billing ledger rounding happens once, at invoice time",
+        1.0,
+    )
+    .await;
+    let summary = store_plain(
+        &mut client,
+        "Session summary: reworked the billing ledger export",
+        1.0,
+    )
+    .await;
+    let unrelated = store_plain(&mut client, "The billing ledger export runs nightly", 1.0).await;
+    // A topical edge, so the graph channel has something to rank with.
+    client
+        .link(
+            rounding.clone(),
+            decision.clone(),
+            LinkType::Extends,
+            Some("rounding builds on the cents decision".to_string()),
+        )
+        .await
+        .unwrap();
+
+    let ranked = async |client: &mut Client| -> Vec<(MemoryId, f32)> {
+        client
+            .recall("billing ledger".to_string(), None, vec![], 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.memory.id, r.score))
+            .collect()
+    };
+    // Same memories in the same order, with the same scores. Scores carry
+    // a recency term that moves in the last float digits between two
+    // recalls, so they are compared to four decimal places.
+    let same_ranking = |a: &[(MemoryId, f32)], b: &[(MemoryId, f32)], why: &str| {
+        let ids = |list: &[(MemoryId, f32)]| list.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(a), ids(b), "{why}");
+        for (x, y) in a.iter().zip(b) {
+            assert!((x.1 - y.1).abs() < 1e-4, "{why}: {a:?} vs {b:?}");
+        }
+    };
+    let before = ranked(&mut client).await;
+    assert_eq!(before.len(), 4, "{before:?}");
+
+    // Provenance links in every direction between the stored memories.
+    for (from, to) in [
+        (&summary, &decision),
+        (&summary, &rounding),
+        (&summary, &unrelated),
+        (&unrelated, &summary),
+    ] {
+        client
+            .link(from.clone(), to.clone(), LinkType::DerivedFrom, None)
+            .await
+            .unwrap();
+    }
+    let stored = client.get(summary.clone()).await.unwrap().unwrap();
+    assert!(stored
+        .links
+        .iter()
+        .any(|l| l.link_type == LinkType::DerivedFrom && l.target_id == decision));
+    same_ranking(
+        &ranked(&mut client).await,
+        &before,
+        "derived_from links must not change ranks or scores",
+    );
+
+    let dependency_items = async |client: &mut Client| -> Vec<rb_types::ReviewItem> {
+        client
+            .review_plan_extended(None, None, None)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| item.reason == ReviewReason::DependencyChanged)
+            .collect()
+    };
+    assert!(dependency_items(&mut client).await.is_empty());
+
+    // Supersede the decision: both dependents are flagged, naming it.
+    let revised = client
+        .remember_superseding(
+            "The billing ledger uses decimal amounts with four places".to_string(),
+            None,
+            MemoryType::ArchitectureDecision,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+            decision.clone(),
+        )
+        .await
+        .unwrap();
+    let items = dependency_items(&mut client).await;
+    let mut flagged: Vec<MemoryId> = items.iter().map(|i| i.members[0].id.clone()).collect();
+    flagged.sort_by_key(ToString::to_string);
+    let mut expected = vec![rounding.clone(), summary.clone()];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(flagged, expected);
+    for item in &items {
+        assert_eq!(item.dependencies.len(), 1);
+        assert_eq!(item.dependencies[0].id, decision);
+        assert_eq!(item.dependencies[0].event, DependencyEventKind::Superseded);
+    }
+    // Not for a legacy request, and not on the wire in any form.
+    let legacy = client.review_plan(None, None, None, None).await.unwrap();
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    assert!(!legacy_json.contains("dependency"), "{legacy_json}");
+    // No batch policy acts on these items.
+    for policy in [
+        rb_types::ReviewPolicy::AutoMergeDups,
+        rb_types::ReviewPolicy::DemoteLowConfidence,
+    ] {
+        client.review_apply(policy, None, None, None).await.unwrap();
+    }
+    assert_eq!(dependency_items(&mut client).await.len(), 2);
+
+    // Recall marks the two dependents and nothing else, in the order and
+    // with the scores an unmarked recall of the same corpus gives.
+    let results = client
+        .recall("billing ledger".to_string(), None, vec![], 10)
+        .await
+        .unwrap();
+    let marked: Vec<&MemoryId> = results
+        .iter()
+        .filter(|r| r.dependency_review)
+        .map(|r| &r.memory.id)
+        .collect();
+    assert_eq!(marked.len(), 2);
+    assert!(marked.contains(&&rounding) && marked.contains(&&summary));
+    let order: Vec<(MemoryId, f32)> = results
+        .iter()
+        .map(|r| (r.memory.id.clone(), r.score))
+        .collect();
+
+    // Merge is not a way to resolve a dependency item.
+    let err = client
+        .resolve_review_item(
+            ReviewReason::DependencyChanged,
+            vec![rounding.clone()],
+            ReviewAction::Merge,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+
+    // Keep clears the item and the mark; ranking is exactly what it was
+    // while the mark was shown, so the mark never moved anything.
+    for id in [&rounding, &summary] {
+        let resolution = client
+            .resolve_review_item(
+                ReviewReason::DependencyChanged,
+                vec![id.clone()],
+                ReviewAction::Keep {
+                    bump: false,
+                    observations: Vec::new(),
+                    state: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolution.action, "keep");
+    }
+    assert!(dependency_items(&mut client).await.is_empty());
+    let unmarked = client
+        .recall("billing ledger".to_string(), None, vec![], 10)
+        .await
+        .unwrap();
+    assert!(unmarked.iter().all(|r| !r.dependency_review));
+    same_ranking(
+        &unmarked
+            .iter()
+            .map(|r| (r.memory.id.clone(), r.score))
+            .collect::<Vec<_>>(),
+        &order,
+        "the marker must not change position or score",
+    );
+
+    // A later event flags a kept memory again: the revision is marked wrong
+    // and the rounding note is linked to it.
+    client
+        .link(
+            rounding.clone(),
+            revised.clone(),
+            LinkType::Implements,
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .feedback(revised.clone(), rb_types::FeedbackKind::Wrong)
+        .await
+        .unwrap();
+    let again = dependency_items(&mut client).await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].members[0].id, rounding);
+    assert_eq!(again[0].dependencies[0].id, revised);
+    assert_eq!(
+        again[0].dependencies[0].event,
+        DependencyEventKind::MarkedWrong
+    );
+
+    daemon.stop().await;
+}
+
 /// openspec `anchor-drift` tasks 3.2 and 3.3 over the wire: a drifted anchor
 /// reaches the review queue of a client that asks for extended reasons and
 /// of no other, batch policies leave it alone, and `keep` reaffirms it only

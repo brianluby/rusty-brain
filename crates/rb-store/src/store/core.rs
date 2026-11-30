@@ -1749,15 +1749,18 @@ impl Store for SqliteStore {
         let mut stmt = self
             .conn
             .prepare(
+                // `derived_from` is provenance, not topical relatedness: it
+                // is never walked, so it cannot feed graph-proximity ranking
+                // (`LinkType::ranks_in_graph`).
                 "WITH RECURSIVE walk(node, d) AS (
                      SELECT target_id, 1
                      FROM memory_links
-                     WHERE source_id = ?1
+                     WHERE source_id = ?1 AND link_type <> 'derived_from'
                      UNION
                      SELECT l.target_id, w.d + 1
                      FROM memory_links l
                      JOIN walk w ON l.source_id = w.node
-                     WHERE w.d < ?2
+                     WHERE w.d < ?2 AND l.link_type <> 'derived_from'
                  )
                  SELECT node, MIN(d) AS hops
                  FROM walk

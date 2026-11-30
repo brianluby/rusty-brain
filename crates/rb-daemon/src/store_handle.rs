@@ -2970,6 +2970,15 @@ impl MemoryBackend for StoreHandle {
             .await
     }
 
+    async fn pending_dependency_reviews(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> Result<std::collections::HashSet<MemoryId>> {
+        self.with_read(move |store| store.pending_dependency_reviews(&ns, &ids))
+            .await
+    }
+
     async fn anchor_observations(
         &self,
         ns: Namespace,

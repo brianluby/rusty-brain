@@ -32,13 +32,13 @@
 
 ## 4. Dependency review
 
-- [ ] 4.1 Add the `derived_from` link type with a `memory_links` table-rebuild migration that checks row counts; verify the fresh-database CI build and a migration test over a populated database
-- [ ] 4.2 Exclude `derived_from` from graph-proximity ranking and from the similarity linker; verify a ranking-invariance test that adds `derived_from` links and compares ranked results
-- [ ] 4.3 Derive `dependency_changed` items in the review sweep from extends, implements and derived_from links against supersede, archive and wrong-feedback events newer than the dependent's last review; verify tests for each trigger, for helpful and stale feedback not triggering, for references links not counting and for archived dependents being skipped
-- [ ] 4.4 Enforce one hop per trigger; verify a three-memory chain test where only the direct dependent is flagged until it is itself archived
-- [ ] 4.5 Implement keep, archive, demote and snooze for the new reason and reject merge; verify keep clears the item for that event and a later event on another dependency re-flags
-- [ ] 4.6 Mark memories with an unresolved dependency review in recall and context output without changing rank; verify a marker test, a rank-unchanged test and that the default MCP tool token-accounting test still passes
-- [ ] 4.7 Document dependency review and the `derived_from` link type and verify the documented commands run as written
+- [x] 4.1 Add the `derived_from` link type with a `memory_links` table-rebuild migration that checks row counts; verify the fresh-database CI build and a migration test over a populated database
+- [x] 4.2 Exclude `derived_from` from graph-proximity ranking and from the similarity linker; verify a ranking-invariance test that adds `derived_from` links and compares ranked results
+- [x] 4.3 Derive `dependency_changed` items in the review sweep from extends, implements and derived_from links against supersede, archive and wrong-feedback events newer than the dependent's last review; verify tests for each trigger, for helpful and stale feedback not triggering, for references links not counting and for archived dependents being skipped
+- [x] 4.4 Enforce one hop per trigger; verify a three-memory chain test where only the direct dependent is flagged until it is itself archived
+- [x] 4.5 Implement keep, archive, demote and snooze for the new reason and reject merge; verify keep clears the item for that event and a later event on another dependency re-flags
+- [x] 4.6 Mark memories with an unresolved dependency review in recall and context output without changing rank; verify a marker test, a rank-unchanged test and that the default MCP tool token-accounting test still passes
+- [x] 4.7 Document dependency review and the `derived_from` link type and verify the documented commands run as written
 
 ## 5. Session read set
 

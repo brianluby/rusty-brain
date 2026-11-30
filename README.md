@@ -326,6 +326,26 @@ It is refused when a file is missing; archive the memory or supersede it with
 one anchored to the right file instead. `--policy` passes never touch these
 items.
 
+**Dependencies between memories.** A memory depends on another when it has an
+`extends`, `implements` or `derived_from` link to it (`references` and
+`contradicts` are not dependencies). `derived_from` records provenance: the
+first memory was produced using the second. It never affects recall ranking.
+
+```bash
+rusty-brain link <summary-id> <decision-id> --type derived_from
+```
+
+When a memory is superseded, archived or marked `wrong`, the memories that
+depend on it appear in `rusty-brain review` as `dependency retired or
+disputed`, naming the dependency and what happened to it. Until someone
+reviews them, `recall` and `context` show them with `[dependency-review]`
+(`"dependency_review": true` under `--json`); their rank does not change.
+`keep` records that you checked the memory against that event, so it does not
+come back for it; a later event on the same or another dependency lists it
+again. Only direct dependents are flagged: a memory that depends on a flagged
+one is listed only if the flagged one is itself retired or marked wrong.
+`--policy` passes never touch these items.
+
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
 `remember` with the same id and identical arguments prints the original memory

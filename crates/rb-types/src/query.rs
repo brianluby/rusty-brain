@@ -68,6 +68,12 @@ pub struct SearchResult {
     /// memory is not stale and from daemons that predate the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<crate::StaleReason>,
+    /// The memory depends on one that was superseded, archived or marked
+    /// wrong, and nobody has reviewed it since (openspec
+    /// `dependency-review`). A disclosure only: it never removes the memory
+    /// or changes its rank. Off the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dependency_review: bool,
 }
 
 /// Current project navigation, validated against corpus and repository changes.
@@ -94,6 +100,9 @@ pub struct ContextEntry {
     pub stale: bool,
     /// Full-evidence currentness key, excluding access metadata and relative age.
     pub fingerprint: u64,
+    /// See [`SearchResult::dependency_review`]. Off the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dependency_review: bool,
 }
 
 impl ContextEntry {
@@ -217,7 +226,27 @@ impl ContextEntry {
             contested: memory.contested,
             stale,
             fingerprint,
+            dependency_review: false,
         }
+    }
+
+    /// Mark the entry as resting on a retired or disputed dependency. The
+    /// fingerprint changes with it, so a consumer that already saw the
+    /// unmarked entry sees this one as new. Entries that are not marked keep
+    /// the fingerprint they always had.
+    #[must_use]
+    pub fn with_dependency_review(mut self) -> Self {
+        use sha2::{Digest, Sha256};
+        if !self.dependency_review {
+            self.dependency_review = true;
+            let mut hash = Sha256::new();
+            hash.update(b"rusty-brain-context-dependency-review-v1");
+            hash.update(self.fingerprint.to_le_bytes());
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&hash.finalize()[..8]);
+            self.fingerprint = u64::from_le_bytes(bytes);
+        }
+        self
     }
 }
 
@@ -565,6 +594,37 @@ pub struct MemoryUpdates {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn an_unmarked_result_and_entry_serialize_without_the_dependency_field() {
+        let memory = crate::MemoryNote::new(
+            crate::Namespace::Project("p".into()),
+            "ledger amounts are integer cents".into(),
+            MemoryType::Constraint,
+            8,
+        );
+        let entry = ContextEntry::from_memory(memory.clone(), false, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("dependency_review").is_none());
+        let marked = serde_json::to_value(entry.with_dependency_review()).unwrap();
+        assert_eq!(marked["dependency_review"], true);
+
+        let mut result = SearchResult {
+            memory,
+            score: 0.5,
+            channels: ChannelHits::default(),
+            channel_scores: None,
+            stale: false,
+            stale_reason: None,
+            dependency_review: false,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert!(json.get("dependency_review").is_none());
+        result.dependency_review = true;
+        let back: SearchResult =
+            serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
+        assert!(back.dependency_review);
+    }
     use crate::memory::MemoryNote;
     use crate::memory_type::MemoryType;
     use crate::namespace::Namespace;
@@ -736,6 +796,7 @@ mod tests {
             },
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         };
         let json = serde_json::to_string(&result).unwrap();
@@ -763,6 +824,7 @@ mod tests {
             channels: ChannelHits::default(),
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         })
         .unwrap();

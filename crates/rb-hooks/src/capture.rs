@@ -2306,6 +2306,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             stale: true,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         }])
         .unwrap();
@@ -2408,6 +2409,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         }
     }
@@ -2478,6 +2480,7 @@ mod tests {
                 channels: Default::default(),
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
                 channel_scores: None,
             }],
             None,
@@ -2502,6 +2505,7 @@ mod tests {
                 channels: Default::default(),
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
                 channel_scores: None,
             },
             independent.clone(),
@@ -2785,7 +2789,7 @@ mod tests {
         let mut memory = sample_note("", 5);
         memory.summary = "x".repeat(500);
         memory.contested = true;
-        let bounded = rb_tokens::context::memory_preview(&memory, 80, true);
+        let bounded = rb_tokens::context::memory_preview(&memory, 80, true, false);
         assert!(bounded.contains(&memory.id.to_string()));
         assert!(bounded.contains("[contested][stale]"));
         assert!(bounded.ends_with("…\""));

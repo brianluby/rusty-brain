@@ -46,9 +46,12 @@ pub const REVIEW_MAX_LIMIT: u32 = 500;
 /// anchor-changed, near-duplicate, low-confidence, stale-never-recalled
 /// (the variant order below is the wire order, not the priority).
 ///
-/// `AnchorChanged` is an EXTENDED reason: the daemon returns it only to a
-/// client whose review request asks for extended reasons, because a client
-/// that predates the variant cannot decode a response containing it.
+/// `AnchorChanged` and `DependencyChanged` are EXTENDED reasons: the daemon
+/// returns them only to a client whose review request asks for extended
+/// reasons, because a client that predates a variant cannot decode a
+/// response containing it. Full queue priority: contradiction,
+/// anchor-changed, dependency-changed, near-duplicate, low-confidence,
+/// stale-never-recalled.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewReason {
@@ -68,6 +71,49 @@ pub enum ReviewReason {
     /// priority 2, directly after contradictions: it points at specific
     /// evidence, so it outranks the heuristic tiers.
     AnchorChanged,
+    /// A live memory that depends (`extends`, `implements`, `derived_from`)
+    /// on a memory that was superseded, archived or marked wrong after the
+    /// dependent was last reviewed (openspec `dependency-review`) —
+    /// priority 3, after anchor-changed.
+    DependencyChanged,
+}
+
+/// What happened to a dependency.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyEventKind {
+    #[default]
+    Superseded,
+    Archived,
+    MarkedWrong,
+}
+
+impl DependencyEventKind {
+    /// Stable string form (mirrors the serde rename).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DependencyEventKind::Superseded => "superseded",
+            DependencyEventKind::Archived => "archived",
+            DependencyEventKind::MarkedWrong => "marked_wrong",
+        }
+    }
+}
+
+/// One dependency of a review item's memory and the event that put the
+/// memory up for review.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencyEvent {
+    /// The dependency: the memory that was retired or marked wrong.
+    #[serde(default)]
+    pub id: MemoryId,
+    #[serde(default)]
+    pub event: DependencyEventKind,
+    /// Unix seconds of the event.
+    #[serde(default)]
+    pub at: i64,
+    /// The dependency's stored summary; renderers redact before display.
+    #[serde(default)]
+    pub summary: String,
 }
 
 impl ReviewReason {
@@ -79,13 +125,17 @@ impl ReviewReason {
             ReviewReason::LowConfidence => "low_confidence",
             ReviewReason::StaleNeverRecalled => "stale_never_recalled",
             ReviewReason::AnchorChanged => "anchor_changed",
+            ReviewReason::DependencyChanged => "dependency_changed",
         }
     }
 
     /// Whether a client must opt in to receive this reason (see the type
     /// docs).
     pub fn is_extended(&self) -> bool {
-        matches!(self, ReviewReason::AnchorChanged)
+        matches!(
+            self,
+            ReviewReason::AnchorChanged | ReviewReason::DependencyChanged
+        )
     }
 }
 
@@ -150,6 +200,10 @@ pub struct ReviewItem {
     /// (anchor-changed items only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift: Vec<crate::AnchorObservation>,
+    /// The retired or disputed dependencies and what happened to each
+    /// (dependency-changed items only), oldest event first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<DependencyEvent>,
 }
 
 /// A documented non-interactive policy (REV-3 `--policy`).
@@ -362,6 +416,10 @@ pub struct ReviewTotals {
     /// legacy reply is unchanged.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub anchor_changed: u64,
+    /// Memories with a retired or disputed dependency. Extended-reasons
+    /// requests only, off the wire when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dependency_changed: u64,
     /// Items currently hidden by an unexpired snooze.
     #[serde(default)]
     pub snoozed: u64,
@@ -481,6 +539,7 @@ mod tests {
             members: vec![member(a), member(b)],
             similarity: Some(0.97),
             drift: Vec::new(),
+            dependencies: Vec::new(),
         }
     }
 
@@ -530,6 +589,7 @@ mod tests {
             (ReviewReason::LowConfidence, "\"low_confidence\""),
             (ReviewReason::StaleNeverRecalled, "\"stale_never_recalled\""),
             (ReviewReason::AnchorChanged, "\"anchor_changed\""),
+            (ReviewReason::DependencyChanged, "\"dependency_changed\""),
         ] {
             assert_eq!(serde_json::to_string(&reason).unwrap(), s);
             let back: ReviewReason = serde_json::from_str(s).unwrap();
@@ -553,11 +613,12 @@ mod tests {
                 Some("c".repeat(64)),
                 None,
             )],
+            dependencies: Vec::new(),
         }
     }
 
     #[test]
-    fn only_anchor_changed_is_an_extended_reason() {
+    fn the_evidence_reasons_are_the_extended_ones() {
         for reason in [
             ReviewReason::Contradiction,
             ReviewReason::NearDuplicate,
@@ -567,6 +628,76 @@ mod tests {
             assert!(!reason.is_extended(), "{reason:?}");
         }
         assert!(ReviewReason::AnchorChanged.is_extended());
+        assert!(ReviewReason::DependencyChanged.is_extended());
+    }
+
+    fn dependency_item(id: &MemoryId) -> ReviewItem {
+        ReviewItem {
+            key: review_item_key(ReviewReason::DependencyChanged, std::slice::from_ref(id)),
+            reason: ReviewReason::DependencyChanged,
+            members: vec![member(id)],
+            similarity: None,
+            drift: Vec::new(),
+            dependencies: vec![DependencyEvent {
+                id: MemoryId::new(),
+                event: DependencyEventKind::Superseded,
+                at: 1_700_000_000,
+                summary: "the retired decision".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn dependency_items_round_trip_and_stay_off_legacy_shapes() {
+        let id = MemoryId::new();
+        let item = dependency_item(&id);
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(json.contains("\"dependency_changed\"") && json.contains("\"superseded\""));
+        let back: ReviewItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, item);
+        for (kind, name) in [
+            (DependencyEventKind::Superseded, "superseded"),
+            (DependencyEventKind::Archived, "archived"),
+            (DependencyEventKind::MarkedWrong, "marked_wrong"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{name}\""));
+        }
+        // A legacy item and legacy totals carry none of the new keys.
+        let a = MemoryId::new();
+        let b = MemoryId::new();
+        let legacy = serde_json::to_value(pair_item(ReviewReason::NearDuplicate, &a, &b)).unwrap();
+        assert!(legacy.get("dependencies").is_none());
+        let totals = serde_json::to_value(ReviewTotals::default()).unwrap();
+        assert!(totals.get("dependency_changed").is_none());
+    }
+
+    #[test]
+    fn dependency_items_accept_keep_archive_demote_snooze_and_reject_merge() {
+        let id = MemoryId::new();
+        let ids = std::slice::from_ref(&id);
+        let reason = ReviewReason::DependencyChanged;
+        for action in [
+            ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            },
+            ReviewAction::Archive { id: id.clone() },
+            ReviewAction::Demote { id: id.clone() },
+            ReviewAction::Snooze { days: 7 },
+        ] {
+            action.validate(reason, ids).unwrap();
+        }
+        assert!(ReviewAction::Merge.validate(reason, ids).is_err());
+        // No batch policy resolves one.
+        let item = dependency_item(&id);
+        for policy in [
+            ReviewPolicy::AutoMergeDups,
+            ReviewPolicy::DemoteLowConfidence,
+        ] {
+            assert_eq!(policy.plan_action(&item), None, "{policy:?}");
+        }
     }
 
     #[test]
@@ -723,6 +854,7 @@ mod tests {
             members: vec![member(&a)],
             similarity: None,
             drift: Vec::new(),
+            dependencies: Vec::new(),
         };
         assert_eq!(ReviewPolicy::AutoMergeDups.plan_action(&low), None);
     }
@@ -737,6 +869,7 @@ mod tests {
             members: vec![member(&a)],
             similarity: None,
             drift: Vec::new(),
+            dependencies: Vec::new(),
         };
         assert_eq!(
             ReviewPolicy::DemoteLowConfidence.plan_action(&low),
@@ -756,6 +889,7 @@ mod tests {
             members: vec![member(&a)],
             similarity: None,
             drift: Vec::new(),
+            dependencies: Vec::new(),
         };
         assert_eq!(ReviewPolicy::DemoteLowConfidence.plan_action(&stale), None);
         let dup = pair_item(ReviewReason::NearDuplicate, &a, &b);
@@ -941,6 +1075,7 @@ mod tests {
                 low_confidence: 3,
                 stale_never_recalled: 4,
                 anchor_changed: 0,
+                dependency_changed: 0,
                 snoozed: 5,
             },
             policy: Some(ReviewPolicy::AutoMergeDups),

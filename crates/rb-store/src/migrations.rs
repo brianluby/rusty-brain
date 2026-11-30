@@ -524,6 +524,120 @@ mod tests {
         }
     }
 
+    /// openspec `dependency-review` task 4.1: the links table is rebuilt
+    /// with `derived_from` allowed, keeping every existing link, its
+    /// strengths and the target-side index.
+    #[test]
+    fn derived_from_migrates_a_populated_v17_database() {
+        let c = conn();
+        run_migrations_up_to(&c, 17).unwrap();
+        c.execute_batch(
+            "INSERT INTO memories (
+                 memory_id, namespace, created_at, updated_at, content, summary,
+                 keywords, tags, memory_type, importance, confidence, embedding_model
+             ) VALUES
+                 ('a', 'global', 1, 1, 'a', '', '[]', '[]', 'insight', 5, 1.0, ''),
+                 ('b', 'global', 2, 2, 'b', '', '[]', '[]', 'insight', 5, 1.0, ''),
+                 ('c', 'global', 3, 3, 'c', '', '[]', '[]', 'insight', 5, 1.0, '');
+             INSERT INTO memory_links (
+                 source_id, target_id, link_type, strength, reason, created_at, base_strength
+             ) VALUES
+                 ('a', 'b', 'extends',     0.25, 'because', 10, 0.5),
+                 ('a', 'b', 'contradicts', 1.0,  '',        11, 1.0),
+                 ('b', 'c', 'implements',  0.75, 'impl',    12, 0.75),
+                 ('c', 'a', 'references',  0.5,  '',        13, 1.0),
+                 ('c', 'b', 'supersedes',  1.0,  '',        14, 1.0);
+             INSERT INTO review_state (item_key, namespace, reviewed_at, snooze_until)
+             VALUES ('low_confidence:a', 'global', 5, NULL);",
+        )
+        .unwrap();
+        assert!(
+            c.execute(
+                "INSERT INTO memory_links (source_id, target_id, link_type, strength,
+                 reason, created_at, base_strength) VALUES ('b','a','derived_from',1.0,'',1,1.0)",
+                [],
+            )
+            .is_err(),
+            "version 17 rejects the new link type"
+        );
+        let rows =
+            |c: &rusqlite::Connection| -> Vec<(String, String, String, f64, String, i64, f64)> {
+                c.prepare(
+                    "SELECT source_id, target_id, link_type, strength, reason, created_at,
+                        base_strength
+                 FROM memory_links ORDER BY created_at",
+                )
+                .unwrap()
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+            };
+        let before = rows(&c);
+        assert_eq!(before.len(), 5);
+
+        run_migrations(&c).unwrap();
+
+        assert_eq!(
+            rows(&c),
+            before,
+            "every link survives the rebuild unchanged"
+        );
+        c.execute(
+            "INSERT INTO memory_links (source_id, target_id, link_type, strength,
+             reason, created_at, base_strength) VALUES ('b','a','derived_from',1.0,'',20,1.0)",
+            [],
+        )
+        .unwrap();
+        // The constraints of the old table still hold.
+        for bad in [
+            "INSERT INTO memory_links VALUES ('a','c','depends_on',1.0,'',1,1.0)",
+            "INSERT INTO memory_links VALUES ('a','c','extends',1.5,'',1,1.0)",
+            "INSERT INTO memory_links VALUES ('a','b','extends',1.0,'',1,1.0)",
+        ] {
+            assert!(c.execute(bad, []).is_err(), "{bad}");
+        }
+        let index_columns: Vec<String> = c
+            .prepare(
+                "SELECT name FROM pragma_index_info('idx_memory_links_target_type')
+                 ORDER BY seqno",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(index_columns, ["target_id", "link_type"]);
+        let leftovers: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE name IN ('memory_links_rebuilt', '_links_rebuild_check')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0);
+        // Existing review rows have never been reviewed by sequence.
+        let reviewed_seq: Option<i64> = c
+            .query_row(
+                "SELECT reviewed_seq FROM review_state WHERE item_key = 'low_confidence:a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reviewed_seq, None);
+    }
+
     #[test]
     fn target_link_index_migrates_a_populated_prior_schema() {
         let c = conn();

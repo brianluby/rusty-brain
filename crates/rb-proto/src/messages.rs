@@ -1274,6 +1274,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: false,
                 abstained: None,

@@ -39,6 +39,10 @@ The review queue SHALL list an active memory under the reason `dependency_change
 - **WHEN** memory A receives `helpful` or `stale` feedback
 - **THEN** no `dependency_changed` item is created for A's dependents
 
+#### Scenario: Dependency retired before the link existed does not flag
+- **WHEN** memory B is linked to memory A after A was already archived
+- **THEN** no `dependency_changed` item is created for B from that earlier event
+
 #### Scenario: Archived dependents are not listed
 - **WHEN** memory A is superseded and its dependent B is already archived
 - **THEN** no review item is created for B

@@ -320,6 +320,7 @@ mod tests {
                         channel_scores: None,
                         stale: false,
                         stale_reason: None,
+                        dependency_review: false,
                     }],
                     degraded: false,
                     abstained: None,
@@ -506,6 +507,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                     channel_scores: None,
                 })
                 .collect(),

@@ -514,11 +514,19 @@ fn render_indexed_results(results: &[rb_types::SearchResult], now: DateTime<Utc>
     let mut out = String::new();
     for (i, r) in results.iter().enumerate() {
         let stale = if r.stale { " ⚠ stale" } else { "" };
+        // Rests on a superseded, archived or disputed memory and has not
+        // been reviewed since (openspec `dependency-review`).
+        let dependency = if r.dependency_review {
+            " ⚠ dependency retired"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "{}. {}{}\n",
+            "{}. {}{}{}\n",
             i + 1,
             memory_md_line(&r.memory, now),
-            stale
+            stale,
+            dependency
         ));
     }
     out
@@ -808,6 +816,7 @@ mod tests {
                 channel_scores: None,
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
             },
             rb_types::SearchResult {
                 memory: stale,
@@ -816,6 +825,7 @@ mod tests {
                 channel_scores: None,
                 stale: true,
                 stale_reason: None,
+                dependency_review: false,
             },
         ];
         let content = response_to_content(
@@ -838,6 +848,43 @@ mod tests {
             content.text
         );
     }
+    #[test]
+    fn recall_text_marks_results_resting_on_a_retired_dependency() {
+        let mut flagged = note();
+        flagged.content = "built on a decision that was superseded".into();
+        let hit = |memory, dependency_review| rb_types::SearchResult {
+            memory,
+            score: 0.9,
+            channels: rb_types::ChannelHits::default(),
+            channel_scores: None,
+            stale: false,
+            stale_reason: None,
+            dependency_review,
+        };
+        let content = response_to_content(
+            Response::Recalled {
+                results: vec![hit(note(), false), hit(flagged, true)],
+                degraded: false,
+                abstained: None,
+                snapshot: None,
+            },
+            Utc::now(),
+        );
+        assert_eq!(
+            content.text.matches("⚠ dependency retired").count(),
+            1,
+            "exactly the flagged hit is marked: {}",
+            content.text
+        );
+        assert!(
+            content
+                .text
+                .contains("built on a decision that was superseded"),
+            "marked, not dropped: {}",
+            content.text
+        );
+    }
+
     #[test]
     fn build_remember_request_with_defaults() {
         let req = build_request("remember", &json!({ "content": "hello" })).unwrap();
@@ -1632,6 +1679,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1723,6 +1771,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1778,6 +1827,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1805,6 +1855,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: true,
                 abstained: None,

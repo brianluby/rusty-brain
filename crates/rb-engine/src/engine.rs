@@ -952,9 +952,32 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 }),
                 stale,
                 stale_reason,
+                dependency_review: false,
             });
             if results.len() == limit {
                 break;
+            }
+        }
+
+        // Dependency-review disclosure (openspec `dependency-review`): mark
+        // results that rest on a retired or disputed memory. Applied after
+        // ranking and selection, so it can never move or remove a result.
+        // Fail open: without the answer the results go out unmarked.
+        if !results.is_empty() {
+            let ids = results.iter().map(|r| r.memory.id.clone()).collect();
+            match self
+                .backend
+                .pending_dependency_reviews(self.namespace.clone(), ids)
+                .await
+            {
+                Ok(pending) => {
+                    for result in &mut results {
+                        result.dependency_review = pending.contains(&result.memory.id);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("dependency reviews unavailable for recall: {e}");
+                }
             }
         }
 
@@ -1457,6 +1480,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             let observations = self
                 .observations_for(memories.iter(), repo_before.as_ref())
                 .await?;
+            let dependency_reviews = self
+                .backend
+                .pending_dependency_reviews(
+                    self.namespace.clone(),
+                    memories.iter().map(|m| m.id.clone()).collect(),
+                )
+                .await?;
             let repo_after = self.current_repo_snapshot().await;
             let after = self.backend.corpus_snapshot(self.namespace.clone()).await?;
             if after != Some(before) || repo_before != repo_after {
@@ -1472,7 +1502,14 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                             repo_after.as_ref(),
                         )
                         .is_some();
-                        rb_types::ContextEntry::from_memory(memory, stale, repo_after.as_ref())
+                        let pending = dependency_reviews.contains(&memory.id);
+                        let entry =
+                            rb_types::ContextEntry::from_memory(memory, stale, repo_after.as_ref());
+                        if pending {
+                            entry.with_dependency_review()
+                        } else {
+                            entry
+                        }
                     })
                     .collect(),
                 snapshot: Some(before),
@@ -4588,6 +4625,69 @@ mod tests {
             .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
         eng.backend().set_fail_observations(true);
         assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
+    }
+
+    /// Task 4.6: a pending dependency review marks the result and nothing
+    /// else. Same results, same order, same scores; unmarked when the
+    /// backend cannot answer.
+    #[tokio::test]
+    async fn a_pending_dependency_review_marks_results_without_moving_them() {
+        let eng = engine();
+        let mut ids = Vec::new();
+        for text in [
+            "dependency marker probe alpha",
+            "dependency marker probe beta",
+            "dependency marker probe gamma",
+        ] {
+            ids.push(eng.remember(input(text, 5)).await.unwrap());
+        }
+        let recall = || async {
+            eng.recall(
+                "dependency marker probe",
+                10,
+                &rb_types::RecallFilter::default(),
+            )
+            .await
+            .unwrap()
+        };
+        let shape = |results: &[rb_types::SearchResult]| -> Vec<(MemoryId, f32)> {
+            results
+                .iter()
+                .map(|r| (r.memory.id.clone(), r.score))
+                .collect()
+        };
+        let plain = recall().await;
+        assert_eq!(plain.len(), 3);
+        assert!(plain.iter().all(|r| !r.dependency_review));
+
+        eng.backend().set_dependency_reviews(vec![ids[1].clone()]);
+        let marked = recall().await;
+        assert_eq!(shape(&marked), shape(&plain), "rank and score unchanged");
+        for result in &marked {
+            assert_eq!(result.dependency_review, result.memory.id == ids[1]);
+        }
+        // The stable context marks it too, with a fingerprint of its own.
+        let mut inp = input("a constraint that rests on a retired decision", 9);
+        inp.memory_type = MemoryType::Constraint;
+        let constraint = eng.remember(inp).await.unwrap();
+        let unmarked_entry = eng.context().await.unwrap().stable.remove(0);
+        assert!(!unmarked_entry.dependency_review);
+        eng.backend()
+            .set_dependency_reviews(vec![ids[1].clone(), constraint.clone()]);
+        let entry = eng.context().await.unwrap().stable.remove(0);
+        assert_eq!(entry.id, constraint);
+        assert!(entry.dependency_review);
+        assert_ne!(entry.fingerprint, unmarked_entry.fingerprint);
+
+        // Fail open for recall: the same results come back, unmarked. (The
+        // corpus now includes the constraint, so compare with a recall of
+        // this corpus, not the earlier one.)
+        let with_marks = recall().await;
+        assert!(with_marks.iter().any(|r| r.dependency_review));
+        eng.backend().set_fail_dependency_reviews(true);
+        let degraded = recall().await;
+        assert_eq!(shape(&degraded), shape(&with_marks));
+        assert!(degraded.iter().all(|r| !r.dependency_review));
     }
 
     #[tokio::test]

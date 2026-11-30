@@ -3214,6 +3214,7 @@ mod tests {
             channels: ChannelHits { fts, vector, graph },
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         };
 

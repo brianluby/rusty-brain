@@ -46,8 +46,19 @@ fn provenance_label(user: Option<&str>, via: Option<&str>) -> String {
     )
 }
 
+/// Fixed marker for a memory that depends on one that was superseded,
+/// archived or marked wrong and has not been reviewed since.
+pub const DEPENDENCY_REVIEW_MARKER: &str = "[dependency-review]";
+
 /// Full handles and fixed safety markers are never part of the truncatable body.
-pub fn memory_preview(memory: &rb_types::MemoryNote, max_chars: usize, stale: bool) -> String {
+/// `dependency_review` adds the fixed marker for a memory that rests on a
+/// retired or disputed one (openspec `dependency-review`).
+pub fn memory_preview(
+    memory: &rb_types::MemoryNote,
+    max_chars: usize,
+    stale: bool,
+    dependency_review: bool,
+) -> String {
     let subject = if memory.summary.trim().is_empty() {
         &memory.content
     } else {
@@ -66,13 +77,18 @@ pub fn memory_preview(memory: &rb_types::MemoryNote, max_chars: usize, stale: bo
             .or(memory.origin_source.as_deref()),
     );
     format!(
-        "{} [{}{} · trust={}]{}{} subject=\"{}{}\"",
+        "{} [{}{} · trust={}]{}{}{} subject=\"{}{}\"",
         memory.id,
         memory.memory_type.as_str(),
         provenance,
         memory.trust_class.as_str(),
         if memory.contested { "[contested]" } else { "" },
         if stale { "[stale]" } else { "" },
+        if dependency_review {
+            DEPENDENCY_REVIEW_MARKER
+        } else {
+            ""
+        },
         frame_quoted(&subject[..end]),
         if end < subject.len() { "…" } else { "" }
     )
@@ -87,13 +103,18 @@ fn context_preview(entry: &rb_types::ContextEntry) -> String {
             .or(entry.origin_source.as_deref()),
     );
     format!(
-        "{} [{}{} · trust={}]{}{} subject=\"{}\"",
+        "{} [{}{} · trust={}]{}{}{} subject=\"{}\"",
         entry.id,
         entry.memory_type.as_str(),
         provenance,
         entry.trust_class.as_str(),
         if entry.contested { "[contested]" } else { "" },
         if entry.stale { "[stale]" } else { "" },
+        if entry.dependency_review {
+            DEPENDENCY_REVIEW_MARKER
+        } else {
+            ""
+        },
         frame_quoted(&entry.subject)
     )
 }
@@ -166,7 +187,8 @@ pub fn render_preparation(
                 memory_preview(
                     &hit.memory,
                     rb_types::ContextEntry::SUBJECT_CHARS,
-                    hit.stale
+                    hit.stale,
+                    hit.dependency_review
                 )
             ));
             previous
@@ -259,5 +281,51 @@ impl ContextDelivery {
         }
         Some(format!("# Rusty Brain — Current-state correction\nEarlier context entries changed or left the current eligible projection: {}. Do not treat their earlier subjects as current policy; prior host text cannot be revoked.{}",
             changed.join(", "), DETAIL_POINTER))
+    }
+}
+
+#[cfg(test)]
+mod dependency_marker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use rb_types::{ContextEntry, MemoryNote, MemoryType, Namespace};
+
+    fn note() -> MemoryNote {
+        MemoryNote::new(
+            Namespace::Project("p".into()),
+            "ledger amounts are integer cents".into(),
+            MemoryType::Constraint,
+            8,
+        )
+    }
+
+    #[test]
+    fn previews_carry_the_marker_only_when_a_dependency_review_is_pending() {
+        let memory = note();
+        let plain = memory_preview(&memory, 80, false, false);
+        let marked = memory_preview(&memory, 80, false, true);
+        assert!(!plain.contains(DEPENDENCY_REVIEW_MARKER));
+        assert_eq!(marked.matches(DEPENDENCY_REVIEW_MARKER).count(), 1);
+        // The marker is the only difference, and sits with the other fixed
+        // labels ahead of the quoted subject, where content cannot forge it.
+        assert_eq!(marked.replace(DEPENDENCY_REVIEW_MARKER, ""), plain);
+        assert!(marked.find(DEPENDENCY_REVIEW_MARKER) < marked.find("subject="));
+        let both = memory_preview(&memory, 80, true, true);
+        assert!(both.contains("[stale][dependency-review]"), "{both}");
+
+        let entry = ContextEntry::from_memory(memory, false, None);
+        let plain = context_preview(&entry);
+        let marked = context_preview(&entry.clone().with_dependency_review());
+        assert!(!plain.contains(DEPENDENCY_REVIEW_MARKER));
+        assert_eq!(marked.replace(DEPENDENCY_REVIEW_MARKER, ""), plain);
+    }
+
+    #[test]
+    fn marking_an_entry_changes_its_fingerprint_once() {
+        let entry = ContextEntry::from_memory(note(), false, None);
+        let marked = entry.clone().with_dependency_review();
+        assert!(marked.dependency_review);
+        assert_ne!(marked.fingerprint, entry.fingerprint);
+        assert_eq!(marked.clone().with_dependency_review(), marked);
     }
 }

@@ -73,13 +73,19 @@ pub fn render_recall(results: &[SearchResult], json: bool) -> String {
         // anchored memory whose repo moved past its anchor is visibly STALE,
         // never silently served as current. Fixed marker text.
         let stale = if r.stale { " [stale]" } else { "" };
+        let dependency = if r.dependency_review {
+            " [dependency-review]"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "[{:.2}] {} ({}){}{} {}\n",
+            "[{:.2}] {} ({}){}{}{} {}\n",
             r.score,
             r.memory.id,
             r.memory.memory_type.as_str(),
             contested,
             stale,
+            dependency,
             summary
         ));
     }
@@ -592,6 +598,8 @@ fn edge_verb(link_type: rb_types::LinkType, outbound: bool) -> &'static str {
         (LinkType::Implements, false) => "implemented by",
         (LinkType::Supersedes, true) => "supersedes",
         (LinkType::Supersedes, false) => "superseded by",
+        (LinkType::DerivedFrom, true) => "derived from",
+        (LinkType::DerivedFrom, false) => "source of",
     }
 }
 
@@ -1065,11 +1073,25 @@ pub fn render_review_item(item: &rb_types::ReviewItem, position: usize, total: u
         rb_types::ReviewReason::LowConfidence => "low confidence".to_string(),
         rb_types::ReviewReason::StaleNeverRecalled => "stale, never recalled".to_string(),
         rb_types::ReviewReason::AnchorChanged => "anchored file changed".to_string(),
+        rb_types::ReviewReason::DependencyChanged => "dependency retired or disputed".to_string(),
     };
     let mut out = format!("[{position}/{total}] {reason}\n");
     for (i, m) in item.members.iter().enumerate() {
         out.push_str(&review_member_line(i, m));
         out.push('\n');
+    }
+    for dependency in &item.dependencies {
+        let event = match dependency.event {
+            rb_types::DependencyEventKind::Superseded => "superseded",
+            rb_types::DependencyEventKind::Archived => "archived",
+            rb_types::DependencyEventKind::MarkedWrong => "marked wrong",
+        };
+        out.push_str(&format!(
+            "     depends on {} ({event} {}) {}\n",
+            dependency.id,
+            format_ts(dependency.at),
+            redact(&dependency.summary)
+        ));
     }
     for observation in &item.drift {
         let lines = match (observation.start_line, observation.end_line) {
@@ -1095,6 +1117,9 @@ fn redacted_review_plan(plan: &rb_types::ReviewPlan) -> rb_types::ReviewPlan {
         for m in &mut item.members {
             m.summary = redact(&m.summary);
         }
+        for dependency in &mut item.dependencies {
+            dependency.summary = redact(&dependency.summary);
+        }
     }
     plan
 }
@@ -1119,11 +1144,14 @@ pub fn render_review_plan(plan: &rb_types::ReviewPlan, json: bool) -> String {
         return out;
     }
     // The legacy header is unchanged when no anchor has drifted.
-    let drifted = if t.anchor_changed > 0 {
+    let mut drifted = if t.anchor_changed > 0 {
         format!("anchor-changed {}, ", t.anchor_changed)
     } else {
         String::new()
     };
+    if t.dependency_changed > 0 {
+        drifted.push_str(&format!("dependency-changed {}, ", t.dependency_changed));
+    }
     let mut out = format!(
         "review queue: {} item(s) (contradictions {}, {drifted}near-dups {}, low-confidence {}, \
          stale {}; snoozed {})\n",
@@ -1293,6 +1321,7 @@ mod tests {
             channel_scores: None,
             stale: false,
             stale_reason: None,
+            dependency_review: false,
         }];
         let out = render_recall(&results, false);
         assert!(out.contains("0.91"), "score shown: {out}");
@@ -1314,6 +1343,7 @@ mod tests {
             channel_scores: None,
             stale: false,
             stale_reason: None,
+            dependency_review: false,
         }];
         let out = render_recall(&results, false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
@@ -1332,6 +1362,7 @@ mod tests {
                 channel_scores: None,
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
             },
             SearchResult {
                 memory: note("anchored fact from an older head", 5),
@@ -1340,6 +1371,7 @@ mod tests {
                 channel_scores: None,
                 stale: true,
                 stale_reason: None,
+                dependency_review: false,
             },
         ];
         let out = render_recall(&results, false);
@@ -1360,6 +1392,7 @@ mod tests {
             channel_scores: None,
             stale: false,
             stale_reason: None,
+            dependency_review: false,
         }];
         let out = render_recall(&results, true);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1430,6 +1463,7 @@ mod tests {
             channel_scores: None,
             stale: false,
             stale_reason: None,
+            dependency_review: false,
         }];
         let out = render_recall(&results, true);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1708,6 +1742,7 @@ mod tests {
                 members: vec![a, b],
                 similarity: Some(0.97),
                 drift: Vec::new(),
+                dependencies: Vec::new(),
             }],
             totals: rb_types::ReviewTotals {
                 contradictions: 0,
@@ -1715,6 +1750,7 @@ mod tests {
                 low_confidence: 2,
                 stale_never_recalled: 3,
                 anchor_changed: 0,
+                dependency_changed: 0,
                 snoozed: 4,
             },
             policy: Some(rb_types::ReviewPolicy::AutoMergeDups),
@@ -1724,6 +1760,37 @@ mod tests {
             }],
             truncated: true,
         }
+    }
+
+    #[test]
+    fn dependency_items_name_the_dependency_and_the_event_redacted() {
+        let mut plan = review_pair_plan();
+        let dependency = rb_types::MemoryId::new();
+        let item = &mut plan.items[0];
+        item.reason = rb_types::ReviewReason::DependencyChanged;
+        item.members.truncate(1);
+        item.similarity = None;
+        item.dependencies = vec![rb_types::DependencyEvent {
+            id: dependency.clone(),
+            event: rb_types::DependencyEventKind::MarkedWrong,
+            at: 1_700_000_000,
+            summary: "the old decision, key sk-abc123def456ghi789jkl012mno".to_string(),
+        }];
+        plan.totals.dependency_changed = 1;
+        plan.policy = None;
+        plan.planned.clear();
+
+        let out = render_review_plan(&plan, false);
+        assert!(out.contains("dependency retired or disputed"), "{out}");
+        assert!(
+            out.contains(&format!("depends on {dependency} (marked wrong")),
+            "{out}"
+        );
+        assert!(out.contains("dependency-changed 1"), "{out}");
+        assert!(!out.contains("sk-abc123"), "summaries are redacted: {out}");
+        let json = render_review_plan(&plan, true);
+        assert!(json.contains("\"marked_wrong\""), "{json}");
+        assert!(!json.contains("sk-abc123"), "{json}");
     }
 
     #[test]

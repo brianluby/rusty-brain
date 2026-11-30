@@ -157,6 +157,19 @@ Two verification paths, decided 2026-11-28:
 - Found while verifying task 2.8: the session-start hook launched the background pass with the namespace in its stored form (`project:name`), which the CLI reads as a project literally named `project:name`, so the pass verified an empty namespace. The launcher now passes the bare project name and does nothing for a non-project namespace.
 - Skipping the global namespace in the background pass is deliberate (decided 2026-11-29): outside a repository anchor paths are relative to the capture directory, the global namespace is shared by every such directory, and a pass from one would report the others' files as missing. What a fix needs is written up in `docs/follow-ups/2026-11-29-global-namespace-anchor-verification.md`.
 
+### D15. Implementation notes for dependency review (2026-11-30)
+
+- "Newer than the dependent's last review" is decided by oplog sequence number, not by time. Timestamps are whole seconds, and a review and an event one after the other often share a second. `review_state` gains a `reviewed_seq` column (migration 018) holding the oplog position of the last real resolution. A snooze does not set it, so a snoozed item comes back when the snooze ends.
+- Events are read from the oplog rows the existing primitives already write: `supersede` and `archive` on the dependency (counted only while it is still archived, so a restored memory stops flagging), and `feedback` rows whose kind is `wrong`. Migration 018 adds an index on `memory_oplog(memory_id, seq)`; none existed.
+- An event from before the link existed does not count. A memory that deliberately links to an already-retired memory was written knowing it.
+- The dependency must be in the same namespace as the dependent, like both ends of a contradiction item. Links can cross namespaces, but a namespace's queue does not report on another namespace's memories.
+- One review item per dependent, keyed `dependency_changed:<id>`, listing each affected dependency with its latest event of each kind.
+- The recall marker is fetched after ranking and selection and applied to the finished result list, so it cannot move or remove a result. Recall fails open (unmarked) if it cannot be read; `context` fails closed like its other reads. A marked context entry gets its own fingerprint, so a consumer that already saw the unmarked entry sees the marked one as new; unmarked entries keep the fingerprint they had.
+- The marker is still shown while the review item is snoozed: a snooze hides the item from the queue but resolves nothing.
+- `derived_from` is excluded from ranking in one place, the store's graph walk, which never follows it in either position of a path. The model-backed linker also refuses the type; the similarity linker only ever creates `references`.
+- `derived_from` is a new enum variant in replies, so a client built before it cannot decode a reply that carries one. No compatibility layer was added for that (decided 2026-11-30): there is one user on one machine and every client is built from the same checkout. After an upgrade, restart long-running clients (an MCP server left open in a session) along with the daemon.
+- The MCP `link` tool's schema still lists the four original types, so the default tool definitions and their token count are unchanged. The tool accepts `derived_from` if given it.
+
 ## Risks / Trade-offs
 
 - **Review-queue volume from `anchor_changed`** → hashed anchors exist only on memories captured after this ships, and D3 suppresses unrelated edits. The CLI shows the reason by default, so measure items per week on the dogfood store after it ships and tighten D3 if the volume is high.

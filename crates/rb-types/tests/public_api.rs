@@ -53,6 +53,7 @@ fn all_public_types_are_reachable_from_crate_root() {
         channels: rb_types::ChannelHits::default(),
         stale: false,
         stale_reason: None,
+        dependency_review: false,
         channel_scores: None,
     };
     assert!((res.score - 1.0).abs() < f32::EPSILON);

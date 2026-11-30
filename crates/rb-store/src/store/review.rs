@@ -56,6 +56,36 @@ fn not_snoozed_sql(key_expr: &str, ns_param: usize, now_param: usize) -> String 
     )
 }
 
+/// What makes an oplog row `o` on a link `l`'s target `d` a dependency event
+/// (openspec `dependency-review`): the link is a dependency
+/// (`LinkType::is_dependency`), and the target was superseded or archived
+/// and still is, or was marked wrong. Events from before the link existed do
+/// not count: a memory that deliberately builds on an already-retired one
+/// was written knowing it.
+const DEPENDENCY_EVENT_PREDICATE: &str = "l.link_type IN ('extends', 'implements', 'derived_from')
+               AND ((o.op IN ('supersede', 'archive') AND d.archived_at IS NOT NULL)
+                 OR (o.op = 'feedback' AND json_extract(o.details, '$.kind') = 'wrong'))
+               AND o.at >= l.created_at";
+
+/// The dependency-review probe: the memory aliased `{alias}` depends on a
+/// memory in the same namespace with a dependency event newer than the
+/// point `{alias}` was last reviewed for its dependencies (and newer than
+/// the `since` cursor, when given).
+fn dependency_event_exists_sql(alias: &str, ns_param: usize, since_param: Option<usize>) -> String {
+    let since = since_param
+        .map(|p| format!(" AND o.seq > ?{p}"))
+        .unwrap_or_default();
+    format!(
+        "EXISTS (SELECT 1 FROM memory_links l
+                   JOIN memories d ON d.memory_id = l.target_id
+                   JOIN memory_oplog o ON o.memory_id = l.target_id
+                 WHERE l.source_id = {alias}.memory_id AND {DEPENDENCY_EVENT_PREDICATE}
+                   AND d.namespace = ?{ns_param}
+                   AND o.seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
+                          WHERE rs.item_key = 'dependency_changed:' || {alias}.memory_id), 0){since})"
+    )
+}
+
 /// The `--since` probe: the memory aliased `{alias}` was touched by an oplog
 /// row after the cursor.
 fn touched_since_sql(alias: &str, since_param: usize) -> String {
@@ -200,6 +230,7 @@ impl SqliteStore {
                     ],
                     similarity: None,
                     drift: Vec::new(),
+                    dependencies: Vec::new(),
                 });
             }
         }
@@ -236,9 +267,39 @@ impl SqliteStore {
                     members: vec![self.review_member(id, now_ts)?],
                     similarity: None,
                     drift: self.drifted_observations(ns, id)?,
+                    dependencies: Vec::new(),
                 });
             }
             truncated |= drift_count > drift_ids.len() as u64;
+        }
+
+        // --- retired or disputed dependencies (extended, priority 3) ---------
+        if params.extended_reasons {
+            let dependency_where = format!(
+                "m.namespace = ?1 AND m.archived_at IS NULL AND m.superseded_by IS NULL
+                 AND {}
+                 AND {}",
+                dependency_event_exists_sql("m", 1, params.since.map(|_| 3)),
+                not_snoozed_sql("'dependency_changed:' || m.memory_id", 1, 2)
+            );
+            let (dependency_count, dependency_ids) = self.single_tier(
+                &dependency_where,
+                "m.created_at ASC, m.memory_id ASC",
+                refs.as_slice(),
+                params.limit.saturating_sub(items.len()),
+            )?;
+            totals.dependency_changed = dependency_count;
+            for id in &dependency_ids {
+                items.push(ReviewItem {
+                    key: review_item_key(ReviewReason::DependencyChanged, std::slice::from_ref(id)),
+                    reason: ReviewReason::DependencyChanged,
+                    members: vec![self.review_member(id, now_ts)?],
+                    similarity: None,
+                    drift: Vec::new(),
+                    dependencies: self.dependency_events(ns, id, params.since)?,
+                });
+            }
+            truncated |= dependency_count > dependency_ids.len() as u64;
         }
 
         // --- tier 2: near-duplicate pairs ------------------------------------
@@ -305,6 +366,7 @@ impl SqliteStore {
                         ],
                         similarity: Some(similarity),
                         drift: Vec::new(),
+                        dependencies: Vec::new(),
                     });
                 }
                 break; // one pair per anchor per sweep
@@ -347,6 +409,7 @@ impl SqliteStore {
                 members: vec![self.review_member(id, now_ts)?],
                 similarity: None,
                 drift: Vec::new(),
+                dependencies: Vec::new(),
             });
         }
         truncated |= low_count > low_ids.len() as u64;
@@ -387,6 +450,7 @@ impl SqliteStore {
                 members: vec![self.review_member(id, now_ts)?],
                 similarity: None,
                 drift: Vec::new(),
+                dependencies: Vec::new(),
             });
         }
         truncated |= stale_count > stale_ids.len() as u64;
@@ -398,6 +462,107 @@ impl SqliteStore {
             planned: Vec::new(),
             truncated,
         })
+    }
+
+    /// The events that put `id` up for dependency review: for each memory it
+    /// depends on, the latest unreviewed supersede, archive or wrong-feedback
+    /// event, oldest first. `since` restricts to events after that oplog
+    /// cursor, like the queue.
+    fn dependency_events(
+        &self,
+        ns: &Namespace,
+        id: &MemoryId,
+        since: Option<u64>,
+    ) -> Result<Vec<rb_types::DependencyEvent>> {
+        let since_frag = if since.is_some() {
+            " AND o.seq > ?3"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT l.target_id, o.op, o.at, d.summary
+             FROM memory_links l
+             JOIN memories d ON d.memory_id = l.target_id
+             JOIN memory_oplog o ON o.memory_id = l.target_id
+             WHERE l.source_id = ?2 AND {DEPENDENCY_EVENT_PREDICATE}
+               AND d.namespace = ?1
+               AND o.seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
+                                      WHERE rs.item_key = 'dependency_changed:' || ?2), 0)
+               {since_frag}
+             ORDER BY o.seq"
+        );
+        let mut params: Vec<rusqlite::types::Value> =
+            vec![ns.as_db_string().into(), id.to_string().into()];
+        if let Some(since) = since {
+            params.push(i64::try_from(since).unwrap_or(i64::MAX).into());
+        }
+        let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(storage_err)?;
+        let mut out: Vec<rb_types::DependencyEvent> = Vec::new();
+        for row in rows {
+            let (dependency, op, at, summary) = row.map_err(storage_err)?;
+            let event = match op.as_str() {
+                "supersede" => rb_types::DependencyEventKind::Superseded,
+                "archive" => rb_types::DependencyEventKind::Archived,
+                _ => rb_types::DependencyEventKind::MarkedWrong,
+            };
+            let dependency = parse_id(&dependency)?;
+            // One line per dependency and kind: a later event replaces an
+            // earlier one of the same kind (repeated wrong feedback).
+            out.retain(|seen| !(seen.id == dependency && seen.event == event));
+            out.push(rb_types::DependencyEvent {
+                id: dependency,
+                event,
+                at,
+                summary,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Which of `ids` in `ns` are live and have an unreviewed dependency
+    /// event: the memories recall and context mark as resting on a retired
+    /// or disputed memory. A snoozed review item is still unresolved, so its
+    /// memory is still marked.
+    pub fn pending_dependency_reviews(
+        &self,
+        ns: &Namespace,
+        ids: &[MemoryId],
+    ) -> Result<HashSet<MemoryId>> {
+        let mut out = HashSet::new();
+        for chunk in ids.chunks(500) {
+            let marks: Vec<String> = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect();
+            let sql = format!(
+                "SELECT m.memory_id FROM memories m
+                 WHERE m.namespace = ?1 AND m.archived_at IS NULL
+                   AND m.superseded_by IS NULL
+                   AND m.memory_id IN ({})
+                   AND {}",
+                marks.join(", "),
+                dependency_event_exists_sql("m", 1, None)
+            );
+            let mut params: Vec<rusqlite::types::Value> = vec![ns.as_db_string().into()];
+            params.extend(chunk.iter().map(|id| id.to_string().into()));
+            let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(storage_err)?;
+            for row in rows {
+                out.insert(parse_id(&row.map_err(storage_err)?)?);
+            }
+        }
+        Ok(out)
     }
 
     /// The latest observations of `id`'s hashed anchors that are `changed`
@@ -977,12 +1142,22 @@ impl SqliteStore {
     ) -> Result<()> {
         self.conn
             .execute(
-                "INSERT INTO review_state (item_key, namespace, reviewed_at, snooze_until)
-                 VALUES (?1, ?2, ?3, ?4)
+                // `reviewed_seq` is the oplog position of a real resolution:
+                // dependency review lists only events after it. A snooze is
+                // not a review, so it leaves the position where it was and
+                // the item comes back when the snooze ends.
+                "INSERT INTO review_state
+                   (item_key, namespace, reviewed_at, snooze_until, reviewed_seq)
+                 VALUES (?1, ?2, ?3, ?4,
+                         CASE WHEN ?4 IS NULL
+                              THEN (SELECT COALESCE(MAX(seq), 0) FROM memory_oplog) END)
                  ON CONFLICT(item_key) DO UPDATE SET
                    namespace = excluded.namespace,
                    reviewed_at = excluded.reviewed_at,
-                   snooze_until = excluded.snooze_until",
+                   snooze_until = excluded.snooze_until,
+                   reviewed_seq = CASE WHEN excluded.snooze_until IS NULL
+                                       THEN excluded.reviewed_seq
+                                       ELSE review_state.reviewed_seq END",
                 rusqlite::params![key, ns.as_db_string(), reviewed_at, snooze_until],
             )
             .map_err(storage_err)?;
@@ -2614,5 +2789,301 @@ mod review_tests {
             )
             .unwrap();
         assert_eq!(stored_hash(&store, &rid, "src/api.rs"), Some(hash('a')));
+    }
+
+    // --- dependency review (extended reason) ---------------------------------
+
+    fn link(store: &SqliteStore, source: &MemoryId, target: &MemoryId, kind: rb_types::LinkType) {
+        store
+            .add_link(&rb_types::MemoryLink {
+                source_id: source.clone(),
+                target_id: target.clone(),
+                link_type: kind,
+                strength: 1.0,
+                reason: "test dependency".to_string(),
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+    }
+
+    fn plain(store: &SqliteStore, content: &str) -> MemoryId {
+        insert(store, &ns(), content, |_| {})
+    }
+
+    fn dependency_items(store: &SqliteStore) -> Vec<rb_types::ReviewItem> {
+        queue(store, &extended())
+            .items
+            .into_iter()
+            .filter(|item| item.reason == ReviewReason::DependencyChanged)
+            .collect()
+    }
+
+    /// `(dependent, [(dependency, event)])` for every dependency item.
+    fn flagged(
+        store: &SqliteStore,
+    ) -> Vec<(MemoryId, Vec<(MemoryId, rb_types::DependencyEventKind)>)> {
+        dependency_items(store)
+            .into_iter()
+            .map(|item| {
+                (
+                    item.members[0].id.clone(),
+                    item.dependencies
+                        .iter()
+                        .map(|d| (d.id.clone(), d.event))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_trigger_flags_the_dependent_for_each_dependency_link_type() {
+        use rb_types::{DependencyEventKind, FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        // One dependent per (link type, trigger) so the items are independent.
+        let mut expected = Vec::new();
+        for kind in [
+            LinkType::Extends,
+            LinkType::Implements,
+            LinkType::DerivedFrom,
+        ] {
+            for event in [
+                DependencyEventKind::Superseded,
+                DependencyEventKind::Archived,
+                DependencyEventKind::MarkedWrong,
+            ] {
+                let dependency = plain(&store, &format!("dependency {kind:?} {event:?}"));
+                let dependent = plain(&store, &format!("dependent {kind:?} {event:?}"));
+                link(&store, &dependent, &dependency, kind);
+                match event {
+                    DependencyEventKind::Superseded => {
+                        let replacement = plain(&store, &format!("replacement {kind:?}"));
+                        store.supersede(&dependency, &replacement).unwrap();
+                    }
+                    DependencyEventKind::Archived => store.archive_memory(&dependency).unwrap(),
+                    DependencyEventKind::MarkedWrong => {
+                        store
+                            .record_feedback(&dependency, FeedbackKind::Wrong, None)
+                            .unwrap();
+                    }
+                }
+                expected.push((dependent, vec![(dependency, event)]));
+            }
+        }
+        let mut got = flagged(&store);
+        let by_id = |entry: &(MemoryId, Vec<_>)| entry.0.to_string();
+        got.sort_by_key(by_id);
+        expected.sort_by_key(by_id);
+        assert_eq!(got, expected);
+        let plan = queue(&store, &extended());
+        assert_eq!(plan.totals.dependency_changed, 9);
+        let item = dependency_items(&store).remove(0);
+        assert_eq!(
+            item.key,
+            review_item_key(
+                ReviewReason::DependencyChanged,
+                std::slice::from_ref(&item.members[0].id)
+            )
+        );
+        assert!(
+            item.dependencies[0].summary.starts_with("dependency "),
+            "the item carries the dependency's summary: {item:?}"
+        );
+
+        // A client that did not ask for extended reasons sees none of it.
+        let legacy = queue(&store, &params());
+        assert!(legacy
+            .items
+            .iter()
+            .all(|item| item.reason != ReviewReason::DependencyChanged));
+        assert_eq!(legacy.totals.dependency_changed, 0);
+    }
+
+    #[test]
+    fn non_dependency_links_and_other_feedback_do_not_flag() {
+        use rb_types::{FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "a decision that gets retired");
+        let replacement = plain(&store, "its replacement");
+        // references and contradicts links are not dependencies.
+        let refers = plain(&store, "merely references it");
+        let disputes = plain(&store, "disputes it");
+        link(&store, &refers, &a, LinkType::References);
+        link(&store, &disputes, &a, LinkType::Contradicts);
+        // A dependency link in the other direction does not make `a`'s
+        // retirement the dependency's problem.
+        let upstream = plain(&store, "what a itself builds on");
+        link(&store, &a, &upstream, LinkType::Extends);
+        // An archived dependent is not reviewed.
+        let archived = plain(&store, "an archived dependent");
+        link(&store, &archived, &a, LinkType::Extends);
+        store.archive_memory(&archived).unwrap();
+        // A dependency in another namespace is out of scope.
+        let foreign = insert(
+            &store,
+            &Namespace::Project("elsewhere".into()),
+            "foreign dependency",
+            |_| {},
+        );
+        let crosses = plain(&store, "depends across namespaces");
+        link(&store, &crosses, &foreign, LinkType::Extends);
+        store.archive_memory(&foreign).unwrap();
+        // helpful and stale feedback are not triggers.
+        let praised = plain(&store, "a well-liked decision");
+        let fan = plain(&store, "builds on the well-liked decision");
+        link(&store, &fan, &praised, LinkType::Extends);
+        store
+            .record_feedback(&praised, FeedbackKind::Helpful, None)
+            .unwrap();
+        store
+            .record_feedback(&praised, FeedbackKind::Stale, None)
+            .unwrap();
+
+        store.supersede(&a, &replacement).unwrap();
+        assert_eq!(flagged(&store), vec![]);
+        assert!(store
+            .pending_dependency_reviews(
+                &ns(),
+                &[refers, disputes, upstream, archived, crosses, fan]
+            )
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_flag_advances_one_hop_per_trigger() {
+        use rb_types::{DependencyEventKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "the root decision");
+        let a2 = plain(&store, "the root decision, revised");
+        let b = plain(&store, "built on the root");
+        let c = plain(&store, "built on b");
+        link(&store, &b, &a, LinkType::Extends);
+        link(&store, &c, &b, LinkType::DerivedFrom);
+
+        store.supersede(&a, &a2).unwrap();
+        assert_eq!(
+            flagged(&store),
+            vec![(
+                b.clone(),
+                vec![(a.clone(), DependencyEventKind::Superseded)]
+            )],
+            "only the direct dependent is flagged; the flag does not cascade to c"
+        );
+
+        // The reviewer retires b: now c is flagged, naming b.
+        store.archive_memory(&b).unwrap();
+        assert_eq!(
+            flagged(&store),
+            vec![(c, vec![(b, DependencyEventKind::Archived)])]
+        );
+    }
+
+    #[test]
+    fn keep_clears_the_event_and_a_later_event_flags_again() {
+        use rb_types::{DependencyEventKind, FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "first dependency");
+        let a2 = plain(&store, "first dependency, revised");
+        let d = plain(&store, "second dependency");
+        let b = plain(&store, "depends on both");
+        link(&store, &b, &a, LinkType::Extends);
+        link(&store, &b, &d, LinkType::Implements);
+        store.supersede(&a, &a2).unwrap();
+        let item = dependency_items(&store).remove(0);
+        assert_eq!(item.members[0].id, b);
+
+        // Snoozing hides the item without reviewing it: it is still pending
+        // for recall, and it returns when the snooze ends.
+        let now = chrono::Utc::now();
+        store
+            .snooze_review_item(&ns(), &item.key, 7, "{}", now)
+            .unwrap();
+        assert_eq!(flagged(&store), vec![]);
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&b))
+            .unwrap()
+            .contains(&b));
+        let after_snooze = now + chrono::Duration::days(8);
+        let plan = store
+            .review_queue(&ns(), &extended(), after_snooze)
+            .unwrap();
+        assert_eq!(plan.totals.dependency_changed, 1);
+
+        // Keep records the review: gone now and on every later sweep.
+        store
+            .record_review_resolution(&ns(), &item.key, r#"{"action":"keep"}"#, now)
+            .unwrap();
+        assert_eq!(flagged(&store), vec![]);
+        let later = store
+            .review_queue(&ns(), &extended(), after_snooze)
+            .unwrap();
+        assert_eq!(later.totals.dependency_changed, 0);
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&b))
+            .unwrap()
+            .is_empty());
+
+        // A later event on the OTHER dependency lists b again, naming only it.
+        store
+            .record_feedback(&d, FeedbackKind::Wrong, None)
+            .unwrap();
+        assert_eq!(
+            flagged(&store),
+            vec![(
+                b.clone(),
+                vec![(d.clone(), DependencyEventKind::MarkedWrong)]
+            )]
+        );
+        // Repeated wrong feedback stays one line.
+        store
+            .record_feedback(&d, FeedbackKind::Wrong, None)
+            .unwrap();
+        assert_eq!(flagged(&store)[0].1.len(), 1);
+    }
+
+    #[test]
+    fn a_dependency_retired_before_the_link_existed_does_not_flag() {
+        use rb_types::LinkType;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let old = plain(&store, "a decision retired long ago");
+        let b = plain(&store, "written later, knowingly building on it");
+        store.archive_memory(&old).unwrap();
+        // Backdate the retirement, then link.
+        store
+            .conn
+            .execute(
+                "UPDATE memory_oplog SET at = at - 3600 WHERE memory_id = ?1",
+                [old.to_string()],
+            )
+            .unwrap();
+        link(&store, &b, &old, LinkType::DerivedFrom);
+        assert_eq!(flagged(&store), vec![]);
+    }
+
+    /// Task 4.2 at the store: `derived_from` edges are never walked, so they
+    /// cannot enter the graph-proximity channel directly or as a bridge.
+    #[test]
+    fn derived_from_links_are_invisible_to_the_graph_walk() {
+        use rb_types::LinkType;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "a");
+        let b = plain(&store, "b");
+        let c = plain(&store, "c");
+        let summary = plain(&store, "a session summary");
+        link(&store, &a, &b, LinkType::Extends);
+        link(&store, &b, &c, LinkType::References);
+        let before = store.graph_neighbors(&a, 3).unwrap();
+
+        link(&store, &summary, &a, LinkType::DerivedFrom);
+        link(&store, &a, &summary, LinkType::DerivedFrom);
+        link(&store, &c, &summary, LinkType::DerivedFrom);
+        assert_eq!(store.graph_neighbors(&a, 3).unwrap(), before);
+        assert!(store.graph_neighbors(&summary, 3).unwrap().is_empty());
+        // The links are stored and readable all the same.
+        let links = store.get_memory(&summary).unwrap().unwrap().links;
+        assert!(links
+            .iter()
+            .any(|l| l.link_type == LinkType::DerivedFrom && l.target_id == a));
     }
 }

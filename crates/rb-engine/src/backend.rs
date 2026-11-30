@@ -165,6 +165,18 @@ pub trait MemoryBackend: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 
+    /// Which of `ids` in `ns` have an unresolved dependency review: they
+    /// depend on a memory that was superseded, archived or marked wrong
+    /// since they were last reviewed (openspec `dependency-review`). Recall
+    /// and context mark them. The default is a backend that tracks none.
+    async fn pending_dependency_reviews(
+        &self,
+        _ns: Namespace,
+        _ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashSet<MemoryId>> {
+        Ok(std::collections::HashSet::new())
+    }
+
     /// The ledger record for an idempotent-write request id (openspec
     /// `idempotent-writes`), if the backend remembers it. The default is a
     /// backend without a ledger: nothing is ever remembered.

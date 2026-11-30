@@ -177,8 +177,8 @@ impl OpenAiCompatLinker {
             if cand.id == new.id {
                 continue; // never self-link.
             }
-            let Ok(link_type) = LinkType::parse(&ml.link_type) else {
-                continue; // unknown type; skip rather than fail.
+            let Some(link_type) = proposable_link_type(&ml.link_type) else {
+                continue; // unknown or not-for-models type; skip rather than fail.
             };
             out.push(MemoryLink {
                 source_id: new.id.clone(),
@@ -191,6 +191,16 @@ impl OpenAiCompatLinker {
         }
         Ok(out)
     }
+}
+
+/// The link type a model may propose, if `raw` names one. `derived_from` is
+/// provenance (this memory was produced using that one), a fact about how a
+/// memory came to be that the capture path records; a model comparing texts
+/// cannot know it, so the automatic linker never creates it.
+fn proposable_link_type(raw: &str) -> Option<LinkType> {
+    LinkType::parse(raw)
+        .ok()
+        .filter(|link_type| *link_type != LinkType::DerivedFrom)
 }
 
 impl Linker for OpenAiCompatLinker {
@@ -412,5 +422,16 @@ mod tests {
             !msg.contains(SENTINEL_KEY),
             "error message leaked the api key: {msg}"
         );
+    }
+
+    #[test]
+    fn a_model_cannot_propose_a_derived_from_link() {
+        assert_eq!(proposable_link_type("extends"), Some(LinkType::Extends));
+        assert_eq!(
+            proposable_link_type("references"),
+            Some(LinkType::References)
+        );
+        assert_eq!(proposable_link_type("derived_from"), None);
+        assert_eq!(proposable_link_type("nonsense"), None);
     }
 }
