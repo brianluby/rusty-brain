@@ -884,6 +884,16 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // shell out to git; never per-result.
         let repo_snapshot = self.current_repo_snapshot().await;
         let repo_snapshot = repo_snapshot.as_ref();
+        // Verified file content decides staleness where it exists (openspec
+        // `anchor-drift`). Fail open: without the observations the commit
+        // rule decides, exactly as before they existed.
+        let observations = match self.observations_for(notes.values(), repo_snapshot).await {
+            Ok(observations) => observations,
+            Err(e) => {
+                tracing::warn!("anchor observations unavailable for recall staleness: {e}");
+                Default::default()
+            }
+        };
         for (id, score) in ranked {
             let Some(note) = notes.get(&id) else {
                 continue;
@@ -911,7 +921,12 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             // whose evidence no longer matches HEAD/worktree reports STALE
             // on the result — never silently injected as current. With no
             // provider (direct engine callers) staleness stays `false`.
-            let stale = rb_types::evaluate_staleness(&note.anchors, repo_snapshot);
+            let stale_reason = rb_types::staleness_reason(
+                &note.anchors,
+                observations.get(&id).map_or(&[], Vec::as_slice),
+                repo_snapshot,
+            );
+            let stale = stale_reason.is_some();
             let (keyword_rank, vector_distance, graph_hops) =
                 channel_map.get(&id).copied().unwrap_or_default();
             results.push(rb_types::SearchResult {
@@ -936,6 +951,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                     }
                 }),
                 stale,
+                stale_reason,
             });
             if results.len() == limit {
                 break;
@@ -1374,6 +1390,30 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .flatten()
     }
 
+    /// Stored anchor observations for those of `notes` that carry a hashed
+    /// file anchor. Skipped (empty) when the repository state cannot make an
+    /// observation trustworthy anyway: unresolved HEAD or a dirty worktree.
+    async fn observations_for<'a>(
+        &self,
+        notes: impl Iterator<Item = &'a MemoryNote>,
+        snapshot: Option<&rb_types::RepoSnapshot>,
+    ) -> rb_types::Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>
+    {
+        if !snapshot.is_some_and(|s| s.head.is_some() && s.clean_worktree) {
+            return Ok(Default::default());
+        }
+        let ids: Vec<MemoryId> = notes
+            .filter(|note| note.anchors.iter().any(rb_types::MemoryAnchor::is_hashed))
+            .map(|note| note.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.backend
+            .anchor_observations(self.namespace.clone(), ids)
+            .await
+    }
+
     /// Current eligible decisions, constraints and preferences, never activity.
     /// Validate both generation and repository state around every constituent
     /// read; an observed fingerprint after a read alone is not consistency.
@@ -1410,6 +1450,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             for memory in &mut memories {
                 memory.contested = contested.contains(&memory.id);
             }
+            // Load the observations BEFORE the closing repository read, so a
+            // HEAD that moves while they load fails the comparison below and
+            // retries; the verdicts are then never tied to a state older
+            // than the one reported.
+            let observations = self
+                .observations_for(memories.iter(), repo_before.as_ref())
+                .await?;
             let repo_after = self.current_repo_snapshot().await;
             let after = self.backend.corpus_snapshot(self.namespace.clone()).await?;
             if after != Some(before) || repo_before != repo_after {
@@ -1419,8 +1466,12 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 stable: memories
                     .into_iter()
                     .map(|memory| {
-                        let stale =
-                            rb_types::evaluate_staleness(&memory.anchors, repo_after.as_ref());
+                        let stale = rb_types::staleness_reason(
+                            &memory.anchors,
+                            observations.get(&memory.id).map_or(&[], Vec::as_slice),
+                            repo_after.as_ref(),
+                        )
+                        .is_some();
                         rb_types::ContextEntry::from_memory(memory, stale, repo_after.as_ref())
                     })
                     .collect(),
@@ -4475,6 +4526,68 @@ mod tests {
             .unwrap();
         let hit = results.iter().find(|r| r.memory.id == id).unwrap();
         assert!(!hit.stale, "no provider = no staleness claim");
+    }
+
+    /// Recall takes verified file content over the commit rule when the
+    /// backend has it, keeps the commit rule on a backend that stores no
+    /// observations (the trait default), and fails open to the commit rule
+    /// when the observations cannot be read.
+    #[tokio::test]
+    async fn recall_staleness_uses_backend_observations_and_fails_open() {
+        use rb_types::{AnchorObservation, AnchorStatus, MemoryAnchor, StaleReason};
+        let mut file = MemoryAnchor::new(rb_types::AnchorKind::File, "src/db.rs").unwrap();
+        file.file_hash = Some("a".repeat(64));
+        let commit = MemoryAnchor::new(rb_types::AnchorKind::Commit, "aaaaaaaa").unwrap();
+        // HEAD has moved past the commit anchor; the worktree is clean.
+        let eng = engine().with_repo_state_provider(std::sync::Arc::new(
+            crate::FixedRepoState::new(Some(rb_types::RepoSnapshot::at("bbbbbbbb"))),
+        ));
+        let mut inp = input("observed anchor probe decision", 5);
+        inp.anchors = vec![commit, file.clone()];
+        let id = eng.remember(inp).await.unwrap();
+        let reason = || async {
+            let results = eng
+                .recall(
+                    "observed anchor probe",
+                    10,
+                    &rb_types::RecallFilter::default(),
+                )
+                .await
+                .unwrap();
+            let hit = results.iter().find(|r| r.memory.id == id).unwrap();
+            assert_eq!(hit.stale, hit.stale_reason.is_some());
+            hit.stale_reason
+        };
+        let observed = |status: AnchorStatus| rb_types::RecordedObservation {
+            observation: AnchorObservation::of(
+                id.clone(),
+                &file,
+                status,
+                Some("b".repeat(64)),
+                None,
+            ),
+            state: rb_types::ObservedRepoState {
+                head_commit: Some("bbbbbbbb".to_string()),
+                worktree_clean: true,
+            },
+        };
+
+        // A backend with no observations: the commit rule.
+        assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
+
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
+        assert_eq!(reason().await, None, "verified unchanged at this HEAD");
+
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Changed)]);
+        assert_eq!(reason().await, Some(StaleReason::AnchorChanged));
+
+        // Unreadable observations must not fail the recall or hide staleness.
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
+        eng.backend().set_fail_observations(true);
+        assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
     }
 
     #[tokio::test]

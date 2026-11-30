@@ -914,10 +914,19 @@ async fn run_client(
             ) {
                 ReviewGate::Refuse(msg) => anyhow::bail!(msg),
                 ReviewGate::DryRun => {
-                    let plan = client
-                        .review_plan(policy, since, limit, threshold)
-                        .await
-                        .context("review dry-run failed")?;
+                    // Without a policy the listing includes the extended
+                    // reasons (anchor drift) by default. A policy plan is
+                    // the queue the apply pass works on, which never
+                    // includes them.
+                    let plan = match policy {
+                        Some(policy) => {
+                            client
+                                .review_plan(Some(policy), since, limit, threshold)
+                                .await
+                        }
+                        None => client.review_plan_extended(since, limit, threshold).await,
+                    }
+                    .context("review dry-run failed")?;
                     let has_items = !plan.items.is_empty();
                     println!("{}", output::render_review_plan(&plan, json));
                     if has_items && !json {
@@ -1105,9 +1114,10 @@ async fn review_interactive(
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     let plan = client
-        .review_plan(None, since, limit, threshold)
+        .review_plan_extended(since, limit, threshold)
         .await
         .context("review queue fetch failed")?;
+    let cwd = std::env::current_dir().context("resolving the current directory")?;
     if plan.items.is_empty() {
         println!("{}", output::render_review_plan(&plan, false));
         return Ok(());
@@ -1138,6 +1148,16 @@ async fn review_interactive(
                     eprintln!("{msg}");
                     continue;
                 }
+            }
+        };
+        // Keeping a memory whose anchored file changed is a reaffirmation:
+        // send what the files look like now so the daemon can re-stamp the
+        // hashes. A file that is gone cannot be reaffirmed.
+        let action = match crate::anchors::reaffirm_action(client, &cwd, item, action).await {
+            Ok(action) => action,
+            Err(e) => {
+                eprintln!("cannot reaffirm (item left in the queue): {e:#}");
+                continue 'items;
             }
         };
         let ids: Vec<rb_types::MemoryId> = item.members.iter().map(|m| m.id.clone()).collect();
@@ -1330,8 +1350,16 @@ fn choice_to_action(
     snooze_days: u32,
 ) -> Option<rb_types::ReviewAction> {
     match choice {
-        ReviewChoice::Keep => Some(rb_types::ReviewAction::Keep { bump: false }),
-        ReviewChoice::KeepBump => Some(rb_types::ReviewAction::Keep { bump: true }),
+        ReviewChoice::Keep => Some(rb_types::ReviewAction::Keep {
+            bump: false,
+            observations: Vec::new(),
+            state: None,
+        }),
+        ReviewChoice::KeepBump => Some(rb_types::ReviewAction::Keep {
+            bump: true,
+            observations: Vec::new(),
+            state: None,
+        }),
         ReviewChoice::Merge => Some(rb_types::ReviewAction::Merge),
         ReviewChoice::Archive(i) => item
             .members

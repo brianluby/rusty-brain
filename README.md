@@ -294,10 +294,37 @@ the file do not flag it. The pass checks the anchors that have gone longest
 without a check first, stops itself after 10 seconds (run it again to continue
 with the rest) and never runs
 twice at once for the same namespace. The hooks also do this for you: at
-session start they launch the same pass in the background, and before
+session start in a project they launch the same pass in the background (not
+for the global namespace, where paths depend on the starting directory), and
+before
 injecting memories they check just those memories' files (within 100 ms) and
 mark an entry `[stale]` when its file changed. Both need an upgraded,
 restarted daemon; against an older one anchors are stored without hashes.
+
+Once a pass has checked a memory's hashed files at the current commit with a
+clean worktree, recall and `context` decide `[stale]` from those files (files
+git does not track never count here, because they can change without the
+repository state changing): stale
+if one changed or is missing, current otherwise, even when unrelated commits
+have moved HEAD past the memory's commit anchor. `recall --json` says which
+rule fired in `stale_reason` (`anchor_changed` or `repo_state_changed`). Until
+such a check exists, or after HEAD moves again, the commit rule decides as
+before.
+
+A memory with a changed or missing file also appears in `rusty-brain review`
+as `anchored file changed`, listing each file and what was found, ahead of
+near-duplicates and low-confidence items. In `rusty-brain review
+--interactive`, `keep` on such an item is a reaffirmation: the CLI re-reads
+the files (run it from the project) and the stored hashes are replaced with
+the current ones, which takes the item out of the review queue until a file
+changes again. For `[stale]` the rule above still applies: the reaffirmed
+files count at once when git tracks them and the worktree was clean, but the
+memory's other hashed files must have been checked at the current commit too,
+and a later commit hands the decision back to the commit rule until the next
+check.
+It is refused when a file is missing; archive the memory or supersede it with
+one anchored to the right file instead. `--policy` passes never touch these
+items.
 
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a

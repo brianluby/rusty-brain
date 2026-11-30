@@ -1476,8 +1476,66 @@ where
     };
 
     match action {
-        ReviewAction::Keep { bump } => {
-            if *bump {
+        ReviewAction::Keep {
+            bump,
+            observations,
+            state,
+        } => {
+            if reason == rb_types::ReviewReason::AnchorChanged {
+                // A reaffirmation: the store re-stamps the drifted hashes
+                // and writes the audit row in one transaction, or refuses
+                // with `cannot_reaffirm` and changes nothing.
+                let details = serde_json::json!({
+                    "key": key,
+                    "action": "keep",
+                    "ids": ids.iter().map(std::string::ToString::to_string).collect::<Vec<_>>(),
+                    "reaffirmed_by": {
+                        "user": provenance.origin_user,
+                        "agent": provenance.origin_agent,
+                        "source": provenance.origin_source,
+                    },
+                    "observations": observations,
+                    "state": state,
+                })
+                .to_string();
+                job_store
+                    .review_reaffirm(
+                        namespace.clone(),
+                        notes[0].id.clone(),
+                        observations.clone(),
+                        state.clone().unwrap_or_default(),
+                        details,
+                    )
+                    .await?;
+            }
+            if *bump && reason == rb_types::ReviewReason::AnchorChanged {
+                // The reaffirmation above is committed. A bump that fails
+                // now must not turn the reply into an error for a keep that
+                // did happen (a retry would get `stale_plan`): it is logged
+                // and left out of the reply's confidence list.
+                let note = &notes[0];
+                let confidence = (note.confidence + rb_types::REVIEW_KEEP_BUMP).clamp(0.0, 1.0);
+                match engine
+                    .update(
+                        note.id.clone(),
+                        rb_types::MemoryUpdates {
+                            confidence: Some(confidence),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => resolution.confidence.push(MemberConfidence {
+                        id: note.id.clone(),
+                        confidence,
+                    }),
+                    Err(e) => warn!(
+                        error = %e,
+                        memory = %note.id,
+                        "reaffirmed, but the confidence bump failed; not retried"
+                    ),
+                }
+            } else if *bump {
                 for note in &notes {
                     let confidence = (note.confidence + rb_types::REVIEW_KEEP_BUMP).clamp(0.0, 1.0);
                     engine
@@ -1656,6 +1714,13 @@ where
             resolution.snoozed_until = Some(until);
             return Ok(resolution);
         }
+    }
+
+    if reason == rb_types::ReviewReason::AnchorChanged
+        && matches!(action, ReviewAction::Keep { .. })
+    {
+        // The reaffirm transaction already wrote the audit row.
+        return Ok(resolution);
     }
 
     // REV-4: every non-snooze resolution stamps reviewed_at (clearing any
@@ -2314,8 +2379,13 @@ where
             since,
             limit,
             threshold,
+            extended_reasons,
         } => {
             let params = rb_store::ReviewQueueParams {
+                // A policy pass plans and applies over the legacy queue only:
+                // no policy acts on an extended reason, and letting those
+                // items take queue slots would starve the pass of its own.
+                extended_reasons: extended_reasons && policy.is_none(),
                 threshold: match threshold {
                     Some(t) if t.is_finite() => t.clamp(rb_types::REVIEW_MIN_THRESHOLD, 1.0),
                     _ => rb_types::REVIEW_DEFAULT_THRESHOLD,
@@ -3143,6 +3213,7 @@ mod tests {
             score: 0.5,
             channels: ChannelHits { fts, vector, graph },
             stale: false,
+            stale_reason: None,
             channel_scores: None,
         };
 
@@ -3654,6 +3725,7 @@ mod tests {
             threshold: rb_types::REVIEW_DEFAULT_THRESHOLD,
             limit: 50,
             since: None,
+            extended_reasons: false,
         };
         let plan = handle.review_plan(ns.clone(), params).await.unwrap();
         let dup_items = plan

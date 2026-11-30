@@ -687,11 +687,14 @@ pub enum Command {
         yes: bool,
     },
 
-    /// Guided review of contradictions, near-duplicates, and low-confidence
-    /// memories (PRD 2026-07-02). With no flags this is a DRY-RUN listing of
+    /// Guided review of contradictions, memories whose anchored files
+    /// changed, near-duplicates, and low-confidence memories (PRD
+    /// 2026-07-02). With no flags this is a DRY-RUN listing of
     /// the priority-ordered queue and writes NOTHING; add --policy to preview
     /// what that policy would do. --interactive walks the queue item by item
-    /// (keep / bump / merge / archive / demote / snooze). --apply --policy
+    /// (keep / bump / merge / archive / demote / snooze); keeping a memory
+    /// whose anchored file changed re-reads the file and re-stamps its hash,
+    /// so run it from the project. --apply --policy
     /// executes one bounded pass non-interactively; every action is
     /// reversible (merge/archive supersede or soft-archive, demote lowers
     /// confidence).

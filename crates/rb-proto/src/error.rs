@@ -36,6 +36,7 @@ fn error_kind(err: &Error) -> &'static str {
         Error::PermissionDenied(_) => "permission_denied",
         Error::StalePlan(_) => "stale_plan",
         Error::RequestIdReused { .. } => "request_id_reused",
+        Error::CannotReaffirm(_) => "cannot_reaffirm",
     }
 }
 
@@ -75,6 +76,7 @@ pub fn response_error_to_error(kind: &str, message: &str) -> Error {
         // An old peer's "stale review plan: " message strips nothing here --
         // the documented no-op degradation, cosmetic only.
         "stale_plan" => Error::StalePlan(unprefixed(message, "stale plan: ")),
+        "cannot_reaffirm" => Error::CannotReaffirm(unprefixed(message, "cannot reaffirm: ")),
         "request_id_reused" => {
             // Display is "<prefix><request id>[ (first stored as <memory id>)]".
             let rest = unprefixed(message, "request id reused with different arguments: ");
@@ -123,6 +125,19 @@ mod tests {
             Response::Error { kind, message } => response_error_to_error(&kind, &message),
             other => panic!("expected Response::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cannot_reaffirm_round_trips_with_its_guidance_and_display() {
+        let guidance = "src/gone.rs is missing; archive it instead";
+        let display = Error::CannotReaffirm(guidance.into()).to_string();
+        let back = round_trip(Error::CannotReaffirm(guidance.into()));
+        assert!(
+            matches!(&back, Error::CannotReaffirm(m) if m == guidance),
+            "{back:?}"
+        );
+        // The prefix is stripped on the way back, so it is not doubled.
+        assert_eq!(back.to_string(), display);
     }
 
     #[test]

@@ -199,7 +199,7 @@ pub async fn verify_namespace_paged(
     }
 
     let cwd = cwd.to_path_buf();
-    let (observations, mut report, state) = tokio::task::spawn_blocking(move || {
+    let (observations, unbound, mut report, state) = tokio::task::spawn_blocking(move || {
         let git_timeout = || Duration::from_secs(2).min(remaining());
         let root = anchor_verify::project_root(&cwd, git_timeout());
         let before = anchor_verify::repo_snapshot(&root, git_timeout());
@@ -221,7 +221,18 @@ pub async fn verify_namespace_paged(
             },
             _ => rb_types::ObservedRepoState::default(),
         };
-        (observations, report, state)
+        // The state covers tracked files only: an untracked or ignored file
+        // can change while HEAD and the worktree status stay the same, so
+        // its observation is reported with no state and never trusted for
+        // recall staleness.
+        let tracked = state
+            .head_commit
+            .is_some()
+            .then(|| anchor_verify::tracked_files(&root, Duration::from_secs(2)))
+            .flatten();
+        let (observations, unbound) =
+            anchor_verify::split_state_bound(observations, tracked.as_ref());
+        (observations, unbound, report, state)
     })
     .await
     .context("verification task failed")?;
@@ -244,8 +255,16 @@ pub async fn verify_namespace_paged(
     )
     .await
     .context("reporting anchor observations")?;
-    report.recorded = recorded;
-    report.partial |= !complete;
+    let (recorded_unbound, complete_unbound) =
+        report_until(&unbound, REPORT_BATCH, report_deadline, async |batch| {
+            client
+                .report_anchor_observations(batch, rb_types::ObservedRepoState::default())
+                .await
+        })
+        .await
+        .context("reporting anchor observations")?;
+    report.recorded = recorded + recorded_unbound;
+    report.partial |= !(complete && complete_unbound);
     Ok(report)
 }
 
@@ -274,6 +293,101 @@ async fn report_until(
 }
 
 /// Human / JSON rendering of a pass.
+/// What the drifted anchors of an `anchor_changed` review item look like in
+/// the working tree right now: the observations a `keep` (reaffirm) must
+/// carry. Fails, naming the anchor, when a drifted file is missing or cannot
+/// be read: such a memory cannot be reaffirmed, only archived, superseded or
+/// re-anchored.
+///
+/// Also returns the repository state the files were read in, when it was
+/// the same before and after reading them (the background pass's rule), so
+/// the reaffirmed anchors count for recall staleness at once.
+pub async fn fresh_observations(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    item: &rb_types::ReviewItem,
+) -> anyhow::Result<(Vec<AnchorObservation>, Option<rb_types::ObservedRepoState>)> {
+    let ids: Vec<rb_types::MemoryId> = item.members.iter().map(|m| m.id.clone()).collect();
+    let anchors = client
+        .hashed_anchors_for(ANCHOR_PAGE, ids)
+        .await
+        .context("listing the memory's hashed anchors")?;
+    let git_timeout = Duration::from_secs(2);
+    let root = anchor_verify::project_root(cwd, git_timeout);
+    let before = anchor_verify::observed_repo_state(&root, git_timeout);
+    let fresh = observe_drift(&root, &anchors, item)?;
+    let after = anchor_verify::observed_repo_state(&root, git_timeout);
+    // One state covers every observation of the keep, so it is sent only
+    // when it was stable while the files were read and git tracks every one
+    // of them: the state says nothing about an untracked or ignored file.
+    let stable = before == after && after.head_commit.is_some();
+    let all_tracked = stable
+        && anchor_verify::tracked_files(&root, git_timeout)
+            .is_some_and(|tracked| fresh.iter().all(|o| tracked.contains(&o.path)));
+    Ok((fresh, all_tracked.then_some(after)))
+}
+
+/// Compare each drifted anchor of `item` with the working tree under `root`,
+/// using the stored `anchors` (which carry the hashes) of its memory.
+fn observe_drift(
+    root: &Path,
+    anchors: &[HashedAnchor],
+    item: &rb_types::ReviewItem,
+) -> anyhow::Result<Vec<AnchorObservation>> {
+    let mut fresh = Vec::new();
+    for drifted in &item.drift {
+        let name = match (drifted.start_line, drifted.end_line) {
+            (Some(start), Some(end)) => format!("{}:{start}-{end}", drifted.path),
+            _ => drifted.path.clone(),
+        };
+        let stored = anchors.iter().find(|hashed| {
+            hashed.memory_id == drifted.memory_id
+                && hashed.anchor.value == drifted.path
+                && hashed.anchor.start_line == drifted.start_line
+                && hashed.anchor.end_line == drifted.end_line
+        });
+        let Some(stored) = stored else {
+            anyhow::bail!("{name} is no longer a hashed anchor of this memory; re-run review");
+        };
+        match anchor_verify::verify_anchor(root, &stored.memory_id, &stored.anchor) {
+            Some(observation) if observation.status == AnchorStatus::Missing => {
+                anyhow::bail!(
+                    "{name} is missing; archive the memory, or supersede it with one \
+                     anchored to the right file"
+                )
+            }
+            Some(observation) => fresh.push(observation),
+            None => anyhow::bail!("{name} cannot be read from {}", root.display()),
+        }
+    }
+    Ok(fresh)
+}
+
+/// The action to send for `action` on `item`. Keeping a memory whose
+/// anchored file changed is a reaffirmation, so that one action is filled
+/// with what the files look like now ([`fresh_observations`]); every other
+/// action, and keep on any other reason, is returned as it is.
+pub async fn reaffirm_action(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    item: &rb_types::ReviewItem,
+    action: rb_types::ReviewAction,
+) -> anyhow::Result<rb_types::ReviewAction> {
+    match action {
+        rb_types::ReviewAction::Keep { bump, .. }
+            if item.reason == rb_types::ReviewReason::AnchorChanged =>
+        {
+            let (observations, state) = fresh_observations(client, cwd, item).await?;
+            Ok(rb_types::ReviewAction::Keep {
+                bump,
+                observations,
+                state,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
 pub fn render(report: &VerifyReport, json: bool) -> String {
     if json {
         return serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
@@ -306,6 +420,76 @@ mod tests {
             memory_id: MemoryId::new(),
             anchor: anchor_verify::hash_anchor(root, MemoryAnchor::parse_file_spec(name).unwrap()),
         }
+    }
+
+    fn drift_item(drifted: &[&HashedAnchor]) -> rb_types::ReviewItem {
+        rb_types::ReviewItem {
+            reason: rb_types::ReviewReason::AnchorChanged,
+            drift: drifted
+                .iter()
+                .map(|h| {
+                    AnchorObservation::of(
+                        h.memory_id.clone(),
+                        &h.anchor,
+                        AnchorStatus::Changed,
+                        Some(rb_types::content_hash(b"observed earlier")),
+                        None,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// PR #119 review: every way a reaffirm can fail before it is sent.
+    #[test]
+    fn drift_is_observed_fresh_or_the_reaffirm_stops_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let edited = hashed(root, "edited.rs", "before\n");
+        let back = hashed(root, "back.rs", "same\n");
+        let gone = hashed(root, "gone.rs", "soon gone\n");
+        let huge = hashed(root, "huge.rs", "small for now\n");
+        std::fs::write(root.join("edited.rs"), "after\n").unwrap();
+        std::fs::remove_file(root.join("gone.rs")).unwrap();
+
+        // Readable files give one fresh observation each, whatever was
+        // observed earlier: changed stays changed, a restored file is
+        // unchanged again.
+        let anchors = vec![edited.clone(), back.clone(), gone.clone(), huge.clone()];
+        let fresh = observe_drift(root, &anchors, &drift_item(&[&edited, &back])).unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(fresh[0].status, AnchorStatus::Changed);
+        assert_eq!(
+            fresh[0].current_hash,
+            Some(rb_types::content_hash(b"after\n"))
+        );
+        assert_eq!(fresh[1].status, AnchorStatus::Unchanged);
+
+        // A missing file cannot be reaffirmed, and the message says what to
+        // do instead.
+        let missing = observe_drift(root, &anchors, &drift_item(&[&edited, &gone])).unwrap_err();
+        let message = missing.to_string();
+        assert!(message.contains("gone.rs is missing"), "{message}");
+        assert!(message.contains("archive") && message.contains("supersede"));
+
+        // A file that cannot be read (here: over the hashing size limit) is
+        // an unknown, never reported as drift or as fine.
+        let file = std::fs::File::create(root.join("huge.rs")).unwrap();
+        file.set_len(rb_types::ANCHOR_HASH_MAX_BYTES + 1).unwrap();
+        let unreadable = observe_drift(root, &anchors, &drift_item(&[&huge])).unwrap_err();
+        assert!(
+            unreadable.to_string().contains("huge.rs cannot be read"),
+            "{unreadable}"
+        );
+
+        // The memory's anchors changed since the queue was listed.
+        let stale =
+            observe_drift(root, std::slice::from_ref(&back), &drift_item(&[&edited])).unwrap_err();
+        assert!(
+            stale.to_string().contains("no longer a hashed anchor"),
+            "{stale}"
+        );
     }
 
     #[test]

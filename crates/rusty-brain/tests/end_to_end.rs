@@ -1546,3 +1546,181 @@ fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
         (3, 3, false)
     );
 }
+
+/// openspec `anchor-drift` tasks 3.4 and 2.8: drift found by a verification
+/// pass shows in a plain `rusty-brain review`, and keeping the memory
+/// re-stamps its hash from what the file looks like now.
+#[test]
+fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/db.rs"), "fn open() {}\n").unwrap();
+    std::fs::write(project.join("src/gone.rs"), "fn gone() {}\n").unwrap();
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let text = |args: &[&str]| {
+        let out = cli(&exe, &socket, &db, dir.path(), "drift")
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .expect("run rusty-brain");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&text(args)).expect("JSON");
+    let drift_items = |plan: &serde_json::Value| -> Vec<serde_json::Value> {
+        plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["reason"] == "anchor_changed")
+            .cloned()
+            .collect()
+    };
+
+    let stored = json(&[
+        "remember",
+        "The connection pool is opened in open()",
+        "--file",
+        "src/db.rs",
+        "--file",
+        "src/gone.rs",
+        "--json",
+    ]);
+    let id = stored["id"].as_str().unwrap().to_string();
+    assert!(drift_items(&json(&["review", "--json"])).is_empty());
+
+    // Edit one anchored file and delete the other, then launch the pass the
+    // way the session-start hook does: detached, never waited on. Its
+    // findings are about a memory nothing injected, and they still reach the
+    // review queue.
+    std::fs::write(project.join("src/db.rs"), "fn open() { pool() }\n").unwrap();
+    std::fs::remove_file(project.join("src/gone.rs")).unwrap();
+    let launched = std::time::Instant::now();
+    rb_agents::spawn_anchor_verify(
+        &exe,
+        &socket,
+        Some(&db),
+        &project,
+        &rb_types::Namespace::Project("drift".into()),
+    )
+    .unwrap();
+    assert!(
+        launched.elapsed() < Duration::from_secs(2),
+        "the launcher returns without waiting for the pass"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while drift_items(&json(&["review", "--json"])).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background pass never reported the drift"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // No flag needed: the review command shows the drift.
+    let listing = text(&["review"]);
+    assert!(listing.contains("anchored file changed"), "{listing}");
+    assert!(listing.contains("changed src/db.rs"), "{listing}");
+    assert!(listing.contains("missing src/gone.rs"), "{listing}");
+    assert!(listing.contains("anchor-changed 1"), "{listing}");
+    let items = drift_items(&json(&["review", "--json"]));
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["members"][0]["id"], id.as_str());
+    // A policy listing is the queue the policy pass works on: no drift items.
+    let policy = json(&["review", "--policy", "auto-merge-dups", "--json"]);
+    assert!(drift_items(&policy).is_empty());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ns = rb_types::Namespace::Project("drift".into());
+    let keep = |runtime: &tokio::runtime::Runtime| {
+        runtime.block_on(async {
+            let mut client = rb_proto::Client::connect(&socket, ns.clone())
+                .await
+                .unwrap();
+            let plan = client.review_plan_extended(None, None, None).await.unwrap();
+            let item = plan
+                .items
+                .iter()
+                .find(|item| item.reason == rb_types::ReviewReason::AnchorChanged)
+                .expect("a drift item")
+                .clone();
+            // The same step the interactive loop takes for `keep`.
+            let action = rusty_brain::anchors::reaffirm_action(
+                &mut client,
+                &project,
+                &item,
+                rb_types::ReviewAction::Keep {
+                    bump: false,
+                    observations: Vec::new(),
+                    state: None,
+                },
+            )
+            .await?;
+            // Any other action passes through untouched.
+            let snooze = rb_types::ReviewAction::Snooze { days: 3 };
+            assert_eq!(
+                rusty_brain::anchors::reaffirm_action(&mut client, &project, &item, snooze.clone())
+                    .await?,
+                snooze
+            );
+            let ids = item.members.iter().map(|m| m.id.clone()).collect();
+            client
+                .resolve_review_item(item.reason, ids, action, None)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+    };
+
+    // A memory anchored to a file that is gone cannot be kept as it is.
+    let refused = keep(&runtime).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("src/gone.rs is missing"),
+        "{refused:#}"
+    );
+    assert_eq!(drift_items(&json(&["review", "--json"])).len(), 1);
+
+    // Put the deleted file back; the changed one can now be reaffirmed.
+    std::fs::write(project.join("src/gone.rs"), "fn gone() {}\n").unwrap();
+    let resolution = keep(&runtime).unwrap();
+    assert_eq!(resolution.action, "keep");
+    let got = json(&["get", &id, "--json"]);
+    let anchors = got["anchors"].as_array().unwrap();
+    let hash_of = |path: &str| {
+        anchors
+            .iter()
+            .find(|a| a["value"] == path)
+            .and_then(|a| a["file_hash"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        hash_of("src/db.rs"),
+        rb_types::content_hash(b"fn open() { pool() }\n"),
+        "the stored hash is now the hash of the file as reaffirmed"
+    );
+    assert_eq!(
+        hash_of("src/gone.rs"),
+        rb_types::content_hash(b"fn gone() {}\n")
+    );
+    assert!(drift_items(&json(&["review", "--json"])).is_empty());
+    let steady = json(&["anchors", "verify", "--json"]);
+    assert_eq!(steady["unchanged"], 2);
+
+    // A later change flags the memory again.
+    std::fs::write(project.join("src/db.rs"), "fn open() { other() }\n").unwrap();
+    json(&["anchors", "verify", "--json"]);
+    assert_eq!(drift_items(&json(&["review", "--json"])).len(), 1);
+}

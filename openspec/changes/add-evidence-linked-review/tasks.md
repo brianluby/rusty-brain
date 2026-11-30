@@ -18,17 +18,17 @@
 - [x] 2.4 Implement the client verification pass with the verbatim-range check and the observation-report request; verify tests for changed, range-text-survives, and missing
 - [x] 2.5 Add `rusty-brain anchors verify` with a 10-second self-limit, longest-unverified-first ordering over a paged work list and a per-namespace lock; verify tests for partial reporting at the limit and for a second pass refusing to start
 - [x] 2.7 Verify the anchors of memories about to be injected in the session-start and prompt-submission hooks, label stale entries in the injected text, and report observations without awaiting the reply; verify tests for a labelled changed file, no label on unchanged files, and on-time fallback when verification overruns
-- [ ] 2.8 Spawn the detached background pass from the session-start hook; verify the hook returns without waiting and that drift on a non-injected memory reaches the review queue
+- [x] 2.8 Spawn the detached background pass from the session-start hook; verify the hook returns without waiting and that drift on a non-injected memory reaches the review queue
 - [x] 2.9 Time injection-point verification on this repository with a realistic injection set and verify the 100 ms cap holds at the 95th percentile, or record the measured value and update the cap
 - [x] 2.6 Document anchor hashing and `anchors verify` and verify the documented commands run as written
 
 ## 3. Drift staleness and review
 
-- [ ] 3.1 Extend staleness evaluation to use observations taken at the current HEAD with a clean worktree and fall back to the commit rule otherwise, with a staleness reason on recall results; verify tests for unrelated-commit-not-stale, changed-file-stale and outdated-observation-fallback
-- [ ] 3.2 Add the `anchor_changed` review reason, the extended-reasons request flag, and the new queue priority order; verify a legacy request returns no new reasons and batch policies leave drift items untouched
-- [ ] 3.3 Extend `keep` to carry observations, re-stamp hashes and record the reviewer in one transaction, and refuse with `cannot_reaffirm` when an observation is absent or missing; verify tests for re-stamp, refusal without observation, refusal on a missing file and re-flag after a later change
-- [ ] 3.4 Render `anchor_changed` items and the reaffirm flow in `rusty-brain review`, requesting extended reasons by default, with the CLI computing the fresh observation; verify with a CLI test against a temp repo that the new reason appears without any flag
-- [ ] 3.5 Run the golden and held-out recall replays and verify recall@5 and MRR are unchanged from the committed baseline
+- [x] 3.1 Extend staleness evaluation to use observations taken at the current HEAD with a clean worktree and fall back to the commit rule otherwise, with a staleness reason on recall results; verify tests for unrelated-commit-not-stale, changed-file-stale and outdated-observation-fallback
+- [x] 3.2 Add the `anchor_changed` review reason, the extended-reasons request flag, and the new queue priority order; verify a legacy request returns no new reasons and batch policies leave drift items untouched
+- [x] 3.3 Extend `keep` to carry observations, re-stamp hashes and record the reviewer in one transaction, and refuse with `cannot_reaffirm` when an observation is absent or missing; verify tests for re-stamp, refusal without observation, refusal on a missing file and re-flag after a later change
+- [x] 3.4 Render `anchor_changed` items and the reaffirm flow in `rusty-brain review`, requesting extended reasons by default, with the CLI computing the fresh observation; verify with a CLI test against a temp repo that the new reason appears without any flag
+- [x] 3.5 Run the golden and held-out recall replays and verify recall@5 and MRR are unchanged from the committed baseline
 
 ## 4. Dependency review
 

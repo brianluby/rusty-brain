@@ -25,6 +25,7 @@ pub(crate) fn error_to_response(err: Error) -> Response {
         // Client-safe: tells a retrying caller its request id is taken by a
         // write with different arguments; carries only the id it sent.
         Error::RequestIdReused { .. } => ("request_id_reused", err.to_string()),
+        Error::CannotReaffirm(_) => ("cannot_reaffirm", err.to_string()),
 
         // Internal: log the real detail, send a generic message to the client.
         Error::Storage(_) => {
@@ -70,6 +71,20 @@ mod tests {
     use super::*;
     use rb_proto::Response;
     use rb_types::{Error, MemoryId};
+
+    #[test]
+    fn cannot_reaffirm_is_client_safe_guidance() {
+        let guidance = "src/gone.rs is missing; archive, supersede or re-anchor the memory instead";
+        match error_to_response(Error::CannotReaffirm(guidance.into())) {
+            Response::Error { kind, message } => {
+                assert_eq!(kind, "cannot_reaffirm");
+                // Passed through verbatim, not the "internal error" sentinel:
+                // the message is what tells the reviewer what to do instead.
+                assert_eq!(message, format!("cannot reaffirm: {guidance}"));
+            }
+            other => panic!("expected Response::Error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn request_id_reused_is_client_safe_and_names_the_first_memory() {

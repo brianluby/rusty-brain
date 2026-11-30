@@ -1102,6 +1102,33 @@ where
                 since,
                 limit,
                 threshold,
+                extended_reasons: false,
+            })
+            .await?;
+        match resp {
+            Resp::ReviewPlanned { plan } => Ok(plan),
+            other => Err(self.unexpected(other)),
+        }
+    }
+
+    /// The review queue including the extended reasons (`anchor_changed`).
+    /// No policy: a policy pass never plans over the extended reasons. A
+    /// daemon that predates the flag ignores it and returns the legacy
+    /// queue, so no capability check is needed.
+    pub async fn review_plan_extended(
+        &mut self,
+        since: Option<u64>,
+        limit: Option<u32>,
+        threshold: Option<f32>,
+    ) -> Result<rb_types::ReviewPlan> {
+        let resp = self
+            .request(Request::Review {
+                policy: None,
+                dry_run: true,
+                since,
+                limit,
+                threshold,
+                extended_reasons: true,
             })
             .await?;
         match resp {
@@ -1129,6 +1156,7 @@ where
                 since,
                 limit,
                 threshold,
+                extended_reasons: false,
             })
             .await?;
         match resp {
@@ -1447,6 +1475,7 @@ mod wrapper_tests {
                             channels: rb_types::ChannelHits::default(),
                             channel_scores: None,
                             stale: false,
+                            stale_reason: None,
                         }]
                     };
                     // Filter-parity probes: a hit comes back ONLY when the

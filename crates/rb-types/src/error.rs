@@ -56,6 +56,12 @@ pub enum Error {
         request_id: String,
         memory_id: Option<MemoryId>,
     },
+    /// A `keep` on an anchor-changed review item could not reaffirm the
+    /// memory (openspec `anchor-drift`): a drifted anchor had no fresh
+    /// observation, or its file is missing. Client-safe guidance: nothing
+    /// changed and the item is still in the queue.
+    #[error("cannot reaffirm: {0}")]
+    CannotReaffirm(String),
     #[error("io error ({kind:?}): {message}")]
     IoKind {
         kind: std::io::ErrorKind,

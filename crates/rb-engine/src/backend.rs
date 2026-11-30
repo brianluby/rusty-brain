@@ -152,6 +152,19 @@ pub trait MemoryBackend: Send + Sync {
         Ok(None)
     }
 
+    /// The latest stored observations of the hashed file anchors of `ids`
+    /// in `ns`, keyed by memory (openspec `anchor-drift`). Recall uses them
+    /// to decide staleness from verified file content. The default is a
+    /// backend that stores none, which leaves the commit rule in charge.
+    async fn anchor_observations(
+        &self,
+        _ns: Namespace,
+        _ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>
+    {
+        Ok(std::collections::HashMap::new())
+    }
+
     /// The ledger record for an idempotent-write request id (openspec
     /// `idempotent-writes`), if the backend remembers it. The default is a
     /// backend without a ledger: nothing is ever remembered.
@@ -483,6 +496,18 @@ mod tests {
             note.embedding_input_version = input_version;
             Ok(())
         }
+    }
+
+    /// A backend that does not override `anchor_observations` stores none:
+    /// recall then decides staleness by the commit rule alone.
+    #[tokio::test]
+    async fn a_backend_without_observation_storage_reports_none() {
+        let backend = MockBackend::default();
+        let observations = backend
+            .anchor_observations(Namespace::Project("p".into()), vec![MemoryId::new()])
+            .await
+            .unwrap();
+        assert!(observations.is_empty());
     }
 
     #[tokio::test]

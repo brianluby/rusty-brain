@@ -63,6 +63,11 @@ pub struct SearchResult {
     /// precedent) keeps old frames decodable.
     #[serde(default)]
     pub stale: bool,
+    /// Why `stale` is set: the commit rule, or a content-hashed file anchor
+    /// observed changed or missing at the current state. Absent when the
+    /// memory is not stale and from daemons that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<crate::StaleReason>,
 }
 
 /// Current project navigation, validated against corpus and repository changes.
@@ -730,6 +735,7 @@ mod tests {
                 graph: false,
             },
             stale: false,
+            stale_reason: None,
             channel_scores: None,
         };
         let json = serde_json::to_string(&result).unwrap();
@@ -756,6 +762,7 @@ mod tests {
             score: 0.5,
             channels: ChannelHits::default(),
             stale: false,
+            stale_reason: None,
             channel_scores: None,
         })
         .unwrap();

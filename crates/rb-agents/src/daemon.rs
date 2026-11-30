@@ -411,8 +411,16 @@ fn spawn_daemon(self_exe: &Path, socket: &Path, db: &Path) -> std::io::Result<()
 }
 
 /// Launch the background anchor verification pass (openspec `anchor-drift`):
-/// `<self_exe> --namespace <ns> anchors verify`, run in the project
-/// directory as a DETACHED process. Returns as soon as the process is
+/// `<self_exe> --namespace <project> anchors verify`, run in the project
+/// directory as a DETACHED process. The flag takes the bare project name
+/// (the CLI treats whatever it is given as a project name).
+///
+/// Only a project namespace launches a pass; for any other namespace this
+/// does nothing and succeeds. That is deliberate for the global namespace:
+/// outside a repository anchor paths are relative to the directory the
+/// capture ran in, and the global namespace is shared by all of them, so a
+/// pass from one directory would report every other directory's files as
+/// missing. See `docs/follow-ups/2026-11-29-global-namespace-anchor-verification.md`. Returns as soon as the process is
 /// spawned; the caller never waits for it and its failure cannot affect the
 /// session. The pass limits its own run time and refuses to overlap another
 /// pass for the same namespace, so starting one per session is safe.
@@ -426,9 +434,12 @@ pub fn spawn_anchor_verify(
     cwd: &Path,
     namespace: &Namespace,
 ) -> std::io::Result<()> {
+    let Namespace::Project(project) = namespace else {
+        return Ok(());
+    };
     let mut cmd = Command::new(self_exe);
     cmd.arg("--namespace")
-        .arg(namespace.as_db_string())
+        .arg(project)
         .args(["anchors", "verify"]);
     cmd.current_dir(cwd);
     cmd.env_clear();
@@ -501,7 +512,9 @@ mod anchor_verify_spawn_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let parts: Vec<&str> = recorded.split('|').collect();
-        assert_eq!(parts[0], "--namespace project:spawned anchors verify");
+        // The bare project name: the CLI would read `project:spawned` as a
+        // project literally named that, and verify the wrong namespace.
+        assert_eq!(parts[0], "--namespace spawned anchors verify");
         assert_eq!(
             Path::new(parts[1]),
             project.canonicalize().unwrap(),
@@ -518,9 +531,31 @@ mod anchor_verify_spawn_tests {
             Path::new("/tmp/rb-test.sock"),
             None,
             dir.path(),
-            &Namespace::Global,
+            &Namespace::Project("spawned".into()),
         )
         .is_err());
+    }
+
+    #[test]
+    fn only_a_project_namespace_launches_a_pass() {
+        // Nothing is spawned, so even an absent binary is not an error.
+        let dir = tempfile::tempdir().unwrap();
+        for namespace in [
+            Namespace::Global,
+            Namespace::Session {
+                project: "p".into(),
+                session_id: "s".into(),
+            },
+        ] {
+            spawn_anchor_verify(
+                &dir.path().join("absent"),
+                Path::new("/tmp/rb-test.sock"),
+                None,
+                dir.path(),
+                &namespace,
+            )
+            .unwrap();
+        }
     }
 }
 

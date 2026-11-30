@@ -37,8 +37,8 @@ pub use anchor::{
 };
 pub use anchor_observation::{
     content_hash, range_text_hash, range_text_survives, AnchorObservation, AnchorStatus,
-    HashedAnchor, ObservedRepoState, ANCHOR_HASH_MAX_BYTES, ANCHOR_OBSERVATION_BATCH_MAX,
-    RANGE_SCAN_MAX_BYTES,
+    HashedAnchor, ObservedRepoState, RecordedObservation, ANCHOR_HASH_MAX_BYTES,
+    ANCHOR_OBSERVATION_BATCH_MAX, RANGE_SCAN_MAX_BYTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
 pub use embedding::EmbeddingInputFingerprint;
@@ -71,7 +71,7 @@ pub use review::{
     REVIEW_KEEP_BUMP, REVIEW_LOW_CONFIDENCE_BOUND, REVIEW_MAX_LIMIT, REVIEW_MAX_SNOOZE_DAYS,
     REVIEW_MIN_THRESHOLD, REVIEW_STALE_DAYS,
 };
-pub use staleness::{evaluate_staleness, RepoSnapshot};
+pub use staleness::{evaluate_staleness, staleness_reason, RepoSnapshot, StaleReason};
 pub use stats::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};
 pub use trust_class::{derive_trust_class, CaptureEvidence, TrustClass};
 pub use validate::{validate_confidence, validate_importance};

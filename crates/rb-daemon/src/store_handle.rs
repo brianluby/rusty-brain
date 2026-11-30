@@ -328,6 +328,16 @@ enum WriteCommand {
         details: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Reaffirm a memory with drifted anchors: re-stamp the hashes and write
+    /// the audit row in one store transaction (`SqliteStore::review_reaffirm`).
+    ReviewReaffirm {
+        namespace: Namespace,
+        id: MemoryId,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+        details: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Append the bulk `review_sweep` oplog row (the `retention_sweep`
     /// bulk-row precedent: written unconditionally, empty memory-id sentinel
     /// so replay skips it).
@@ -1490,6 +1500,29 @@ impl StoreHandle {
         self.send_write(cmd, rx).await
     }
 
+    /// Reaffirm a memory whose hashed anchors drifted (`keep` on an
+    /// `anchor_changed` review item): one store transaction through the
+    /// single writer.
+    pub async fn review_reaffirm(
+        &self,
+        namespace: Namespace,
+        id: MemoryId,
+        observations: Vec<rb_types::AnchorObservation>,
+        state: rb_types::ObservedRepoState,
+        details: String,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::ReviewReaffirm {
+            namespace,
+            id,
+            observations,
+            state,
+            details,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     /// Append the bulk `review_sweep` oplog row (REV-4) — written
     /// unconditionally after a policy apply pass, the `retention_sweep`
     /// bulk-row precedent.
@@ -2596,6 +2629,37 @@ fn writer_loop(
                     break;
                 }
             }
+            WriteCommand::ReviewReaffirm {
+                namespace,
+                id,
+                observations,
+                state,
+                details,
+                reply,
+            } => {
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        s.review_reaffirm(
+                            &namespace,
+                            &id,
+                            &observations,
+                            &state,
+                            &details,
+                            chrono::Utc::now(),
+                        )
+                        .map(|_| ())
+                    },
+                );
+                let writer_usable = report.writer_usable;
+                let _ = reply.send(report.result);
+                if !writer_usable {
+                    break;
+                }
+            }
             WriteCommand::ReviewResolutionRecord {
                 namespace,
                 key,
@@ -2903,6 +2967,15 @@ impl MemoryBackend for StoreHandle {
         ids: Vec<MemoryId>,
     ) -> Result<std::collections::HashSet<MemoryId>> {
         self.with_read(move |store| store.active_contradicts(&ns, &ids))
+            .await
+    }
+
+    async fn anchor_observations(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>> {
+        self.with_read(move |store| store.anchor_observations_many(&ns, &ids))
             .await
     }
 
@@ -4647,6 +4720,7 @@ mod tests {
                     threshold: 0.95,
                     limit: 50,
                     since: None,
+                    extended_reasons: false,
                 },
             )
             .await
@@ -4690,6 +4764,7 @@ mod tests {
             threshold: 0.95,
             limit: 50,
             since: None,
+            extended_reasons: false,
         };
         let key = rb_types::review_item_key(
             rb_types::ReviewReason::Contradiction,
