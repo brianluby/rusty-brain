@@ -32,10 +32,6 @@ The capture hooks and the CLI SHALL compute the content hash for each file ancho
 - **WHEN** a capture anchors a 20 MB file
 - **THEN** the anchor is stored unhashed and the capture succeeds
 
-#### Scenario: Old daemon does not receive hashes
-- **WHEN** a client is connected to a daemon that does not advertise the anchor-hash capability
-- **THEN** the client sends the anchor without a hash and the write succeeds
-
 ### Requirement: Clients verify hashed anchors and report observations
 A client SHALL be able to verify the hashed file anchors of its namespace against the working tree and report one observation per anchor: `unchanged`, `changed` or `missing`, with the current content hash and the HEAD commit and worktree cleanliness at verification time. A ranged anchor SHALL be reported `unchanged` when the file hash matches or the anchored range text still appears verbatim in the file.
 
@@ -112,29 +108,25 @@ For a memory with at least one hashed file anchor, recall SHALL decide staleness
 - **THEN** recall decides staleness by the commit-anchor rule
 
 ### Requirement: Drifted anchors enter the review queue
-The review queue SHALL list a memory under the reason `anchor_changed` when its latest observation for any hashed file anchor is `changed` or `missing`. The item SHALL name each drifted anchor and its observation. Batch review policies SHALL NOT resolve `anchor_changed` items automatically. The reason SHALL be returned only to clients that request extended review reasons.
+The review queue SHALL list a memory under the reason `anchor_changed` when its latest observation for any hashed file anchor is `changed` or `missing`. The item SHALL name each drifted anchor and its observation. Batch review policies SHALL NOT resolve `anchor_changed` items automatically.
 
 #### Scenario: Changed anchor creates a review item
-- **WHEN** a client reports a `changed` observation for a memory's anchor and then requests the review queue with extended reasons
+- **WHEN** a client reports a `changed` observation for a memory's anchor and then requests the review queue
 - **THEN** the queue contains an `anchor_changed` item for that memory naming the anchor
 
 #### Scenario: The review command shows drift items by default
 - **WHEN** a user runs the review command with no extra options while an `anchor_changed` item exists
 - **THEN** the item is shown
 
-#### Scenario: Legacy client does not see the new reason
-- **WHEN** a client requests the review queue without asking for extended reasons
-- **THEN** the response contains no `anchor_changed` items
-
 #### Scenario: Batch policy leaves drift items alone
 - **WHEN** an auto-merge or auto-demote policy pass runs while `anchor_changed` items exist
 - **THEN** those items remain in the queue unchanged
 
-### Requirement: Policy review works on the legacy queue
-A review request that names a batch policy SHALL list and act on the queue without extended reasons, even when the request asks for them, so that `anchor_changed` items never take the place of items the policy can act on and a policy preview lists exactly what the policy pass will consider.
+### Requirement: Policy review leaves evidence items out
+A review request that names a batch policy SHALL list and act on the queue without `anchor_changed` items, so that `anchor_changed` items never take the place of items the policy can act on and a policy preview lists exactly what the policy pass will consider.
 
 #### Scenario: Policy preview omits drift items
-- **WHEN** a client requests the review queue with extended reasons and names a policy while an `anchor_changed` item exists
+- **WHEN** a client requests the review queue and names a policy while an `anchor_changed` item exists
 - **THEN** the response contains no `anchor_changed` items
 
 #### Scenario: Drift items do not crowd out policy work

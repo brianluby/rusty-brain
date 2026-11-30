@@ -38,10 +38,6 @@ pub struct Client<S = UnixStream> {
     /// Whether the daemon accepts durable curation intent on write requests.
     supports_human_curation: bool,
     supports_legacy_quarantine: bool,
-    /// Whether the daemon advertised [`crate::CAP_REQUEST_IDS`].
-    supports_request_ids: bool,
-    /// Whether the daemon advertised [`crate::CAP_ANCHOR_HASHES`].
-    supports_anchor_hashes: bool,
     /// Request id for the NEXT remember only (see
     /// [`Client::set_next_request_id`]).
     next_request_id: Option<String>,
@@ -142,11 +138,6 @@ where
                 .capabilities
                 .iter()
                 .any(|c| c == crate::CAP_LEGACY_QUARANTINE),
-            supports_request_ids: ack.capabilities.iter().any(|c| c == crate::CAP_REQUEST_IDS),
-            supports_anchor_hashes: ack
-                .capabilities
-                .iter()
-                .any(|c| c == crate::CAP_ANCHOR_HASHES),
             next_request_id: None,
             last_remember_replayed: false,
         })
@@ -161,23 +152,6 @@ where
         self.supports_anchors
     }
 
-    /// Whether the daemon stores anchor content hashes and accepts anchor
-    /// observations ([`crate::CAP_ANCHOR_HASHES`]).
-    #[must_use]
-    pub fn supports_anchor_hashes(&self) -> bool {
-        self.supports_anchor_hashes
-    }
-
-    fn ensure_anchor_hash_capable(&self) -> Result<()> {
-        if self.supports_anchor_hashes {
-            Ok(())
-        } else {
-            Err(Error::InvalidArgument(
-                "daemon does not advertise anchor hash support; upgrade and restart it".to_string(),
-            ))
-        }
-    }
-
     /// One page of the hashed file anchors of active memories in this
     /// namespace, longest-unverified first: the work list of a verification
     /// pass. The daemon may cap a page below `limit`; the list ends at the
@@ -187,7 +161,6 @@ where
         limit: usize,
         offset: usize,
     ) -> Result<Vec<rb_types::HashedAnchor>> {
-        self.ensure_anchor_hash_capable()?;
         match self
             .request(Request::HashedAnchors {
                 limit,
@@ -208,7 +181,6 @@ where
         limit: usize,
         memory_ids: Vec<MemoryId>,
     ) -> Result<Vec<rb_types::HashedAnchor>> {
-        self.ensure_anchor_hash_capable()?;
         match self
             .request(Request::HashedAnchors {
                 limit,
@@ -228,7 +200,6 @@ where
         observations: Vec<rb_types::AnchorObservation>,
         state: rb_types::ObservedRepoState,
     ) -> Result<u64> {
-        self.ensure_anchor_hash_capable()?;
         match self
             .request(Request::ReportAnchorObservations {
                 observations,
@@ -249,7 +220,6 @@ where
         observations: Vec<rb_types::AnchorObservation>,
         state: rb_types::ObservedRepoState,
     ) -> Result<()> {
-        self.ensure_anchor_hash_capable()?;
         self.send_request(&Request::ReportAnchorObservations {
             observations,
             state,
@@ -257,28 +227,13 @@ where
         .await
     }
 
-    /// Whether the daemon honors `Remember.request_id`
-    /// ([`crate::CAP_REQUEST_IDS`]).
-    #[must_use]
-    pub fn supports_request_ids(&self) -> bool {
-        self.supports_request_ids
-    }
-
     /// Attach an idempotency key to the NEXT remember on this client (any of
     /// the `remember*` methods); it is consumed by that call. A malformed id
-    /// is rejected here, before anything touches the wire. When the daemon
-    /// did not advertise [`crate::CAP_REQUEST_IDS`] the id is dropped and the
-    /// write behaves as it always has: an old daemon would ignore the field,
-    /// so sending it would only pretend to be idempotent. Returns whether the
-    /// id will be sent.
-    pub fn set_next_request_id(&mut self, request_id: String) -> Result<bool> {
+    /// is rejected here, before anything touches the wire.
+    pub fn set_next_request_id(&mut self, request_id: String) -> Result<()> {
         rb_types::validate_request_id(&request_id)?;
-        if !self.supports_request_ids {
-            self.next_request_id = None;
-            return Ok(false);
-        }
         self.next_request_id = Some(request_id);
-        Ok(true)
+        Ok(())
     }
 
     /// Whether the most recent remember was answered as a replay of an
@@ -629,16 +584,6 @@ where
         allow_curated_supersede: bool,
         legacy_unknown: bool,
     ) -> Result<MemoryId> {
-        // A daemon without anchor-hash support would drop the hash fields; send
-        // the anchor plain so the stored anchor matches what the caller sees.
-        let anchors: Vec<rb_types::MemoryAnchor> = if self.supports_anchor_hashes {
-            anchors
-        } else {
-            anchors
-                .into_iter()
-                .map(rb_types::MemoryAnchor::without_hashes)
-                .collect()
-        };
         // Consumed up front so an early rejection cannot leak the id onto a
         // later, unrelated remember.
         let request_id = self.next_request_id.take();
@@ -1102,33 +1047,6 @@ where
                 since,
                 limit,
                 threshold,
-                extended_reasons: false,
-            })
-            .await?;
-        match resp {
-            Resp::ReviewPlanned { plan } => Ok(plan),
-            other => Err(self.unexpected(other)),
-        }
-    }
-
-    /// The review queue including the extended reasons (`anchor_changed`).
-    /// No policy: a policy pass never plans over the extended reasons. A
-    /// daemon that predates the flag ignores it and returns the legacy
-    /// queue, so no capability check is needed.
-    pub async fn review_plan_extended(
-        &mut self,
-        since: Option<u64>,
-        limit: Option<u32>,
-        threshold: Option<f32>,
-    ) -> Result<rb_types::ReviewPlan> {
-        let resp = self
-            .request(Request::Review {
-                policy: None,
-                dry_run: true,
-                since,
-                limit,
-                threshold,
-                extended_reasons: true,
             })
             .await?;
         match resp {
@@ -1156,7 +1074,6 @@ where
                 since,
                 limit,
                 threshold,
-                extended_reasons: false,
             })
             .await?;
         match resp {
@@ -1746,58 +1663,6 @@ mod wrapper_tests {
 
     async fn connect(path: &std::path::Path) -> Client {
         Client::connect(path, Namespace::Global).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn legacy_daemon_rejects_anchor_verification_without_using_the_connection() {
-        let (_dir, path) = socket_path();
-        let listener = UnixListener::bind(&path).unwrap();
-        let id = MemoryId::new();
-        let server = tokio::spawn(serve_with_capabilities(
-            listener,
-            id.clone(),
-            vec![crate::CAP_ANCHORS.to_string()],
-        ));
-        let mut client = connect(&path).await;
-
-        // Typed anchors predate verification and do not imply its capability.
-        assert!(matches!(
-            client.hashed_anchors(10, 0).await,
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            client.hashed_anchors_for(10, vec![id.clone()]).await,
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            client
-                .report_anchor_observations(vec![], Default::default())
-                .await,
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            client
-                .report_anchor_observations_no_reply(vec![], Default::default())
-                .await,
-            Err(Error::InvalidArgument(_))
-        ));
-
-        let stored = client
-            .remember(
-                "legacy write".into(),
-                None,
-                MemoryType::Insight,
-                5,
-                vec![],
-                vec![],
-                vec![],
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(stored, id);
-        drop(client);
-        server.await.unwrap();
     }
 
     #[tokio::test]

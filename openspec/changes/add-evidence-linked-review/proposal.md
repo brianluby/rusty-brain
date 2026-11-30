@@ -15,7 +15,7 @@ rusty-brain can say a memory is stale only when HEAD has moved past its commit a
 - Hooks record which memories were injected or recalled during a session (ids only) and link the SessionEnd summary to them with `derived_from`.
 - `remember` accepts an optional `request_id`. A retry with the same id and arguments returns the first result; the same id with different arguments is rejected. The SessionEnd hook sends a deterministic id so a retried capture cannot store a second summary.
 
-No breaking changes. Every wire addition is an optional field or an additive variant, gated by a daemon capability flag, following the `anchors` precedent. Existing rows need no backfill.
+Existing rows need no backfill. Wire additions are optional fields and new enum variants; there is no compatibility layer for clients or daemons built before the change (one user, one machine, decided 2026-11-30), so the daemon and long-running clients are restarted together after an upgrade.
 
 ## Capabilities
 
@@ -34,7 +34,7 @@ None. `openspec/specs/` is empty, so no existing requirement changes.
 ## Impact
 
 - **Storage (`rb-store`)**: new migrations after `015_legacy_unknown.sql` — anchor hash and observation columns or table, a `choice_key` column with a partial unique index, a request-id ledger, and `derived_from` added to the link-type CHECK constraint.
-- **Types and wire (`rb-types`, `rb-proto`)**: additive fields on `MemoryAnchor`, `Remember`, `MemoryUpdates`, `ReviewAction::Keep` and recall results; new `ReviewReason` and `LinkType` variants; one new request for reporting anchor observations; three new capability flags. `rb-contract-guard` snapshots must be regenerated.
+- **Types and wire (`rb-types`, `rb-proto`)**: additive fields on `MemoryAnchor`, `Remember`, `MemoryUpdates`, `ReviewAction::Keep` and recall results; new `ReviewReason` and `LinkType` variants; one new request for reporting anchor observations. `rb-contract-guard` snapshots must be regenerated.
 - **Engine and search (`rb-engine`, `rb-search`)**: staleness evaluation, review sweep, supersede path (choice-key inheritance), and exclusion of `derived_from` from graph-proximity ranking.
 - **Hooks (`rb-hooks`)**: hash at capture, verify at SessionStart, read-set in session scratch, deterministic request id at SessionEnd.
 - **CLI and MCP (`rusty-brain`, `rb-mcp`)**: `anchors verify`, `choices`, `--choice-key`, `--request-id`, new review reasons in `review`. The default MCP toolset and its token budget are unchanged.

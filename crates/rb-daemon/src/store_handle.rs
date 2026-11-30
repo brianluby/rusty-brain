@@ -4729,7 +4729,7 @@ mod tests {
                     threshold: 0.95,
                     limit: 50,
                     since: None,
-                    extended_reasons: false,
+                    evidence_items: false,
                 },
             )
             .await
@@ -4773,7 +4773,7 @@ mod tests {
             threshold: 0.95,
             limit: 50,
             since: None,
-            extended_reasons: false,
+            evidence_items: false,
         };
         let key = rb_types::review_item_key(
             rb_types::ReviewReason::Contradiction,

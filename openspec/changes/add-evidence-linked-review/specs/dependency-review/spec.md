@@ -25,7 +25,7 @@ A memory SHALL be treated as depending on another memory when it has an `extends
 - **THEN** B does not appear in the review queue for that event
 
 ### Requirement: Dependents are flagged when a dependency is retired or marked wrong
-The review queue SHALL list an active memory under the reason `dependency_changed` when a memory it depends on is superseded, archived, or receives `wrong` feedback after the dependent was last reviewed for that dependency. The item SHALL identify the dependency and the triggering event. The reason SHALL be returned only to clients that request extended review reasons, and batch policies SHALL NOT resolve it automatically.
+The review queue SHALL list an active memory under the reason `dependency_changed` when a memory it depends on is superseded, archived, or receives `wrong` feedback after the dependent was last reviewed for that dependency. The item SHALL identify the dependency and the triggering event. A review request that names a batch policy SHALL NOT list these items, and batch policies SHALL NOT resolve them.
 
 #### Scenario: Superseded dependency flags its dependent
 - **WHEN** memory A is superseded by A2 and memory B has an `extends` link to A

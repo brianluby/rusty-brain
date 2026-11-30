@@ -3,18 +3,18 @@
 ## 1. Idempotent writes
 
 - [x] 1.1 Add the request-id ledger migration (namespace, request id, memory id, argument digest, created time) and verify a fresh database builds from committed SQL in CI
-- [x] 1.2 Add the optional `request_id` field to the remember request, its validation rule, and a daemon capability flag; verify an old-shape frame is byte-identical and `rb-contract-guard` snapshots pass after regeneration
+- [x] 1.2 Add the optional `request_id` field to the remember request and its validation rule; verify `rb-contract-guard` snapshots pass after regeneration
 - [x] 1.3 Write the ledger row in the same transaction as the memory, and return the original result marked as a replay on an identical repeat; verify with tests for plain replay, replayed supersede (archives once) and replay after archive
 - [x] 1.4 Reject a reused id with different arguments as `request_id_reused` and leave a failed first attempt unrecorded; verify with tests for changed content, changed tags and retry-after-validation-failure
 - [x] 1.5 Prune ledger rows older than 30 days in an existing maintenance job; verify a test with a fixed clock keeps a 10-day row, drops a 31-day row and leaves the memory readable
-- [x] 1.6 Send a deterministic request id from the SessionEnd hook, treat `request_id_reused` as already captured, and add `--request-id` to the CLI; verify a double-run hook test stores one summary and a no-capability daemon receives no id
+- [x] 1.6 Send a deterministic request id from the SessionEnd hook, treat `request_id_reused` as already captured, and add `--request-id` to the CLI; verify a double-run hook test stores one summary
 - [x] 1.7 Document request ids in the CLI reference and verify the documented command runs as written
 
 ## 2. Anchor hashes and verification
 
 - [x] 2.1 Add anchor hash columns (file hash, range hash) and an anchor-observation table (status, current hash, head commit, clean flag, observed time); verify the fresh-database CI build and that existing anchors load as unhashed
-- [x] 2.2 Add optional hash fields to the anchor type with validation that rejects a hash on commit and symbol anchors, plus a capability flag; verify unit tests and unchanged wire bytes for a hash-less anchor
-- [x] 2.3 Add a shared client-side hashing helper (SHA-256 of bytes, 5 MB cap, range-text hash) and use it in the SessionEnd auto-anchor path and CLI `--file` capture; verify tests for a hashed capture, an oversized file stored unhashed and no hash sent to a daemon without the capability
+- [x] 2.2 Add optional hash fields to the anchor type with validation that rejects a hash on commit and symbol anchors; verify unit tests
+- [x] 2.3 Add a shared client-side hashing helper (SHA-256 of bytes, 5 MB cap, range-text hash) and use it in the SessionEnd auto-anchor path and CLI `--file` capture; verify tests for a hashed capture and an oversized file stored unhashed
 - [x] 2.4 Implement the client verification pass with the verbatim-range check and the observation-report request; verify tests for changed, range-text-survives, and missing
 - [x] 2.5 Add `rusty-brain anchors verify` with a 10-second self-limit, longest-unverified-first ordering over a paged work list and a per-namespace lock; verify tests for partial reporting at the limit and for a second pass refusing to start
 - [x] 2.7 Verify the anchors of memories about to be injected in the session-start and prompt-submission hooks, label stale entries in the injected text, and report observations without awaiting the reply; verify tests for a labelled changed file, no label on unchanged files, and on-time fallback when verification overruns
@@ -25,9 +25,9 @@
 ## 3. Drift staleness and review
 
 - [x] 3.1 Extend staleness evaluation to use observations taken at the current HEAD with a clean worktree and fall back to the commit rule otherwise, with a staleness reason on recall results; verify tests for unrelated-commit-not-stale, changed-file-stale and outdated-observation-fallback
-- [x] 3.2 Add the `anchor_changed` review reason, the extended-reasons request flag, and the new queue priority order; verify a legacy request returns no new reasons and batch policies leave drift items untouched
+- [x] 3.2 Add the `anchor_changed` review reason and the new queue priority order; verify a policy request lists no such items and batch policies leave drift items untouched
 - [x] 3.3 Extend `keep` to carry observations, re-stamp hashes and record the reviewer in one transaction, and refuse with `cannot_reaffirm` when an observation is absent or missing; verify tests for re-stamp, refusal without observation, refusal on a missing file and re-flag after a later change
-- [x] 3.4 Render `anchor_changed` items and the reaffirm flow in `rusty-brain review`, requesting extended reasons by default, with the CLI computing the fresh observation; verify with a CLI test against a temp repo that the new reason appears without any flag
+- [x] 3.4 Render `anchor_changed` items and the reaffirm flow in `rusty-brain review`, with the CLI computing the fresh observation; verify with a CLI test against a temp repo that the new reason appears without any flag
 - [x] 3.5 Run the golden and held-out recall replays and verify recall@5 and MRR are unchanged from the committed baseline
 
 ## 4. Dependency review
@@ -51,7 +51,7 @@
 ## 6. Choice keys
 
 - [ ] 6.1 Add the nullable `choice_key` column and a partial unique index over namespace and key for active rows; verify the fresh-database CI build and that existing rows load with no key
-- [ ] 6.2 Add the optional key to remember and update with normalization, validation and a capability flag, and return it from get, list, recall and context; verify normalization, rejection and wire-compatibility tests
+- [ ] 6.2 Add the optional key to remember and update with normalization and validation, and return it from get, list, recall and context; verify normalization and rejection tests
 - [ ] 6.3 Map a uniqueness violation to `choice_key_conflict` naming the holder for remember, update and restore; verify tests for a second holder, the same key in two namespaces, an update collision and a per-item restore rejection
 - [ ] 6.4 Make keyed supersede a single transaction with key inheritance while keeping the existing two-step path for unkeyed memories and the curated-supersede guard; verify tests for key transfer, inheritance, the curated guard and an injected mid-supersede failure leaving one active holder
 - [ ] 6.5 Release the key on archive, forget and key-clearing update, and fail namespace rename closed when it would merge two holders; verify tests for each path
@@ -63,7 +63,6 @@
 
 - [ ] 7.1 Run an end-to-end scenario on a temp repo: capture a session, edit an anchored file, verify, reaffirm, supersede a memory the summary derived from, and confirm the summary is flagged; verify the scripted scenario passes in CI
 - [ ] 7.2 Run the full workspace test suite, clippy and fmt, plus the golden and held-out replays, and verify all pass with no ranking change
-- [ ] 7.3 Connect a pre-change client to the new daemon and a new client to a pre-change daemon and verify remember, recall and review work in both directions
 
 ## Workflow follow-up
 

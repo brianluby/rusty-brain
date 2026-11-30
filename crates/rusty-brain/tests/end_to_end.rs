@@ -1650,7 +1650,7 @@ fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
             let mut client = rb_proto::Client::connect(&socket, ns.clone())
                 .await
                 .unwrap();
-            let plan = client.review_plan_extended(None, None, None).await.unwrap();
+            let plan = client.review_plan(None, None, None, None).await.unwrap();
             let item = plan
                 .items
                 .iter()

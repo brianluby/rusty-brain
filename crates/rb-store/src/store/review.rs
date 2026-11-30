@@ -39,9 +39,10 @@ pub struct ReviewQueueParams {
     /// When set, only items with a member touched by an oplog row with
     /// `seq > since` qualify (REV-3 `--since`).
     pub since: Option<u64>,
-    /// Include the extended reasons (`anchor_changed`). Off for a client
-    /// that did not ask: it could not decode them.
-    pub extended_reasons: bool,
+    /// Include the evidence items (`anchor_changed`, `dependency_changed`).
+    /// Off for a policy pass: no policy acts on them, and listing them
+    /// would use up the queue slots the pass needs for its own items.
+    pub evidence_items: bool,
 }
 
 /// The snooze-exclusion probe, resolved INSIDE each bounded tier query (the
@@ -236,11 +237,11 @@ impl SqliteStore {
         }
         truncated |= totals.contradictions > items.len() as u64;
 
-        // --- anchor drift (extended reason, priority 2) ----------------------
+        // --- anchor drift (evidence item, priority 2) ------------------------
         // A live memory whose latest observation of any hashed file anchor
         // is `changed` or `missing`. It points at specific evidence, so it
         // ranks directly after contradictions.
-        if params.extended_reasons {
+        if params.evidence_items {
             let drift_since = match params.since {
                 Some(_) => format!(" AND {}", touched_since_sql("m", 3)),
                 None => String::new(),
@@ -273,8 +274,8 @@ impl SqliteStore {
             truncated |= drift_count > drift_ids.len() as u64;
         }
 
-        // --- retired or disputed dependencies (extended, priority 3) ---------
-        if params.extended_reasons {
+        // --- retired or disputed dependencies (evidence item, priority 3) ---
+        if params.evidence_items {
             let dependency_where = format!(
                 "m.namespace = ?1 AND m.archived_at IS NULL AND m.superseded_by IS NULL
                  AND {}
@@ -1206,7 +1207,7 @@ mod review_tests {
             threshold: 0.95,
             limit: 50,
             since: None,
-            extended_reasons: false,
+            evidence_items: false,
         }
     }
 
@@ -2337,7 +2338,7 @@ mod review_tests {
         );
     }
 
-    // --- anchor drift (extended reason) ---------------------------------------
+    // --- anchor drift --------------------------------------------------------
 
     fn hash(c: char) -> String {
         c.to_string().repeat(64)
@@ -2356,9 +2357,9 @@ mod review_tests {
         }
     }
 
-    fn extended() -> ReviewQueueParams {
+    fn with_evidence() -> ReviewQueueParams {
         ReviewQueueParams {
-            extended_reasons: true,
+            evidence_items: true,
             ..params()
         }
     }
@@ -2401,7 +2402,7 @@ mod review_tests {
     }
 
     #[test]
-    fn a_changed_anchor_is_an_item_only_for_extended_requests() {
+    fn a_changed_anchor_is_an_item_except_in_a_policy_queue() {
         use rb_types::AnchorStatus;
         let store = SqliteStore::open_in_memory(8).unwrap();
         let db = hashed("src/db.rs", 'a');
@@ -2420,15 +2421,15 @@ mod review_tests {
         let y = insert(&store, &ns(), "y says no", |_| {});
         contradict(&store, &x, &y);
 
-        // A client that did not ask sees the queue it always saw.
-        let legacy = queue(&store, &params());
-        assert!(legacy
+        // The queue a policy pass works on has no drift items.
+        let for_policy = queue(&store, &params());
+        assert!(for_policy
             .items
             .iter()
             .all(|item| item.reason != ReviewReason::AnchorChanged));
-        assert_eq!(legacy.totals.anchor_changed, 0);
+        assert_eq!(for_policy.totals.anchor_changed, 0);
 
-        let plan = queue(&store, &extended());
+        let plan = queue(&store, &with_evidence());
         assert_eq!(plan.totals.anchor_changed, 1);
         assert_eq!(plan.items[0].reason, ReviewReason::Contradiction);
         let item = &plan.items[1];
@@ -2444,14 +2445,14 @@ mod review_tests {
         assert_eq!(item.drift[0].path, "src/db.rs");
         assert_eq!(item.drift[0].status, AnchorStatus::Changed);
         assert_eq!(item.drift[0].current_hash, Some(hash('c')));
-        // Everything else in the queue is exactly the legacy queue.
+        // Everything else in the queue is exactly the policy queue.
         let rest: Vec<_> = plan
             .items
             .iter()
             .filter(|item| item.reason != ReviewReason::AnchorChanged)
             .cloned()
             .collect();
-        assert_eq!(rest, legacy.items);
+        assert_eq!(rest, for_policy.items);
     }
 
     #[test]
@@ -2469,7 +2470,7 @@ mod review_tests {
         observe(&store, &archived, &gone, AnchorStatus::Changed, Some('c'));
         store.archive_memory(&archived).unwrap();
 
-        let plan = queue(&store, &extended());
+        let plan = queue(&store, &with_evidence());
         let drift: Vec<_> = plan
             .items
             .iter()
@@ -2482,7 +2483,7 @@ mod review_tests {
         store
             .snooze_review_item(&ns(), &drift[0].key, 7, "{}", chrono::Utc::now())
             .unwrap();
-        let snoozed = queue(&store, &extended());
+        let snoozed = queue(&store, &with_evidence());
         assert_eq!(snoozed.totals.anchor_changed, 0);
         assert_eq!(snoozed.totals.snoozed, 1);
     }
@@ -2496,7 +2497,7 @@ mod review_tests {
             m.anchors = vec![db.clone()];
         });
         observe(&store, &id, &db, AnchorStatus::Changed, Some('c'));
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
 
         // The reviewer looks again: the file is now at hash `d`.
         let fresh = rb_types::AnchorObservation::of(
@@ -2519,7 +2520,7 @@ mod review_tests {
             .unwrap();
         assert_eq!(restamped, 1);
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('d')));
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 0);
 
         // The latest observation is now `unchanged`, at the state the
         // reviewer's client saw, so recall can trust it there at once.
@@ -2564,7 +2565,7 @@ mod review_tests {
             AnchorStatus::Changed,
             Some('e'),
         );
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
     }
 
     #[test]
@@ -2624,7 +2625,7 @@ mod review_tests {
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
         assert_eq!(store.anchor_observations(&ns(), &id).unwrap(), before);
         assert_eq!(oplog_rows(&store), rows_before);
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
 
         // Once the missing file is back, both anchors can be reaffirmed.
         let back = rb_types::AnchorObservation::of(
@@ -2651,7 +2652,7 @@ mod review_tests {
         }
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('d')));
         assert_eq!(stored_hash(&store, &id, "src/gone.rs"), Some(hash('b')));
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 0);
     }
 
     #[test]
@@ -2737,7 +2738,7 @@ mod review_tests {
             "{err:?}"
         );
         assert_eq!(store.anchor_observations(&ns(), &id).unwrap(), before);
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
 
         // The file really is back at the stored hash: accepted, no re-stamp.
         let back = rb_types::AnchorObservation::of(
@@ -2759,7 +2760,7 @@ mod review_tests {
             .unwrap();
         assert_eq!(restamped, 0);
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
-        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 0);
 
         // A ranged anchor may be unchanged at a different file hash (its
         // text survived an edit elsewhere); the store cannot check that and
@@ -2791,7 +2792,7 @@ mod review_tests {
         assert_eq!(stored_hash(&store, &rid, "src/api.rs"), Some(hash('a')));
     }
 
-    // --- dependency review (extended reason) ---------------------------------
+    // --- dependency review ---------------------------------------------------
 
     fn link(store: &SqliteStore, source: &MemoryId, target: &MemoryId, kind: rb_types::LinkType) {
         store
@@ -2811,7 +2812,7 @@ mod review_tests {
     }
 
     fn dependency_items(store: &SqliteStore) -> Vec<rb_types::ReviewItem> {
-        queue(store, &extended())
+        queue(store, &with_evidence())
             .items
             .into_iter()
             .filter(|item| item.reason == ReviewReason::DependencyChanged)
@@ -2875,7 +2876,7 @@ mod review_tests {
         got.sort_by_key(by_id);
         expected.sort_by_key(by_id);
         assert_eq!(got, expected);
-        let plan = queue(&store, &extended());
+        let plan = queue(&store, &with_evidence());
         assert_eq!(plan.totals.dependency_changed, 9);
         let item = dependency_items(&store).remove(0);
         assert_eq!(
@@ -2890,13 +2891,13 @@ mod review_tests {
             "the item carries the dependency's summary: {item:?}"
         );
 
-        // A client that did not ask for extended reasons sees none of it.
-        let legacy = queue(&store, &params());
-        assert!(legacy
+        // The queue a policy pass works on has none of it.
+        let for_policy = queue(&store, &params());
+        assert!(for_policy
             .items
             .iter()
             .all(|item| item.reason != ReviewReason::DependencyChanged));
-        assert_eq!(legacy.totals.dependency_changed, 0);
+        assert_eq!(for_policy.totals.dependency_changed, 0);
     }
 
     #[test]
@@ -3006,7 +3007,7 @@ mod review_tests {
             .contains(&b));
         let after_snooze = now + chrono::Duration::days(8);
         let plan = store
-            .review_queue(&ns(), &extended(), after_snooze)
+            .review_queue(&ns(), &with_evidence(), after_snooze)
             .unwrap();
         assert_eq!(plan.totals.dependency_changed, 1);
 
@@ -3016,7 +3017,7 @@ mod review_tests {
             .unwrap();
         assert_eq!(flagged(&store), vec![]);
         let later = store
-            .review_queue(&ns(), &extended(), after_snooze)
+            .review_queue(&ns(), &with_evidence(), after_snooze)
             .unwrap();
         assert_eq!(later.totals.dependency_changed, 0);
         assert!(store

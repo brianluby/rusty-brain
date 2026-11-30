@@ -70,7 +70,7 @@ A request id SHALL be recorded only when its write is stored. A request that is 
 - **THEN** the corrected write is stored as a first use
 
 ### Requirement: Hook captures use deterministic request ids
-The session-end hook SHALL send a request id derived from the session identity, the capture kind and the number of summary folds the session has already completed, so every attempt to store the same fold uses the same id and a resumed session's next fold uses a new one. The CLI SHALL let a caller supply a request id. Clients SHALL send a request id only to a daemon that advertises the capability.
+The session-end hook SHALL send a request id derived from the session identity, the capture kind and the number of summary folds the session has already completed, so every attempt to store the same fold uses the same id and a resumed session's next fold uses a new one. The CLI SHALL let a caller supply a request id.
 
 #### Scenario: Retried session-end capture stores one summary
 - **WHEN** the session-end hook runs twice for the same session because the first response was lost
@@ -92,6 +92,3 @@ The session-end hook SHALL send a request id derived from the session identity, 
 - **WHEN** a session whose summary was already stored resumes and ends again
 - **THEN** the new summary is sent with a different request id, is stored, and supersedes the earlier summary
 
-#### Scenario: Old daemon is not sent an id
-- **WHEN** a client is connected to a daemon that does not advertise the request-id capability
-- **THEN** the client sends the write without a request id and it behaves as it does today

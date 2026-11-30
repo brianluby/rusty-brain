@@ -759,7 +759,7 @@ mod tests {
                     threshold: 0.95,
                     limit: 50,
                     since: None,
-                    extended_reasons: false,
+                    evidence_items: false,
                 },
                 chrono::Utc::now(),
             )

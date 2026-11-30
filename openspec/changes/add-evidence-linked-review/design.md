@@ -9,7 +9,7 @@ See proposal.md for motivation. The current state that shapes the approach:
 - **Review queue** (`crates/rb-types/src/review.rs`, migration `010_review_state.sql`): reasons are contradiction, near-duplicate, low-confidence and stale-never-recalled. Actions are keep, merge, archive, demote and snooze. Items are keyed by reason plus sorted member ids.
 - **Links** (`crates/rb-types/src/link_type.rs`): extends, contradicts, implements, references, supersedes, enforced by a SQL CHECK constraint. Graph proximity is one of the three recall channels.
 - **Namespaces**: a connection is bound to one namespace at handshake, and a memory in another namespace is `NotFound` to that engine.
-- **Wire compatibility**: every field added since the first contract has been optional with `serde(default, skip_serializing_if)`, new request variants are additive, and fields an old daemon would silently drop are gated by a capability flag (`CAP_ANCHORS` precedent). `CONTRACT_VERSION` has not been bumped for additive changes.
+- **One user, one machine** (stated 2026-11-30): the daemon and every client are built from the same checkout. The design originally protected peers built before a change (optional fields gated by capability flags, opt-in review reasons). That protection has been removed; see D16.
 - **Hooks** (`crates/rb-hooks/src/capture.rs`): `session_start`, `user_prompt_submit`, `post_tool_use` and `session_end` exist; per-session state lives in a local scratch file that is preserved when the SessionEnd write is degraded; the summary is already auto-anchored to touched files.
 
 ## Goals / Non-Goals
@@ -58,13 +58,13 @@ Each observation carries the HEAD commit and worktree cleanliness at verificatio
 - **Why**: without this, an "unchanged" observation from yesterday would suppress a real staleness signal today.
 - **Consequence**: when the daemon has no repo-state provider (engine-only callers, daemon started outside the repo), staleness behaves exactly as today. The review queue does not depend on the provider and works regardless.
 
-### D5. New review reasons are opt-in on the wire
+### D5. Review queue priority
 
-`anchor_changed` and `dependency_changed` are returned only when the review request sets an extended-reasons flag.
+`anchor_changed` and `dependency_changed` are listed in every review request that does not name a policy.
 
-- **Why**: an older client decoding an unknown `ReviewReason` variant would fail the whole response.
-- `rusty-brain review` sets the flag by default (decided 2026-11-28), so users see the new reasons without opting in. The flag exists only to protect older clients.
-- Queue priority: contradiction, anchor_changed, dependency_changed, near_duplicate, low_confidence, stale_never_recalled. The two new reasons point at specific evidence, so they outrank heuristics.
+- Queue priority: contradiction, anchor_changed, dependency_changed, near_duplicate, low_confidence, stale_never_recalled. The two evidence reasons point at something specific that changed, so they outrank heuristics.
+- A request that names a policy does not list them: no policy acts on them, and they would take the queue slots the pass needs.
+- Originally these reasons were opt-in on the wire to protect older clients. That flag was removed (D16).
 
 ### D6. Keep carries observations instead of a separate reaffirm action
 
@@ -144,7 +144,7 @@ Two verification paths, decided 2026-11-28:
 ### D14. Implementation notes for drift staleness and review (2026-11-29)
 
 - Recall and `context` share one rule (`rb_types::staleness_reason`). The observations decide only when every hashed anchor of the memory has one taken at the current HEAD with a clean worktree, and the worktree is still clean now. Recall results carry the reason (`anchor_changed` or `repo_state_changed`) in an optional field.
-- The extended-reasons flag is ignored when the review request names a policy. A policy pass plans and applies over the queue it always did, so drift items cannot take its queue slots, and the preview and the apply pass still see the same items.
+- A review request that names a policy does not list drift items. A policy pass plans and applies over the queue it always did, so drift items cannot take its queue slots, and the preview and the apply pass still see the same items.
 - A reaffirm (`keep` with observations) re-stamps a hash only for an anchor freshly observed `changed`. An anchor freshly observed `unchanged` (the file went back) keeps its hashes. Either way the stored observation becomes `unchanged`.
 - `keep` also carries the repository state the files were read in (decided 2026-11-29), and the reaffirmed observation is stored at that state, so recall trusts the memory at once. Without it the anchor would wait for the next verification pass, at the back of the longest-unverified-first work list. The CLI sends a state only when it was the same before and after reading the files. A `keep` without a state claims none and the commit rule decides until the next pass.
 - The reviewer and the replaced observations are recorded in the `review_resolve` audit row, written in the same transaction as the re-stamp.
@@ -170,6 +170,16 @@ Two verification paths, decided 2026-11-28:
 - `derived_from` is a new enum variant in replies, so a client built before it cannot decode a reply that carries one. No compatibility layer was added for that (decided 2026-11-30): there is one user on one machine and every client is built from the same checkout. After an upgrade, restart long-running clients (an MCP server left open in a session) along with the daemon.
 - The MCP `link` tool's schema still lists the four original types, so the default tool definitions and their token count are unchanged. The tool accepts `derived_from` if given it.
 
+### D16. No compatibility with older clients or daemons (2026-11-30)
+
+There is one user on one machine, and the daemon and every client are built from the same checkout. Protection for a peer built before a change guarded against something that does not exist, so it was removed and will not be added for the remaining groups.
+
+- Removed: the `request_ids` and `anchor_hashes` daemon capability flags and the client code that withheld request ids, anchor hashes and observation requests from a daemon without them; the `extended_reasons` flag on review requests; the `review_plan_extended` client call.
+- Not built: a capability flag for choice keys (task 6.2) and the cross-version check (task 7.3, dropped).
+- Kept: fields that are omitted from the wire when empty. They cost nothing and keep frames small.
+- Kept: capability flags that predate this change (`anchors`, `human_curation`, `legacy_quarantine`). They were out of scope here.
+- The one version skew that can still happen is a long-running client from an older build talking to a rebuilt daemon. Restarting it fixes that.
+
 ## Risks / Trade-offs
 
 - **Review-queue volume from `anchor_changed`** → hashed anchors exist only on memories captured after this ships, and D3 suppresses unrelated edits. The CLI shows the reason by default, so measure items per week on the dogfood store after it ships and tighten D3 if the volume is high.
@@ -180,11 +190,9 @@ Two verification paths, decided 2026-11-28:
 - **`derived_from` links leak into ranking through an unfiltered graph query** → add a ranking-invariance test and run the golden and held-out replays as a gate.
 - **Link-type migration rebuilds `memory_links`** → run inside one transaction with a row-count check; the migration is checksummed and CI rebuilds a fresh database from SQL.
 - **Supersede becomes single-transaction for keyed memories** → keep the two-step path for unkeyed memories so existing behavior and its failure semantics are untouched.
-- **Old daemon silently drops new fields** → capability flags for anchor hashes, choice keys and request ids; clients omit the fields when the flag is absent.
 
 ## Migration Plan
 
-1. Ship storage migrations and types first, each behind its capability flag, with no client sending the new fields.
-2. Ship `idempotent-writes` (smallest, independent), then `anchor-drift`, then `dependency-review` with `derived_from`, then `session-read-set`, then `choice-keys`.
-3. Rollback for any capability: stop advertising its capability flag. New columns and tables are additive and ignored by older code. The `derived_from` CHECK change is the exception: a downgrade must first delete `derived_from` rows.
-
+1. Ship `idempotent-writes` (smallest, independent), then `anchor-drift`, then `dependency-review` with `derived_from`, then `session-read-set`, then `choice-keys`.
+2. After each upgrade, restart the daemon and any long-running client (an MCP server left open in a session). A client built before a change may fail to decode replies that use a new enum variant.
+3. There is no downgrade path and none is planned. New columns and tables are additive; the `derived_from` CHECK change means an older binary rejects those rows on read.

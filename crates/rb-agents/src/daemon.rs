@@ -261,13 +261,6 @@ impl DaemonClient {
         }
     }
 
-    /// Whether the connected daemon stores anchor hashes and accepts anchor
-    /// observations.
-    #[must_use]
-    pub fn supports_anchor_hashes(&self) -> bool {
-        self.client.supports_anchor_hashes()
-    }
-
     /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
     /// injection-time check, waiting at most `wait` (and never longer than
     /// the client's own timeout). `None` means "no answer": a failure, a
@@ -279,7 +272,7 @@ impl DaemonClient {
         memory_ids: Vec<MemoryId>,
         wait: Duration,
     ) -> Option<Vec<rb_types::HashedAnchor>> {
-        if memory_ids.is_empty() || !self.client.supports_anchor_hashes() {
+        if memory_ids.is_empty() {
             return Some(Vec::new());
         }
         // Ask for every anchor of these memories. A reply that fills the

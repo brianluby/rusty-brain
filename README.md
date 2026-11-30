@@ -298,8 +298,7 @@ session start in a project they launch the same pass in the background (not
 for the global namespace, where paths depend on the starting directory), and
 before
 injecting memories they check just those memories' files (within 100 ms) and
-mark an entry `[stale]` when its file changed. Both need an upgraded,
-restarted daemon; against an older one anchors are stored without hashes.
+mark an entry `[stale]` when its file changed.
 
 Once a pass has checked a memory's hashed files at the current commit with a
 clean worktree, recall and `context` decide `[stale]` from those files (files
@@ -351,9 +350,7 @@ and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
 `remember` with the same id and identical arguments prints the original memory
 id (with `"replay":true` under `--json`) and writes nothing; the same id with
 any different argument is rejected as `request id reused with different
-arguments`. A write that fails does not use up its id. The daemon must be
-upgraded and restarted to honor request ids; against an older daemon the CLI
-warns and stores without one.
+arguments`. A write that fails does not use up its id.
 
 `human_curated` defaults to false. It protects authored state from automatic
 duplicate collapse, policy review, importance/confidence maintenance and retention.

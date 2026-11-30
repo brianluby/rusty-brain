@@ -1141,8 +1141,6 @@ async fn handle_connection(
             rb_proto::CAP_ANCHORS.to_string(),
             CAP_HUMAN_CURATION.to_string(),
             rb_proto::CAP_LEGACY_QUARANTINE.to_string(),
-            rb_proto::CAP_REQUEST_IDS.to_string(),
-            rb_proto::CAP_ANCHOR_HASHES.to_string(),
         ],
     };
     write_frame(&mut framed, &ack).await?;
@@ -2379,13 +2377,13 @@ where
             since,
             limit,
             threshold,
-            extended_reasons,
         } => {
             let params = rb_store::ReviewQueueParams {
-                // A policy pass plans and applies over the legacy queue only:
-                // no policy acts on an extended reason, and letting those
-                // items take queue slots would starve the pass of its own.
-                extended_reasons: extended_reasons && policy.is_none(),
+                // A policy request lists and works on the queue without the
+                // evidence items (anchor drift, retired dependencies): no
+                // policy acts on them, and letting them take queue slots
+                // would starve the pass of its own.
+                evidence_items: policy.is_none(),
                 threshold: match threshold {
                     Some(t) if t.is_finite() => t.clamp(rb_types::REVIEW_MIN_THRESHOLD, 1.0),
                     _ => rb_types::REVIEW_DEFAULT_THRESHOLD,
@@ -3726,7 +3724,7 @@ mod tests {
             threshold: rb_types::REVIEW_DEFAULT_THRESHOLD,
             limit: 50,
             since: None,
-            extended_reasons: false,
+            evidence_items: false,
         };
         let plan = handle.review_plan(ns.clone(), params).await.unwrap();
         let dup_items = plan

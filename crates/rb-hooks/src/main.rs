@@ -154,7 +154,7 @@ fn run() -> serde_json::Value {
         ..Default::default()
     };
 
-    let (result, anchor_hashes) = runtime.block_on(async {
+    let (result, daemon_reached) = runtime.block_on(async {
         // Cooperative timeout: synchronous operations cannot be preempted.
         match tokio::time::timeout(
             CAPTURE_TIMEOUT,
@@ -183,9 +183,8 @@ fn run() -> serde_json::Value {
     // start, launch a detached pass over the namespace's hashed anchors so
     // drift on memories that were NOT injected still reaches the review
     // queue. Never waited on; a failure to launch is ignored. Only when this
-    // hook reached a daemon that supports anchor hashes: without one there
-    // is nothing to verify, and the pass must not be what starts a daemon.
-    if launches_anchor_pass(anchor_hashes, &ctx.event) {
+    // hook reached a daemon: the pass must not be what starts one.
+    if launches_anchor_pass(daemon_reached, &ctx.event) {
         let db = db_path().ok();
         if let Err(e) = rb_agents::spawn_anchor_verify(
             &daemon_bin(),
@@ -227,14 +226,12 @@ async fn capture_phase(
     } else {
         None
     };
-    // Known before dispatch consumes the client: whether a live daemon that
-    // understands anchor hashes is on the other end.
-    let anchor_hashes = client
-        .as_ref()
-        .is_some_and(DaemonClient::supports_anchor_hashes);
+    // Known before dispatch consumes the client: whether a live daemon is
+    // on the other end.
+    let daemon_reached = client.is_some();
     (
         dispatch::dispatch(client.as_mut(), scratch, ctx).await,
-        anchor_hashes,
+        daemon_reached,
     )
 }
 
@@ -284,10 +281,9 @@ fn starts_session(event: &HookEvent) -> bool {
 }
 
 /// Whether this hook run should launch the background anchor verification:
-/// only at a session start, and only when the hook reached a daemon that
-/// supports anchor hashes.
-fn launches_anchor_pass(anchor_hashes: bool, event: &HookEvent) -> bool {
-    anchor_hashes && starts_session(event)
+/// only at a session start, and only when the hook reached a daemon.
+fn launches_anchor_pass(daemon_reached: bool, event: &HookEvent) -> bool {
+    daemon_reached && starts_session(event)
 }
 
 #[cfg(test)]

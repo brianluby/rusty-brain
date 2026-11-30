@@ -475,18 +475,10 @@ async fn run_client(
                     // attribution); `Some(Some(by))` names who.
                     evidence_confirmed.map(|by| rb_types::CaptureEvidence::HumanConfirmed { by })
                 };
-                // Idempotent write: the id rides only to a daemon that honors
-                // it. An older daemon would ignore the field, so say so rather
-                // than let the caller believe a retry is safe.
                 if let Some(request_id) = request_id {
-                    let sent = client
+                    client
                         .set_next_request_id(request_id)
                         .context("--request-id is invalid")?;
-                    if !sent {
-                        eprintln!(
-                            "warning: this daemon does not support request ids; storing without one (a retry may store a duplicate). Upgrade and restart the daemon."
-                        );
-                    }
                 }
                 let id = client
                     .remember_anchored_with_intent(
@@ -914,19 +906,10 @@ async fn run_client(
             ) {
                 ReviewGate::Refuse(msg) => anyhow::bail!(msg),
                 ReviewGate::DryRun => {
-                    // Without a policy the listing includes the extended
-                    // reasons (anchor drift) by default. A policy plan is
-                    // the queue the apply pass works on, which never
-                    // includes them.
-                    let plan = match policy {
-                        Some(policy) => {
-                            client
-                                .review_plan(Some(policy), since, limit, threshold)
-                                .await
-                        }
-                        None => client.review_plan_extended(since, limit, threshold).await,
-                    }
-                    .context("review dry-run failed")?;
+                    let plan = client
+                        .review_plan(policy, since, limit, threshold)
+                        .await
+                        .context("review dry-run failed")?;
                     let has_items = !plan.items.is_empty();
                     println!("{}", output::render_review_plan(&plan, json));
                     if has_items && !json {
@@ -1114,7 +1097,7 @@ async fn review_interactive(
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     let plan = client
-        .review_plan_extended(since, limit, threshold)
+        .review_plan(None, since, limit, threshold)
         .await
         .context("review queue fetch failed")?;
     let cwd = std::env::current_dir().context("resolving the current directory")?;

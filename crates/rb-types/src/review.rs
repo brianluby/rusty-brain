@@ -46,12 +46,10 @@ pub const REVIEW_MAX_LIMIT: u32 = 500;
 /// anchor-changed, near-duplicate, low-confidence, stale-never-recalled
 /// (the variant order below is the wire order, not the priority).
 ///
-/// `AnchorChanged` and `DependencyChanged` are EXTENDED reasons: the daemon
-/// returns them only to a client whose review request asks for extended
-/// reasons, because a client that predates a variant cannot decode a
-/// response containing it. Full queue priority: contradiction,
-/// anchor-changed, dependency-changed, near-duplicate, low-confidence,
-/// stale-never-recalled.
+/// `AnchorChanged` and `DependencyChanged` are the evidence reasons: they
+/// point at something specific that changed. A request that names a policy
+/// does not list them. Full queue priority: contradiction, anchor-changed,
+/// dependency-changed, near-duplicate, low-confidence, stale-never-recalled.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewReason {
@@ -127,15 +125,6 @@ impl ReviewReason {
             ReviewReason::AnchorChanged => "anchor_changed",
             ReviewReason::DependencyChanged => "dependency_changed",
         }
-    }
-
-    /// Whether a client must opt in to receive this reason (see the type
-    /// docs).
-    pub fn is_extended(&self) -> bool {
-        matches!(
-            self,
-            ReviewReason::AnchorChanged | ReviewReason::DependencyChanged
-        )
     }
 }
 
@@ -615,20 +604,6 @@ mod tests {
             )],
             dependencies: Vec::new(),
         }
-    }
-
-    #[test]
-    fn the_evidence_reasons_are_the_extended_ones() {
-        for reason in [
-            ReviewReason::Contradiction,
-            ReviewReason::NearDuplicate,
-            ReviewReason::LowConfidence,
-            ReviewReason::StaleNeverRecalled,
-        ] {
-            assert!(!reason.is_extended(), "{reason:?}");
-        }
-        assert!(ReviewReason::AnchorChanged.is_extended());
-        assert!(ReviewReason::DependencyChanged.is_extended());
     }
 
     fn dependency_item(id: &MemoryId) -> ReviewItem {
