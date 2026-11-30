@@ -58,3 +58,26 @@ byte-faithful to what Claude Code emitted.
 `session_crons` have no consumer in the plan and are not mapped onto
 `HookContext`/`HookEvent`. `transcript_path` (every event) and
 `stop_hook_active` (Stop) ARE parsed since W0.7-carryover landed, for W3.1.
+
+## `post_tool_use_mcp_recall.json` is NOT a recorded payload
+
+Every other file here is a verbatim capture. This one is assembled, and is
+kept apart for that reason:
+
+- **Envelope:** the recorded `post_tool_use_write.json` payload (same session
+  id, paths and field set), with `tool_name` and `tool_input` changed to a
+  `mcp__rusty-brain__recall` call.
+- **`tool_response`:** one text block holding the JSON that this repository's
+  MCP `recall` tool returned in a real Claude Code session on 2026-11-30,
+  cut down to two results. That is how the tool's result was presented to the
+  model in that session. Whether Claude Code hands a hook exactly this shape
+  for an MCP tool has not been recorded.
+
+So the test that uses it shows the hook reads this shape, not that this is the
+shape Claude Code sends. The id extraction is written to accept several shapes
+for that reason (a structured object, JSON inside a text block, the rendered
+text listing); `lookup_results_are_read_in_every_shape_a_harness_may_report`
+covers each. To replace this file with a real capture, repeat the recording
+recipe above with the rusty-brain MCP server enabled and a prompt that makes
+the model call `recall`.
+

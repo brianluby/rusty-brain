@@ -35,6 +35,11 @@ const MAX_FAILURES: usize = 50;
 /// bloat the file. Head-kept with no marker — the scratch is internal, never
 /// shown to the model; the folded summary is what carries forward.
 const MAX_ENTRY_CHARS: usize = 500;
+/// Most memories kept in a session's read set. Once full, a new id is not
+/// added; ids already present are still refreshed.
+const MAX_READ_SET: usize = 500;
+/// Most read-set memories a session summary is linked to.
+pub const MAX_READ_LINKS: usize = 50;
 /// Stale-scratch TTL: a scratch file untouched for this long belongs to an
 /// abandoned/crashed session whose SessionEnd never fired; pruned opportunistically.
 const STALE_TTL_SECONDS: u64 = 24 * 60 * 60;
@@ -63,6 +68,27 @@ impl CapturedFact {
                 marker.eq_ignore_ascii_case("correction") || marker.eq_ignore_ascii_case("reversal")
             })
     }
+}
+
+/// How a memory reached the agent during the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadChannel {
+    /// The hooks put it into the agent's context at session start or prompt
+    /// submission.
+    Injected,
+    /// The agent looked it up with a rusty-brain recall, get or context tool.
+    Recalled,
+}
+
+/// One member of the session read set (openspec `session-read-set`): a
+/// memory id, how it surfaced, and when it last did. Never any content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadEntry {
+    pub id: String,
+    pub channel: ReadChannel,
+    /// Position in the session's order of surfacing; higher is more recent.
+    pub at: u64,
 }
 
 /// The fold-once-per-session capture buffer, persisted as JSON.
@@ -99,9 +125,41 @@ pub struct ScratchData {
     pub context_known: bool,
     #[serde(default)]
     pub context_currentness_unknown: bool,
+    /// The memories this session was shown or looked up (openspec
+    /// `session-read-set`): ids and channel only. At session end the summary
+    /// is linked to them with `derived_from`. Dropped with the observations
+    /// when a session end is durably stored; kept through a degraded write
+    /// so the retry links to the same set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_set: Vec<ReadEntry>,
+    /// Next value of [`ReadEntry::at`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_clock: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl ScratchData {
+    /// The read-set memories a summary is linked to: at most
+    /// [`MAX_READ_LINKS`], recalled before injected, and within each the
+    /// most recently surfaced first.
+    pub fn link_targets(&self) -> Vec<String> {
+        let mut entries: Vec<&ReadEntry> = self.read_set.iter().collect();
+        entries.sort_by_key(|entry| {
+            (
+                entry.channel != ReadChannel::Recalled,
+                std::cmp::Reverse(entry.at),
+            )
+        });
+        entries
+            .into_iter()
+            .take(MAX_READ_LINKS)
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
     /// True when nothing worth folding has been recorded (no files, commands,
     /// or failures). A scratch carrying only a `prior_summary_id` is empty.
     pub fn is_empty(&self) -> bool {
@@ -328,6 +386,43 @@ impl Scratch {
             fact.retired = true;
             self.write(&data);
         }
+    }
+
+    /// Add `ids` to the session read set as surfaced through `channel`, in
+    /// ONE read-modify-write round. A memory is held once: surfacing it
+    /// again refreshes its position, and a recalled memory stays recalled
+    /// even if it is later injected. Ids only; nothing about the memory's
+    /// content is written. Best-effort like every scratch write: an
+    /// unwritable scratch loses the record and nothing else.
+    pub fn record_reads(&self, channel: ReadChannel, ids: impl IntoIterator<Item = String>) {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return;
+        }
+        let mut data = self.read();
+        for id in ids {
+            // An id is a UUID; anything else is not a memory id and is not
+            // worth a slot (and keeps arbitrary text out of the file).
+            if id.parse::<rb_types::MemoryId>().is_err() {
+                continue;
+            }
+            let at = data.read_clock;
+            data.read_clock = data.read_clock.saturating_add(1);
+            match data.read_set.iter().position(|entry| entry.id == id) {
+                Some(index) => {
+                    let entry = &mut data.read_set[index];
+                    entry.at = at;
+                    if channel == ReadChannel::Recalled {
+                        entry.channel = ReadChannel::Recalled;
+                    }
+                }
+                None if data.read_set.len() < MAX_READ_SET => {
+                    data.read_set.push(ReadEntry { id, channel, at });
+                }
+                None => {}
+            }
+        }
+        self.write(&data);
     }
 
     /// Preserve capture data while updating the bounded context preparation ledger.
@@ -815,5 +910,139 @@ mod tests {
         assert!(cleared.is_empty());
         assert_eq!(cleared.prior_summary_id.as_deref(), Some("end"));
         assert_eq!(cleared.fold_generation, 3);
+    }
+
+    // --- session read set ------------------------------------------------------
+
+    fn id() -> String {
+        rb_types::MemoryId::new().to_string()
+    }
+
+    #[test]
+    fn a_memory_is_held_once_and_a_recalled_one_stays_recalled() {
+        let (_d, s) = scratch();
+        let (a, b) = (id(), id());
+        s.record_reads(ReadChannel::Injected, [a.clone(), b.clone()]);
+        s.record_reads(ReadChannel::Injected, [a.clone()]);
+        s.record_reads(ReadChannel::Recalled, [b.clone()]);
+        // Injected again later: still recalled, but its position is refreshed.
+        s.record_reads(ReadChannel::Injected, [b.clone()]);
+        let data = s.read();
+        assert_eq!(data.read_set.len(), 2);
+        let entry = |wanted: &str| data.read_set.iter().find(|e| e.id == wanted).unwrap();
+        assert_eq!(entry(&a).channel, ReadChannel::Injected);
+        assert_eq!(entry(&b).channel, ReadChannel::Recalled);
+        assert!(entry(&b).at > entry(&a).at, "b surfaced last");
+        // Not a memory id: not recorded, so no arbitrary text reaches the file.
+        s.record_reads(
+            ReadChannel::Recalled,
+            ["the pool is opened lazily".to_string(), String::new()],
+        );
+        assert_eq!(s.read().read_set.len(), 2);
+        // Nothing to record: no write at all.
+        let (_d2, untouched) = scratch();
+        untouched.record_reads(ReadChannel::Injected, Vec::<String>::new());
+        assert!(!untouched.path.exists());
+    }
+
+    #[test]
+    fn link_targets_put_recalled_first_then_the_most_recent_up_to_the_cap() {
+        let (_d, s) = scratch();
+        let injected: Vec<String> = (0..MAX_READ_LINKS + 10).map(|_| id()).collect();
+        let recalled: Vec<String> = (0..5).map(|_| id()).collect();
+        s.record_reads(ReadChannel::Injected, injected.clone());
+        s.record_reads(ReadChannel::Recalled, recalled.clone());
+        let targets = s.read().link_targets();
+        assert_eq!(targets.len(), MAX_READ_LINKS);
+        // Recalled first, most recent first...
+        let mut expected: Vec<String> = recalled.iter().rev().cloned().collect();
+        // ...then the most recently injected.
+        expected.extend(injected.iter().rev().take(MAX_READ_LINKS - 5).cloned());
+        assert_eq!(targets, expected);
+        assert!(ScratchData::default().link_targets().is_empty());
+    }
+
+    #[test]
+    fn the_read_set_is_bounded() {
+        let (_d, s) = scratch();
+        s.record_reads(ReadChannel::Injected, (0..MAX_READ_SET + 25).map(|_| id()));
+        let data = s.read();
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        // A member already present is still refreshed when the set is full.
+        let first = data.read_set[0].id.clone();
+        s.record_reads(ReadChannel::Recalled, [first.clone()]);
+        let data = s.read();
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        assert_eq!(data.link_targets()[0], first);
+    }
+
+    #[test]
+    fn the_read_set_goes_with_a_settled_session_end_and_stays_through_a_checkpoint() {
+        let (_d, s) = scratch();
+        s.append(Kind::File, "src/lib.rs");
+        s.record_reads(ReadChannel::Injected, [id(), id()]);
+        // A checkpoint keeps the buffer and the read set.
+        assert!(s.settle_fold(0, 1, Some("summary-1"), false));
+        assert_eq!(s.read().read_set.len(), 2);
+        // A session end clears both.
+        assert!(s.settle_fold(1, 2, Some("summary-2"), true));
+        let data = s.read();
+        assert!(data.read_set.is_empty() && data.read_clock == 0);
+        assert_eq!(data.prior_summary_id.as_deref(), Some("summary-2"));
+        // So does folding a session that had nothing to summarize.
+        s.record_reads(ReadChannel::Recalled, [id()]);
+        s.mark_folded(None);
+        assert!(s.read().read_set.is_empty());
+    }
+
+    /// Task 5.5: the documentation shows the scratch's read-set format. The
+    /// example in `docs/AGENTS.md` must be exactly what this code writes.
+    #[test]
+    fn the_documented_read_set_format_is_the_one_on_disk() {
+        let doc = include_str!("../../../docs/AGENTS.md");
+        let marker = "<!-- read-set-example -->";
+        let after = doc
+            .split_once(marker)
+            .expect("docs/AGENTS.md carries the read-set example marker")
+            .1;
+        let example = after
+            .split_once("```json\n")
+            .expect("a json block follows the marker")
+            .1
+            .split_once("\n```")
+            .expect("the json block is closed")
+            .0;
+        // The documented example parses as scratch data...
+        let documented: ScratchData = serde_json::from_str(example).unwrap();
+        assert_eq!(documented.read_set.len(), 2);
+        // ...and writing the same read set produces the same JSON.
+        let (dir, s) = scratch();
+        s.record_reads(
+            ReadChannel::Injected,
+            documented
+                .read_set
+                .iter()
+                .filter(|e| e.channel == ReadChannel::Injected)
+                .map(|e| e.id.clone()),
+        );
+        s.record_reads(
+            ReadChannel::Recalled,
+            documented
+                .read_set
+                .iter()
+                .filter(|e| e.channel == ReadChannel::Recalled)
+                .map(|e| e.id.clone()),
+        );
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("scratch.json")).unwrap(),
+        )
+        .unwrap();
+        let documented_json: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(written["read_set"], documented_json["read_set"]);
+        assert_eq!(written["read_clock"], documented_json["read_clock"]);
+        // Ids, channel and order of surfacing: nothing else is kept.
+        for entry in written["read_set"].as_array().unwrap() {
+            assert_eq!(entry.as_object().unwrap().len(), 3);
+        }
     }
 }

@@ -189,6 +189,16 @@ There is one user on one machine, and the daemon and every client are built from
 - `CONTRACT_VERSION` is bumped to 4 for this change. The new link type and review reasons are enum variants an older peer cannot decode, so the change is recorded as breaking, and a client and daemon from different builds now fail at the handshake with a version message instead of failing later on a reply.
 - The one version skew that can still happen is a long-running client from an older build talking to a rebuilt daemon. It is refused at the handshake; restarting it fixes that.
 
+### D17. Implementation notes for the session read set (2026-11-30)
+
+- The read set is a field of the per-session scratch: memory id, channel (`injected` or `recalled`) and an order-of-surfacing counter. A memory is held once; surfacing it again refreshes its position, and a recalled memory stays recalled if it is later injected. It holds at most 500 members.
+- Injected ids are read from the text the hook actually delivers, not from what it fetched, because rendering is cut to a token budget.
+- Looked-up ids come from the tool result the harness hands the post-tool-use hook. Harnesses differ in that shape, so the reader accepts a structured object, JSON inside a text block and the rendered text listing, and does not descend into a result's `links` or `anchors` (those name other memories). A failed call contributes nothing. A `get` with no recognisable id in its result falls back to the id that was asked for.
+- Linking runs after the summary is stored and before the scratch is settled, from the same scratch snapshot that was folded. It is bounded at two seconds in total. A target the daemon refuses is skipped; a transport failure or timeout stops the run. Either way the fold is settled: the summary is stored, and a missing provenance link is not worth re-folding the session for.
+- A replayed fold links again; existing links are refused as duplicates and skipped.
+- The daemon refuses a `derived_from` link to an archived memory. Other link types to an archived memory are still accepted, as before. This is what makes "an archived member is skipped" true without the hook fetching each member first, and such a link could never lead to a review item anyway, because the retirement predates it.
+- Not verified against a recording: the exact shape Claude Code gives a hook for an MCP tool result. The fixture for it is assembled from a recorded envelope and a real tool result, and says so. Task 5.2 stays open until a real capture replaces it.
+
 ## Risks / Trade-offs
 
 - **Review-queue volume from `anchor_changed`** → hashed anchors exist only on memories captured after this ships, and D3 suppresses unrelated edits. The CLI shows the reason by default, so measure items per week on the dogfood store after it ships and tighten D3 if the volume is high.
