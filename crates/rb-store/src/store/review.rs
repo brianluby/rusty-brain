@@ -39,6 +39,9 @@ pub struct ReviewQueueParams {
     /// When set, only items with a member touched by an oplog row with
     /// `seq > since` qualify (REV-3 `--since`).
     pub since: Option<u64>,
+    /// Include the extended reasons (`anchor_changed`). Off for a client
+    /// that did not ask: it could not decode them.
+    pub extended_reasons: bool,
 }
 
 /// The snooze-exclusion probe, resolved INSIDE each bounded tier query (the
@@ -196,10 +199,47 @@ impl SqliteStore {
                         self.review_member(&hi, now_ts)?,
                     ],
                     similarity: None,
+                    drift: Vec::new(),
                 });
             }
         }
         truncated |= totals.contradictions > items.len() as u64;
+
+        // --- anchor drift (extended reason, priority 2) ----------------------
+        // A live memory whose latest observation of any hashed file anchor
+        // is `changed` or `missing`. It points at specific evidence, so it
+        // ranks directly after contradictions.
+        if params.extended_reasons {
+            let drift_since = match params.since {
+                Some(_) => format!(" AND {}", touched_since_sql("m", 3)),
+                None => String::new(),
+            };
+            let drift_where = format!(
+                "m.namespace = ?1 AND m.archived_at IS NULL AND m.superseded_by IS NULL
+                 AND EXISTS (SELECT 1 FROM anchor_observations ao
+                              WHERE ao.memory_id = m.memory_id AND ao.namespace = ?1
+                                AND ao.status IN ('changed', 'missing')){drift_since}
+                 AND {}",
+                not_snoozed_sql("'anchor_changed:' || m.memory_id", 1, 2)
+            );
+            let (drift_count, drift_ids) = self.single_tier(
+                &drift_where,
+                "m.created_at ASC, m.memory_id ASC",
+                refs.as_slice(),
+                params.limit.saturating_sub(items.len()),
+            )?;
+            totals.anchor_changed = drift_count;
+            for id in &drift_ids {
+                items.push(ReviewItem {
+                    key: review_item_key(ReviewReason::AnchorChanged, std::slice::from_ref(id)),
+                    reason: ReviewReason::AnchorChanged,
+                    members: vec![self.review_member(id, now_ts)?],
+                    similarity: None,
+                    drift: self.drifted_observations(ns, id)?,
+                });
+            }
+            truncated |= drift_count > drift_ids.len() as u64;
+        }
 
         // --- tier 2: near-duplicate pairs ------------------------------------
         // Bounded anchor scan (deterministic oldest-first, the consolidation
@@ -264,6 +304,7 @@ impl SqliteStore {
                             self.review_member(&dup, now_ts)?,
                         ],
                         similarity: Some(similarity),
+                        drift: Vec::new(),
                     });
                 }
                 break; // one pair per anchor per sweep
@@ -305,6 +346,7 @@ impl SqliteStore {
                 reason: ReviewReason::LowConfidence,
                 members: vec![self.review_member(id, now_ts)?],
                 similarity: None,
+                drift: Vec::new(),
             });
         }
         truncated |= low_count > low_ids.len() as u64;
@@ -344,6 +386,7 @@ impl SqliteStore {
                 reason: ReviewReason::StaleNeverRecalled,
                 members: vec![self.review_member(id, now_ts)?],
                 similarity: None,
+                drift: Vec::new(),
             });
         }
         truncated |= stale_count > stale_ids.len() as u64;
@@ -354,6 +397,163 @@ impl SqliteStore {
             policy: None,
             planned: Vec::new(),
             truncated,
+        })
+    }
+
+    /// The latest observations of `id`'s hashed anchors that are `changed`
+    /// or `missing`, in anchor order.
+    fn drifted_observations(
+        &self,
+        ns: &Namespace,
+        id: &MemoryId,
+    ) -> Result<Vec<rb_types::AnchorObservation>> {
+        Ok(self
+            .anchor_observations(ns, id)?
+            .into_iter()
+            .map(|stored| stored.observation)
+            .filter(|observation| observation.status != rb_types::AnchorStatus::Unchanged)
+            .collect())
+    }
+
+    /// Reaffirm a memory whose hashed anchors drifted (openspec
+    /// `anchor-drift`: `keep` on an `anchor_changed` item). ONE writer
+    /// transaction: every drifted anchor must have a fresh observation in
+    /// `fresh`; a `changed` one re-stamps the stored hashes with the
+    /// observed ones, an `unchanged` one (the file went back) leaves them,
+    /// and either way the stored observation becomes `unchanged`. The
+    /// `review_state` row and the `review_resolve` audit row (which carries
+    /// `details`: who reaffirmed, and the hashes replaced) are written in
+    /// the same transaction.
+    ///
+    /// Refused with [`Error::CannotReaffirm`] when a drifted anchor has no
+    /// fresh observation or its file is missing; nothing is written. A
+    /// memory that is no longer drifted is a stale plan.
+    ///
+    /// The stored observation takes the repository `state` the fresh ones
+    /// were taken in, so recall staleness can trust it at that state at
+    /// once. A default `state` (unknown) claims nothing, and the commit rule
+    /// decides until the next verification pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_reaffirm(
+        &self,
+        ns: &Namespace,
+        id: &MemoryId,
+        fresh: &[rb_types::AnchorObservation],
+        state: &rb_types::ObservedRepoState,
+        details: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64> {
+        for observation in fresh {
+            observation.validate()?;
+        }
+        let key = review_item_key(ReviewReason::AnchorChanged, std::slice::from_ref(id));
+        let ns_str = ns.as_db_string();
+        let id_str = id.to_string();
+        immediate_tx(&self.conn, || {
+            let live: Option<bool> = match self.conn.query_row(
+                "SELECT archived_at IS NULL AND superseded_by IS NULL
+                 FROM memories WHERE memory_id = ?1 AND namespace = ?2",
+                rusqlite::params![id_str, ns_str],
+                |r| r.get(0),
+            ) {
+                Ok(live) => Some(live),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(storage_err(e)),
+            };
+            match live {
+                None => return Err(Error::NotFound(id.clone())),
+                Some(false) => {
+                    return Err(Error::StalePlan(format!(
+                        "{id} was archived or superseded; re-run review for a fresh queue"
+                    )))
+                }
+                Some(true) => {}
+            }
+            let drifted: Vec<(i64, String, Option<i64>, Option<i64>)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT a.id, a.path, a.start_line, a.end_line
+                         FROM anchor_observations o
+                         JOIN memory_anchors a ON a.id = o.anchor_id
+                         WHERE o.namespace = ?1 AND o.memory_id = ?2
+                           AND o.status IN ('changed', 'missing')
+                         ORDER BY a.id",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params![ns_str, id_str], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .map_err(storage_err)?;
+                rows.collect::<std::result::Result<_, _>>()
+                    .map_err(storage_err)?
+            };
+            if drifted.is_empty() {
+                return Err(Error::StalePlan(format!(
+                    "{id} has no changed or missing anchor any more; re-run review for a \
+                     fresh queue"
+                )));
+            }
+            let mut restamped = 0u64;
+            for (anchor_id, path, start, end) in &drifted {
+                let anchor_name = match (start, end) {
+                    (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+                    _ => path.clone(),
+                };
+                let observation = fresh.iter().find(|o| {
+                    o.memory_id == *id
+                        && rb_types::normalize_anchor_value(rb_types::AnchorKind::File, &o.path)
+                            == *path
+                        && o.start_line.map(i64::from) == *start
+                        && o.end_line.map(i64::from) == *end
+                });
+                let Some(observation) = observation else {
+                    return Err(Error::CannotReaffirm(format!(
+                        "no fresh observation of {anchor_name}; verify the file and keep \
+                         again, or archive, supersede or re-anchor the memory"
+                    )));
+                };
+                let Some(current_hash) = observation.current_hash.as_deref() else {
+                    return Err(Error::CannotReaffirm(format!(
+                        "{anchor_name} is missing; archive, supersede or re-anchor the \
+                         memory instead"
+                    )));
+                };
+                if observation.status == rb_types::AnchorStatus::Changed {
+                    self.conn
+                        .execute(
+                            "UPDATE memory_anchors SET file_hash = ?1, range_hash = ?2
+                             WHERE id = ?3",
+                            rusqlite::params![
+                                current_hash,
+                                observation.current_range_hash.as_deref(),
+                                anchor_id
+                            ],
+                        )
+                        .map_err(storage_err)?;
+                    restamped += 1;
+                }
+                self.conn
+                    .execute(
+                        "UPDATE anchor_observations
+                         SET status = 'unchanged', current_hash = ?1, current_range_hash = ?2,
+                             head_commit = ?3, worktree_clean = ?4, observed_at = ?5
+                         WHERE anchor_id = ?6",
+                        rusqlite::params![
+                            current_hash,
+                            observation.current_range_hash.as_deref(),
+                            state.head_commit.as_deref(),
+                            state.worktree_clean,
+                            now.timestamp(),
+                            anchor_id
+                        ],
+                    )
+                    .map_err(storage_err)?;
+            }
+            self.upsert_review_state(ns, &key, now.timestamp(), None)?;
+            self.append_review_oplog(ns, "review_resolve", details, now)?;
+            Ok(restamped)
         })
     }
 
@@ -809,6 +1009,7 @@ mod review_tests {
             threshold: 0.95,
             limit: 50,
             since: None,
+            extended_reasons: false,
         }
     }
 
@@ -1937,5 +2138,368 @@ mod review_tests {
             "the link touched a side after the cursor: {:?}",
             plan.items
         );
+    }
+
+    // --- anchor drift (extended reason) ---------------------------------------
+
+    fn hash(c: char) -> String {
+        c.to_string().repeat(64)
+    }
+
+    fn hashed(path: &str, h: char) -> rb_types::MemoryAnchor {
+        let mut anchor = rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, path).unwrap();
+        anchor.file_hash = Some(hash(h));
+        anchor
+    }
+
+    fn known_state() -> rb_types::ObservedRepoState {
+        rb_types::ObservedRepoState {
+            head_commit: Some("reaffirmed-at".to_string()),
+            worktree_clean: true,
+        }
+    }
+
+    fn extended() -> ReviewQueueParams {
+        ReviewQueueParams {
+            extended_reasons: true,
+            ..params()
+        }
+    }
+
+    /// Record one observation of `anchor` on `id` (current hash `h`, absent
+    /// for `missing`) at a clean `head`.
+    fn observe(
+        store: &SqliteStore,
+        id: &MemoryId,
+        anchor: &rb_types::MemoryAnchor,
+        status: rb_types::AnchorStatus,
+        h: Option<char>,
+    ) -> rb_types::AnchorObservation {
+        let observation =
+            rb_types::AnchorObservation::of(id.clone(), anchor, status, h.map(hash), None);
+        let recorded = store
+            .record_anchor_observations(
+                &ns(),
+                std::slice::from_ref(&observation),
+                &rb_types::ObservedRepoState {
+                    head_commit: Some("head".to_string()),
+                    worktree_clean: true,
+                },
+                1_800_000_000,
+            )
+            .unwrap();
+        assert_eq!(recorded, 1);
+        observation
+    }
+
+    fn stored_hash(store: &SqliteStore, id: &MemoryId, path: &str) -> Option<String> {
+        store
+            .get_memory(id)
+            .unwrap()
+            .unwrap()
+            .anchors
+            .into_iter()
+            .find(|a| a.value == path)
+            .and_then(|a| a.file_hash)
+    }
+
+    #[test]
+    fn a_changed_anchor_is_an_item_only_for_extended_requests() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let db = hashed("src/db.rs", 'a');
+        let api = hashed("src/api.rs", 'b');
+        let drifted = insert(&store, &ns(), "about the db layer", |m| {
+            m.anchors = vec![db.clone(), api.clone()];
+        });
+        let steady = insert(&store, &ns(), "about the api layer", |m| {
+            m.anchors = vec![api.clone()];
+        });
+        observe(&store, &drifted, &db, AnchorStatus::Changed, Some('c'));
+        observe(&store, &drifted, &api, AnchorStatus::Unchanged, Some('b'));
+        observe(&store, &steady, &api, AnchorStatus::Unchanged, Some('b'));
+        // A contradiction pair, to pin the priority order.
+        let x = insert(&store, &ns(), "x says yes", |_| {});
+        let y = insert(&store, &ns(), "y says no", |_| {});
+        contradict(&store, &x, &y);
+
+        // A client that did not ask sees the queue it always saw.
+        let legacy = queue(&store, &params());
+        assert!(legacy
+            .items
+            .iter()
+            .all(|item| item.reason != ReviewReason::AnchorChanged));
+        assert_eq!(legacy.totals.anchor_changed, 0);
+
+        let plan = queue(&store, &extended());
+        assert_eq!(plan.totals.anchor_changed, 1);
+        assert_eq!(plan.items[0].reason, ReviewReason::Contradiction);
+        let item = &plan.items[1];
+        assert_eq!(item.reason, ReviewReason::AnchorChanged);
+        assert_eq!(
+            item.key,
+            review_item_key(ReviewReason::AnchorChanged, std::slice::from_ref(&drifted))
+        );
+        assert_eq!(item.members.len(), 1);
+        assert_eq!(item.members[0].id, drifted);
+        // The item names the drifted anchor and what was observed, and only it.
+        assert_eq!(item.drift.len(), 1);
+        assert_eq!(item.drift[0].path, "src/db.rs");
+        assert_eq!(item.drift[0].status, AnchorStatus::Changed);
+        assert_eq!(item.drift[0].current_hash, Some(hash('c')));
+        // Everything else in the queue is exactly the legacy queue.
+        let rest: Vec<_> = plan
+            .items
+            .iter()
+            .filter(|item| item.reason != ReviewReason::AnchorChanged)
+            .cloned()
+            .collect();
+        assert_eq!(rest, legacy.items);
+    }
+
+    #[test]
+    fn missing_anchors_archived_memories_and_snoozes_shape_the_drift_tier() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let gone = hashed("src/gone.rs", 'a');
+        let missing = insert(&store, &ns(), "about a deleted file", |m| {
+            m.anchors = vec![gone.clone()];
+        });
+        let archived = insert(&store, &ns(), "archived and drifted", |m| {
+            m.anchors = vec![gone.clone()];
+        });
+        observe(&store, &missing, &gone, AnchorStatus::Missing, None);
+        observe(&store, &archived, &gone, AnchorStatus::Changed, Some('c'));
+        store.archive_memory(&archived).unwrap();
+
+        let plan = queue(&store, &extended());
+        let drift: Vec<_> = plan
+            .items
+            .iter()
+            .filter(|item| item.reason == ReviewReason::AnchorChanged)
+            .collect();
+        assert_eq!(drift.len(), 1, "an archived memory is not reviewed");
+        assert_eq!(drift[0].members[0].id, missing);
+        assert_eq!(drift[0].drift[0].status, AnchorStatus::Missing);
+
+        store
+            .snooze_review_item(&ns(), &drift[0].key, 7, "{}", chrono::Utc::now())
+            .unwrap();
+        let snoozed = queue(&store, &extended());
+        assert_eq!(snoozed.totals.anchor_changed, 0);
+        assert_eq!(snoozed.totals.snoozed, 1);
+    }
+
+    #[test]
+    fn reaffirm_restamps_the_hash_and_a_later_change_flags_again() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let db = hashed("src/db.rs", 'a');
+        let id = insert(&store, &ns(), "about the db layer", |m| {
+            m.anchors = vec![db.clone()];
+        });
+        observe(&store, &id, &db, AnchorStatus::Changed, Some('c'));
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+
+        // The reviewer looks again: the file is now at hash `d`.
+        let fresh = rb_types::AnchorObservation::of(
+            id.clone(),
+            &db,
+            AnchorStatus::Changed,
+            Some(hash('d')),
+            None,
+        );
+        let now = chrono::Utc::now();
+        let restamped = store
+            .review_reaffirm(
+                &ns(),
+                &id,
+                &[fresh],
+                &known_state(),
+                r#"{"reaffirmed_by":"me"}"#,
+                now,
+            )
+            .unwrap();
+        assert_eq!(restamped, 1);
+        assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('d')));
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+
+        // The latest observation is now `unchanged`, at the state the
+        // reviewer's client saw, so recall can trust it there at once.
+        let observations = store.anchor_observations(&ns(), &id).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].observation.status, AnchorStatus::Unchanged);
+        assert_eq!(observations[0].observation.current_hash, Some(hash('d')));
+        assert_eq!(observations[0].state, known_state());
+
+        // Who and when: the audit row and the review state, same transaction.
+        let (details, at): (String, i64) = store
+            .conn
+            .query_row(
+                "SELECT details, at FROM memory_oplog WHERE op = 'review_resolve'
+                 ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(details, r#"{"reaffirmed_by":"me"}"#);
+        assert_eq!(at, now.timestamp());
+        let reviewed_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT reviewed_at FROM review_state WHERE item_key = ?1",
+                [review_item_key(
+                    ReviewReason::AnchorChanged,
+                    std::slice::from_ref(&id),
+                )],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reviewed_at, now.timestamp());
+
+        // The file changes again and a client reports it: flagged again.
+        let mut restamped_anchor = db.clone();
+        restamped_anchor.file_hash = Some(hash('d'));
+        observe(
+            &store,
+            &id,
+            &restamped_anchor,
+            AnchorStatus::Changed,
+            Some('e'),
+        );
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+    }
+
+    #[test]
+    fn reaffirm_is_refused_without_a_fresh_observation_or_on_a_missing_file() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let db = hashed("src/db.rs", 'a');
+        let gone = hashed("src/gone.rs", 'b');
+        let id = insert(&store, &ns(), "about two files", |m| {
+            m.anchors = vec![db.clone(), gone.clone()];
+        });
+        observe(&store, &id, &db, AnchorStatus::Changed, Some('c'));
+        observe(&store, &id, &gone, AnchorStatus::Missing, None);
+        let before = store.anchor_observations(&ns(), &id).unwrap();
+        let oplog_rows = |store: &SqliteStore| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM memory_oplog", [], |r| r.get(0))
+                .unwrap()
+        };
+        let rows_before = oplog_rows(&store);
+        let fresh_db = rb_types::AnchorObservation::of(
+            id.clone(),
+            &db,
+            AnchorStatus::Changed,
+            Some(hash('d')),
+            None,
+        );
+        let fresh_gone =
+            rb_types::AnchorObservation::of(id.clone(), &gone, AnchorStatus::Missing, None, None);
+
+        // No observation at all, one of two, and a missing file: all refused.
+        for (fresh, names) in [
+            (vec![], "src/db.rs"),
+            (vec![fresh_db.clone()], "src/gone.rs"),
+            (vec![fresh_db.clone(), fresh_gone], "src/gone.rs"),
+        ] {
+            let err = store
+                .review_reaffirm(
+                    &ns(),
+                    &id,
+                    &fresh,
+                    &Default::default(),
+                    "{}",
+                    chrono::Utc::now(),
+                )
+                .unwrap_err();
+            let Error::CannotReaffirm(message) = &err else {
+                panic!("expected CannotReaffirm, got {err:?}");
+            };
+            assert!(message.contains(names), "{message}");
+            for action in ["archive", "supersede", "re-anchor"] {
+                assert!(message.contains(action), "names {action}: {message}");
+            }
+        }
+        // Nothing moved: hashes, observations, audit trail, queue.
+        assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
+        assert_eq!(store.anchor_observations(&ns(), &id).unwrap(), before);
+        assert_eq!(oplog_rows(&store), rows_before);
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+
+        // Once the missing file is back, both anchors can be reaffirmed.
+        let back = rb_types::AnchorObservation::of(
+            id.clone(),
+            &gone,
+            AnchorStatus::Unchanged,
+            Some(hash('b')),
+            None,
+        );
+        let restamped = store
+            .review_reaffirm(
+                &ns(),
+                &id,
+                &[fresh_db, back],
+                &Default::default(),
+                "{}",
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(restamped, 1, "only the changed anchor needs a new hash");
+        // No state was supplied, so the stored observations claim none.
+        for stored in store.anchor_observations(&ns(), &id).unwrap() {
+            assert_eq!(stored.state, rb_types::ObservedRepoState::default());
+        }
+        assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('d')));
+        assert_eq!(stored_hash(&store, &id, "src/gone.rs"), Some(hash('b')));
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+    }
+
+    #[test]
+    fn reaffirm_rejects_a_memory_that_is_gone_foreign_or_no_longer_drifted() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let db = hashed("src/db.rs", 'a');
+        let id = insert(&store, &ns(), "steady", |m| m.anchors = vec![db.clone()]);
+        observe(&store, &id, &db, AnchorStatus::Unchanged, Some('a'));
+        let fresh = rb_types::AnchorObservation::of(
+            id.clone(),
+            &db,
+            AnchorStatus::Changed,
+            Some(hash('d')),
+            None,
+        );
+        let now = chrono::Utc::now();
+        assert!(matches!(
+            store.review_reaffirm(
+                &ns(),
+                &id,
+                std::slice::from_ref(&fresh),
+                &Default::default(),
+                "{}",
+                now
+            ),
+            Err(Error::StalePlan(_))
+        ));
+        let elsewhere = Namespace::Project("elsewhere".into());
+        assert!(matches!(
+            store.review_reaffirm(
+                &elsewhere,
+                &id,
+                std::slice::from_ref(&fresh),
+                &Default::default(),
+                "{}",
+                now
+            ),
+            Err(Error::NotFound(_))
+        ));
+        store.archive_memory(&id).unwrap();
+        assert!(matches!(
+            store.review_reaffirm(&ns(), &id, &[fresh], &Default::default(), "{}", now),
+            Err(Error::StalePlan(_))
+        ));
+        assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
     }
 }

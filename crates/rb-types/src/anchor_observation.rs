@@ -205,6 +205,14 @@ pub struct ObservedRepoState {
     pub worktree_clean: bool,
 }
 
+/// A stored observation together with the repository state it was taken in.
+/// Recall staleness reads these; see [`crate::staleness_reason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedObservation {
+    pub observation: AnchorObservation,
+    pub state: ObservedRepoState,
+}
+
 /// A hashed file anchor and the memory it belongs to, as handed to a
 /// verifying client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

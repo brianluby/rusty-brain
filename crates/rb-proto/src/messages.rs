@@ -384,6 +384,13 @@ pub enum Request {
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         threshold: Option<f32>,
+        /// Ask for the extended review reasons (`anchor_changed`). Off by
+        /// default and absent from the wire when off: a client that
+        /// predates those reasons could not decode a reply containing one.
+        /// Ignored when a `policy` is named, so a policy pass plans and
+        /// applies over exactly the queue it always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extended_reasons: bool,
     },
     /// Apply ONE review resolution (REV-2 interactive mode): keep / merge /
     /// archive / demote / snooze on the item identified by `reason` + member
@@ -1266,6 +1273,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     channel_scores: None,
                     stale: false,
+                    stale_reason: None,
                 }],
                 degraded: false,
                 abstained: None,
@@ -2117,7 +2125,9 @@ mod tests {
                 since,
                 limit,
                 threshold,
+                extended_reasons,
             } => {
+                assert!(!extended_reasons, "extended reasons are opt-in");
                 assert!(dry_run, "absent dry_run must decode to a preview");
                 assert!(policy.is_none());
                 assert!(since.is_none() && limit.is_none() && threshold.is_none());
@@ -2129,6 +2139,7 @@ mod tests {
             policy: None,
             dry_run: true,
             since: None,
+            extended_reasons: false,
             limit: None,
             threshold: None,
         })
@@ -2142,6 +2153,7 @@ mod tests {
             policy: Some(rb_types::ReviewPolicy::AutoMergeDups),
             dry_run: false,
             since: Some(42),
+            extended_reasons: false,
             limit: Some(10),
             threshold: Some(0.97),
         };
@@ -2157,6 +2169,7 @@ mod tests {
                 since,
                 limit,
                 threshold,
+                ..
             } => {
                 assert_eq!(policy, Some(rb_types::ReviewPolicy::AutoMergeDups));
                 assert!(!dry_run);

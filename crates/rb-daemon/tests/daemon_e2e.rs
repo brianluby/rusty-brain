@@ -2708,6 +2708,220 @@ async fn cli_client(socket: &std::path::Path, ns: &Namespace) -> rb_types::Resul
     .await
 }
 
+/// openspec `anchor-drift` tasks 3.2 and 3.3 over the wire: a drifted anchor
+/// reaches the review queue of a client that asks for extended reasons and
+/// of no other, batch policies leave it alone, and `keep` reaffirms it only
+/// with a fresh observation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
+    use rb_types::{AnchorObservation, AnchorStatus, ReviewAction, ReviewReason};
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("review-drift".to_string());
+    let mut client = cli_client(&daemon.socket, &ns).await.unwrap();
+
+    let captured = rb_types::content_hash(b"fn open() {}\n");
+    let edited = rb_types::content_hash(b"fn open() { pool() }\n");
+    let mut anchor = rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, "src/db.rs").unwrap();
+    anchor.file_hash = Some(captured.clone());
+    let id = client
+        .remember_anchored(
+            "the pool is opened lazily in db.rs".to_string(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            Some(0.2), // also low-confidence, so a demote policy has it in scope
+            vec![anchor.clone()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    // A near-duplicate pair gives the merge policy something to do.
+    let dup_a = store_plain(&mut client, "release trains depart every Tuesday", 1.0).await;
+    let dup_b = store_plain(&mut client, "release trains depart every Tuesday", 1.0).await;
+
+    let changed = AnchorObservation::of(
+        id.clone(),
+        &anchor,
+        AnchorStatus::Changed,
+        Some(edited.clone()),
+        None,
+    );
+    let recorded = client
+        .report_anchor_observations(vec![changed.clone()], Default::default())
+        .await
+        .unwrap();
+    assert_eq!(recorded, 1);
+
+    let drift_items = |plan: &rb_types::ReviewPlan| -> Vec<rb_types::ReviewItem> {
+        plan.items
+            .iter()
+            .filter(|item| item.reason == ReviewReason::AnchorChanged)
+            .cloned()
+            .collect()
+    };
+
+    // A client that does not ask gets no new reason and no new key.
+    let legacy = client.review_plan(None, None, None, None).await.unwrap();
+    assert!(drift_items(&legacy).is_empty());
+    let legacy_json = serde_json::to_string(&legacy).unwrap();
+    assert!(!legacy_json.contains("anchor_changed"), "{legacy_json}");
+    assert!(!legacy_json.contains("drift"), "{legacy_json}");
+
+    // A client that asks sees the item, naming the anchor and its observation.
+    let plan = client.review_plan_extended(None, None, None).await.unwrap();
+    let before = drift_items(&plan);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].members[0].id, id);
+    assert_eq!(before[0].drift, vec![changed.clone()]);
+    assert_eq!(plan.totals.anchor_changed, 1);
+    assert_eq!(
+        plan.items[0].reason,
+        ReviewReason::AnchorChanged,
+        "drift outranks near-duplicates and low confidence: {plan:?}"
+    );
+
+    // Naming a policy selects the legacy queue even when the request asks
+    // for extended reasons: the preview lists what the pass will consider.
+    let preview = client
+        .request(rb_proto::Request::Review {
+            policy: Some(rb_types::ReviewPolicy::AutoMergeDups),
+            dry_run: true,
+            since: None,
+            limit: Some(1),
+            threshold: None,
+            extended_reasons: true,
+        })
+        .await
+        .unwrap();
+    let rb_proto::Response::ReviewPlanned { plan: preview } = preview else {
+        panic!("expected a review plan, got {preview:?}");
+    };
+    assert!(drift_items(&preview).is_empty());
+    assert_eq!(preview.totals.anchor_changed, 0);
+    assert_eq!(
+        preview.planned.len(),
+        1,
+        "with room for one item, it is the pair the policy can merge: {preview:?}"
+    );
+
+    // Batch policies run and leave the drift item exactly as it was. The
+    // one-item limit is not used up by the drift item.
+    let merged = client
+        .review_apply(rb_types::ReviewPolicy::AutoMergeDups, None, Some(1), None)
+        .await
+        .unwrap();
+    assert_eq!(merged.merged, 1, "{merged:?}");
+    for dup in [&dup_a, &dup_b] {
+        assert!(
+            client
+                .get(dup.clone())
+                .await
+                .unwrap()
+                .is_none_or(|m| m.archived_at.is_some()),
+            "the pair was merged away"
+        );
+    }
+    let demoted = client
+        .review_apply(
+            rb_types::ReviewPolicy::DemoteLowConfidence,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(demoted.demoted, 1, "the low-confidence item is in scope");
+    let after_policies = client.review_plan_extended(None, None, None).await.unwrap();
+    let after = drift_items(&after_policies);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].key, before[0].key);
+    assert_eq!(after[0].drift, before[0].drift);
+    let stored = client.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.anchors[0].file_hash, Some(captured.clone()));
+
+    // A bare keep is refused and changes nothing.
+    let err = client
+        .resolve_review_item(
+            ReviewReason::AnchorChanged,
+            vec![id.clone()],
+            ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::CannotReaffirm(_)), "{err:?}");
+    // So is a keep on a file that is missing.
+    let missing = AnchorObservation::of(id.clone(), &anchor, AnchorStatus::Missing, None, None);
+    let err = client
+        .resolve_review_item(
+            ReviewReason::AnchorChanged,
+            vec![id.clone()],
+            ReviewAction::Keep {
+                bump: false,
+                observations: vec![missing],
+                state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    let Error::CannotReaffirm(message) = &err else {
+        panic!("expected cannot_reaffirm, got {err:?}");
+    };
+    for action in ["archive", "supersede", "re-anchor"] {
+        assert!(message.contains(action), "{message}");
+    }
+    let still = client.review_plan_extended(None, None, None).await.unwrap();
+    assert_eq!(drift_items(&still).len(), 1, "the item stays in the queue");
+    let stored = client.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.anchors[0].file_hash, Some(captured.clone()));
+
+    // Keep with a fresh observation re-stamps the hash and clears the item.
+    let resolution = client
+        .resolve_review_item(
+            ReviewReason::AnchorChanged,
+            vec![id.clone()],
+            ReviewAction::Keep {
+                bump: false,
+                observations: vec![changed],
+                state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolution.action, "keep");
+    let stored = client.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.anchors[0].file_hash, Some(edited.clone()));
+    let cleared = client.review_plan_extended(None, None, None).await.unwrap();
+    assert!(drift_items(&cleared).is_empty());
+
+    // The file changes again and a client reports it: flagged again.
+    let again = AnchorObservation::of(
+        id.clone(),
+        &stored.anchors[0],
+        AnchorStatus::Changed,
+        Some(rb_types::content_hash(b"fn open() { other() }\n")),
+        None,
+    );
+    client
+        .report_anchor_observations(vec![again], Default::default())
+        .await
+        .unwrap();
+    let reflagged = client.review_plan_extended(None, None, None).await.unwrap();
+    assert_eq!(drift_items(&reflagged).len(), 1);
+
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_queue_surfaces_seeded_items_in_priority_order() {
     // PRD acceptance 1: `review` surfaces a seeded contradiction and a
@@ -2912,7 +3126,11 @@ async fn review_resolve_actions_apply_atomically_over_the_wire() {
         .resolve_review_item(
             rb_types::ReviewReason::Contradiction,
             vec![con_a.clone(), con_b.clone()],
-            rb_types::ReviewAction::Keep { bump: true },
+            rb_types::ReviewAction::Keep {
+                bump: true,
+                observations: Vec::new(),
+                state: None,
+            },
             None,
         )
         .await
@@ -3327,7 +3545,11 @@ async fn resolve_revalidates_the_planned_relationship() {
         .resolve_review_item(
             rb_types::ReviewReason::Contradiction,
             vec![c1.clone(), c2.clone()],
-            rb_types::ReviewAction::Keep { bump: true },
+            rb_types::ReviewAction::Keep {
+                bump: true,
+                observations: Vec::new(),
+                state: None,
+            },
             None,
         )
         .await
@@ -3512,6 +3734,151 @@ mod live_repository_state {
         // A fatal probe must not reuse prior state or treat every nonzero exit as dirty.
         std::fs::write(repo.path().join(".git/index"), "invalid git index\n").unwrap();
         assert_projection(&mut client, &id, None, false).await;
+        drop(client);
+        daemon.stop().await;
+    }
+
+    /// openspec `anchor-drift` task 3.1: verified file content decides
+    /// staleness when it was observed at the current state, and the commit
+    /// rule decides otherwise.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn verified_anchors_decide_staleness_at_the_current_state() {
+        use rb_types::{AnchorObservation, AnchorStatus, ObservedRepoState, StaleReason};
+        let daemon = RunningDaemon::start(2).await;
+        let (repo, head) = committed_repository();
+        let mut client = Client::connect_with_identity(
+            &daemon.socket,
+            Namespace::Project("verified-anchor-staleness".to_string()),
+            Some(ClientIdentity {
+                source: Some("mcp".to_string()),
+                cwd: Some(repo.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let original = rb_types::content_hash(b"original\n");
+        let mut file = MemoryAnchor::new(AnchorKind::File, "tracked.txt").unwrap();
+        file.file_hash = Some(original.clone());
+        let id = client
+            .remember_anchored(
+                DECISION.to_string(),
+                None,
+                MemoryType::ArchitectureDecision,
+                9,
+                vec![],
+                vec![],
+                vec![],
+                Some(1.0),
+                vec![
+                    MemoryAnchor::new(AnchorKind::Commit, &head).unwrap(),
+                    file.clone(),
+                ],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reason = async |client: &mut Client| {
+            let results = client
+                .recall(DECISION.to_string(), None, vec![], 10)
+                .await
+                .unwrap();
+            let hit = results.iter().find(|r| r.memory.id == id).unwrap();
+            assert_eq!(hit.stale, hit.stale_reason.is_some());
+            let context = client.context().await.unwrap();
+            let entry = context.stable.iter().find(|e| e.id == id).unwrap();
+            assert_eq!(entry.stale, hit.stale, "context and recall agree");
+            hit.stale_reason
+        };
+        let report = async |client: &mut Client, status: AnchorStatus, at: &str| {
+            let current = match status {
+                AnchorStatus::Unchanged => Some(original.clone()),
+                AnchorStatus::Changed => Some(rb_types::content_hash(b"edited\n")),
+                AnchorStatus::Missing => None,
+            };
+            let observation = AnchorObservation::of(id.clone(), &file, status, current, None);
+            let recorded = client
+                .report_anchor_observations(
+                    vec![observation],
+                    ObservedRepoState {
+                        head_commit: Some(at.to_string()),
+                        worktree_clean: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(recorded, 1);
+        };
+
+        // An unrelated commit moves HEAD past the commit anchor.
+        git(repo.path(), &["commit", "--allow-empty", "-m", "unrelated"]);
+        let moved = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            reason(&mut client).await,
+            Some(StaleReason::RepoStateChanged),
+            "no observation yet: the commit rule decides"
+        );
+
+        // Observed unchanged at the new HEAD: not stale despite the commit.
+        report(&mut client, AnchorStatus::Unchanged, &moved).await;
+        assert_eq!(reason(&mut client).await, None);
+
+        // Observed changed at the current HEAD: stale, and it says why.
+        report(&mut client, AnchorStatus::Changed, &moved).await;
+        assert_eq!(reason(&mut client).await, Some(StaleReason::AnchorChanged));
+        report(&mut client, AnchorStatus::Missing, &moved).await;
+        assert_eq!(reason(&mut client).await, Some(StaleReason::AnchorChanged));
+
+        // Reaffirming without a repository state clears the drift but claims
+        // nothing about this state, so the commit rule decides again.
+        let keep = async |client: &mut Client, state: Option<ObservedRepoState>| {
+            let edited = rb_types::content_hash(b"edited\n");
+            let fresh =
+                AnchorObservation::of(id.clone(), &file, AnchorStatus::Changed, Some(edited), None);
+            client
+                .resolve_review_item(
+                    rb_types::ReviewReason::AnchorChanged,
+                    vec![id.clone()],
+                    rb_types::ReviewAction::Keep {
+                        bump: false,
+                        observations: vec![fresh],
+                        state,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        };
+        report(&mut client, AnchorStatus::Changed, &moved).await;
+        keep(&mut client, None).await;
+        assert_eq!(
+            reason(&mut client).await,
+            Some(StaleReason::RepoStateChanged)
+        );
+        // Reaffirming with the state the files were read in counts at once:
+        // no verification pass is needed before recall trusts the memory.
+        report(&mut client, AnchorStatus::Changed, &moved).await;
+        keep(
+            &mut client,
+            Some(ObservedRepoState {
+                head_commit: Some(moved.clone()),
+                worktree_clean: true,
+            }),
+        )
+        .await;
+        assert_eq!(reason(&mut client).await, None);
+
+        // An observation from an earlier HEAD proves nothing about this one.
+        report(&mut client, AnchorStatus::Unchanged, &head).await;
+        assert_eq!(
+            reason(&mut client).await,
+            Some(StaleReason::RepoStateChanged)
+        );
+
+        // Back at the anchored commit the old observation matches again.
+        git(repo.path(), &["checkout", "--detach", &head]);
+        assert_eq!(reason(&mut client).await, None);
         drop(client);
         daemon.stop().await;
     }

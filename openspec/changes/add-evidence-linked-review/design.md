@@ -141,6 +141,17 @@ Two verification paths, decided 2026-11-28:
   - The background pass is launched only when the hook reached a daemon that advertises anchor-hash support, so the pass is never what starts a daemon.
   - The hard purge now deletes a memory's anchors and observations first. Before this change it deleted the memory row while anchor rows still referenced it.
 
+### D14. Implementation notes for drift staleness and review (2026-11-29)
+
+- Recall and `context` share one rule (`rb_types::staleness_reason`). The observations decide only when every hashed anchor of the memory has one taken at the current HEAD with a clean worktree, and the worktree is still clean now. Recall results carry the reason (`anchor_changed` or `repo_state_changed`) in an optional field.
+- The extended-reasons flag is ignored when the review request names a policy. A policy pass plans and applies over the queue it always did, so drift items cannot take its queue slots, and the preview and the apply pass still see the same items.
+- A reaffirm (`keep` with observations) re-stamps a hash only for an anchor freshly observed `changed`. An anchor freshly observed `unchanged` (the file went back) keeps its hashes. Either way the stored observation becomes `unchanged`.
+- `keep` also carries the repository state the files were read in (decided 2026-11-29), and the reaffirmed observation is stored at that state, so recall trusts the memory at once. Without it the anchor would wait for the next verification pass, at the back of the longest-unverified-first work list. The CLI sends a state only when it was the same before and after reading the files. A `keep` without a state claims none and the commit rule decides until the next pass.
+- The reviewer and the replaced observations are recorded in the `review_resolve` audit row, written in the same transaction as the re-stamp.
+- `keep` is refused with the new error kind `cannot_reaffirm`. The interactive CLI computes the fresh observations itself and stops earlier, with the same guidance, when a file is missing or unreadable.
+- Found while verifying task 2.8: the session-start hook launched the background pass with the namespace in its stored form (`project:name`), which the CLI reads as a project literally named `project:name`, so the pass verified an empty namespace. The launcher now passes the bare project name and does nothing for a non-project namespace.
+- Skipping the global namespace in the background pass is deliberate (decided 2026-11-29): outside a repository anchor paths are relative to the capture directory, the global namespace is shared by every such directory, and a pass from one would report the others' files as missing. What a fix needs is written up in `docs/follow-ups/2026-11-29-global-namespace-anchor-verification.md`.
+
 ## Risks / Trade-offs
 
 - **Review-queue volume from `anchor_changed`** → hashed anchors exist only on memories captured after this ships, and D3 suppresses unrelated edits. The CLI shows the reason by default, so measure items per week on the dogfood store after it ships and tighten D3 if the volume is high.

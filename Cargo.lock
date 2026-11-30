@@ -3091,6 +3091,7 @@ dependencies = [
  "chrono",
  "clap",
  "predicates",
+ "rb-agents",
  "rb-config",
  "rb-daemon",
  "rb-embed",

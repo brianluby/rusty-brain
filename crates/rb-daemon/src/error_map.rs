@@ -25,6 +25,7 @@ pub(crate) fn error_to_response(err: Error) -> Response {
         // Client-safe: tells a retrying caller its request id is taken by a
         // write with different arguments; carries only the id it sent.
         Error::RequestIdReused { .. } => ("request_id_reused", err.to_string()),
+        Error::CannotReaffirm(_) => ("cannot_reaffirm", err.to_string()),
 
         // Internal: log the real detail, send a generic message to the client.
         Error::Storage(_) => {

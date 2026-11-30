@@ -884,6 +884,16 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // shell out to git; never per-result.
         let repo_snapshot = self.current_repo_snapshot().await;
         let repo_snapshot = repo_snapshot.as_ref();
+        // Verified file content decides staleness where it exists (openspec
+        // `anchor-drift`). Fail open: without the observations the commit
+        // rule decides, exactly as before they existed.
+        let observations = match self.observations_for(notes.values(), repo_snapshot).await {
+            Ok(observations) => observations,
+            Err(e) => {
+                tracing::warn!("anchor observations unavailable for recall staleness: {e}");
+                Default::default()
+            }
+        };
         for (id, score) in ranked {
             let Some(note) = notes.get(&id) else {
                 continue;
@@ -911,7 +921,12 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             // whose evidence no longer matches HEAD/worktree reports STALE
             // on the result — never silently injected as current. With no
             // provider (direct engine callers) staleness stays `false`.
-            let stale = rb_types::evaluate_staleness(&note.anchors, repo_snapshot);
+            let stale_reason = rb_types::staleness_reason(
+                &note.anchors,
+                observations.get(&id).map_or(&[], Vec::as_slice),
+                repo_snapshot,
+            );
+            let stale = stale_reason.is_some();
             let (keyword_rank, vector_distance, graph_hops) =
                 channel_map.get(&id).copied().unwrap_or_default();
             results.push(rb_types::SearchResult {
@@ -936,6 +951,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                     }
                 }),
                 stale,
+                stale_reason,
             });
             if results.len() == limit {
                 break;
@@ -1374,6 +1390,30 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .flatten()
     }
 
+    /// Stored anchor observations for those of `notes` that carry a hashed
+    /// file anchor. Skipped (empty) when the repository state cannot make an
+    /// observation trustworthy anyway: unresolved HEAD or a dirty worktree.
+    async fn observations_for<'a>(
+        &self,
+        notes: impl Iterator<Item = &'a MemoryNote>,
+        snapshot: Option<&rb_types::RepoSnapshot>,
+    ) -> rb_types::Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>
+    {
+        if !snapshot.is_some_and(|s| s.head.is_some() && s.clean_worktree) {
+            return Ok(Default::default());
+        }
+        let ids: Vec<MemoryId> = notes
+            .filter(|note| note.anchors.iter().any(rb_types::MemoryAnchor::is_hashed))
+            .map(|note| note.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        self.backend
+            .anchor_observations(self.namespace.clone(), ids)
+            .await
+    }
+
     /// Current eligible decisions, constraints and preferences, never activity.
     /// Validate both generation and repository state around every constituent
     /// read; an observed fingerprint after a read alone is not consistency.
@@ -1411,6 +1451,9 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 memory.contested = contested.contains(&memory.id);
             }
             let repo_after = self.current_repo_snapshot().await;
+            let observations = self
+                .observations_for(memories.iter(), repo_after.as_ref())
+                .await?;
             let after = self.backend.corpus_snapshot(self.namespace.clone()).await?;
             if after != Some(before) || repo_before != repo_after {
                 continue;
@@ -1419,8 +1462,12 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 stable: memories
                     .into_iter()
                     .map(|memory| {
-                        let stale =
-                            rb_types::evaluate_staleness(&memory.anchors, repo_after.as_ref());
+                        let stale = rb_types::staleness_reason(
+                            &memory.anchors,
+                            observations.get(&memory.id).map_or(&[], Vec::as_slice),
+                            repo_after.as_ref(),
+                        )
+                        .is_some();
                         rb_types::ContextEntry::from_memory(memory, stale, repo_after.as_ref())
                     })
                     .collect(),

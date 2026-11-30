@@ -42,7 +42,13 @@ pub const REVIEW_DEFAULT_LIMIT: u32 = 50;
 /// Hard ceiling for the per-sweep item bound.
 pub const REVIEW_MAX_LIMIT: u32 = 500;
 
-/// Why an item is in the review queue (REV-1, in priority order).
+/// Why an item is in the review queue. Queue priority: contradiction,
+/// anchor-changed, near-duplicate, low-confidence, stale-never-recalled
+/// (the variant order below is the wire order, not the priority).
+///
+/// `AnchorChanged` is an EXTENDED reason: the daemon returns it only to a
+/// client whose review request asks for extended reasons, because a client
+/// that predates the variant cannot decode a response containing it.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewReason {
@@ -57,6 +63,11 @@ pub enum ReviewReason {
     /// A live memory never recalled and older than
     /// [`REVIEW_STALE_DAYS`] — priority 3 (after low-confidence).
     StaleNeverRecalled,
+    /// A live memory whose latest observation of a content-hashed file
+    /// anchor is `changed` or `missing` (openspec `anchor-drift`) —
+    /// priority 2, directly after contradictions: it points at specific
+    /// evidence, so it outranks the heuristic tiers.
+    AnchorChanged,
 }
 
 impl ReviewReason {
@@ -67,7 +78,14 @@ impl ReviewReason {
             ReviewReason::NearDuplicate => "near_duplicate",
             ReviewReason::LowConfidence => "low_confidence",
             ReviewReason::StaleNeverRecalled => "stale_never_recalled",
+            ReviewReason::AnchorChanged => "anchor_changed",
         }
+    }
+
+    /// Whether a client must opt in to receive this reason (see the type
+    /// docs).
+    pub fn is_extended(&self) -> bool {
+        matches!(self, ReviewReason::AnchorChanged)
     }
 }
 
@@ -128,6 +146,10 @@ pub struct ReviewItem {
     /// Raw cosine similarity (near-duplicate items only).
     #[serde(default)]
     pub similarity: Option<f32>,
+    /// The drifted anchors and what was last observed of each
+    /// (anchor-changed items only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<crate::AnchorObservation>,
 }
 
 /// A documented non-interactive policy (REV-3 `--policy`).
@@ -185,6 +207,10 @@ impl ReviewPolicy {
     }
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 fn default_snooze_days() -> u32 {
     REVIEW_DEFAULT_SNOOZE_DAYS
 }
@@ -197,9 +223,23 @@ fn default_snooze_days() -> u32 {
 pub enum ReviewAction {
     /// No-op; with `bump`, nudge every member's confidence up by
     /// [`REVIEW_KEEP_BUMP`].
+    ///
+    /// On an anchor-changed item keep is a REAFFIRMATION: `observations`
+    /// must carry a fresh `unchanged` or `changed` observation of every
+    /// drifted anchor, and the daemon re-stamps each stored hash with the
+    /// observed one. A bare keep on such an item is refused, so an
+    /// under-specified frame stays harmless.
     Keep {
         #[serde(default)]
         bump: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        observations: Vec<crate::AnchorObservation>,
+        /// The repository state `observations` were taken in, when the
+        /// client knows it. With it, the reaffirmed anchors count for recall
+        /// staleness at that state straight away; without it, only after
+        /// the next verification pass.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<crate::ObservedRepoState>,
     },
     /// Store a combined memory and supersede both originals (the W3.1
     /// update-as-supersede path). Pair items only.
@@ -242,7 +282,32 @@ impl ReviewAction {
             )));
         }
         match self {
-            ReviewAction::Keep { .. } => Ok(()),
+            ReviewAction::Keep { observations, .. } => {
+                if observations.is_empty() {
+                    return Ok(());
+                }
+                if reason != ReviewReason::AnchorChanged {
+                    return Err(Error::InvalidArgument(
+                        "anchor observations apply to anchor_changed items only".to_string(),
+                    ));
+                }
+                if observations.len() > crate::ANCHOR_OBSERVATION_BATCH_MAX {
+                    return Err(Error::InvalidArgument(format!(
+                        "keep carries at most {} anchor observations",
+                        crate::ANCHOR_OBSERVATION_BATCH_MAX
+                    )));
+                }
+                for observation in observations {
+                    observation.validate()?;
+                    if !member_ids.contains(&observation.memory_id) {
+                        return Err(Error::InvalidArgument(format!(
+                            "anchor observation for {} does not belong to this review item",
+                            observation.memory_id
+                        )));
+                    }
+                }
+                Ok(())
+            }
             ReviewAction::Merge => {
                 if reason != ReviewReason::NearDuplicate {
                     return Err(Error::InvalidArgument(
@@ -292,6 +357,11 @@ pub struct ReviewTotals {
     pub low_confidence: u64,
     #[serde(default)]
     pub stale_never_recalled: u64,
+    /// Memories with a drifted hashed anchor. Counted only when the request
+    /// asked for extended reasons, and kept off the wire when zero so a
+    /// legacy reply is unchanged.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub anchor_changed: u64,
     /// Items currently hidden by an unexpired snooze.
     #[serde(default)]
     pub snoozed: u64,
@@ -410,6 +480,7 @@ mod tests {
             reason,
             members: vec![member(a), member(b)],
             similarity: Some(0.97),
+            drift: Vec::new(),
         }
     }
 
@@ -458,11 +529,135 @@ mod tests {
             (ReviewReason::NearDuplicate, "\"near_duplicate\""),
             (ReviewReason::LowConfidence, "\"low_confidence\""),
             (ReviewReason::StaleNeverRecalled, "\"stale_never_recalled\""),
+            (ReviewReason::AnchorChanged, "\"anchor_changed\""),
         ] {
             assert_eq!(serde_json::to_string(&reason).unwrap(), s);
             let back: ReviewReason = serde_json::from_str(s).unwrap();
             assert_eq!(back, reason);
         }
+    }
+
+    // --- anchor drift (extended reason) --------------------------------------
+
+    fn drift_item(id: &MemoryId) -> ReviewItem {
+        let anchor = crate::MemoryAnchor::new(crate::AnchorKind::File, "src/db.rs").unwrap();
+        ReviewItem {
+            key: review_item_key(ReviewReason::AnchorChanged, std::slice::from_ref(id)),
+            reason: ReviewReason::AnchorChanged,
+            members: vec![member(id)],
+            similarity: None,
+            drift: vec![crate::AnchorObservation::of(
+                id.clone(),
+                &anchor,
+                crate::AnchorStatus::Changed,
+                Some("c".repeat(64)),
+                None,
+            )],
+        }
+    }
+
+    #[test]
+    fn only_anchor_changed_is_an_extended_reason() {
+        for reason in [
+            ReviewReason::Contradiction,
+            ReviewReason::NearDuplicate,
+            ReviewReason::LowConfidence,
+            ReviewReason::StaleNeverRecalled,
+        ] {
+            assert!(!reason.is_extended(), "{reason:?}");
+        }
+        assert!(ReviewReason::AnchorChanged.is_extended());
+    }
+
+    #[test]
+    fn no_batch_policy_acts_on_an_anchor_changed_item() {
+        let item = drift_item(&MemoryId::new());
+        for policy in [
+            ReviewPolicy::AutoMergeDups,
+            ReviewPolicy::DemoteLowConfidence,
+        ] {
+            assert_eq!(policy.plan_action(&item), None, "{policy:?}");
+        }
+        // Not even when the same memory is also low-confidence: that is a
+        // separate item with its own reason.
+        let mut low = drift_item(&MemoryId::new());
+        low.members[0].confidence = 0.1;
+        assert_eq!(ReviewPolicy::DemoteLowConfidence.plan_action(&low), None);
+    }
+
+    #[test]
+    fn legacy_shapes_stay_byte_identical_on_the_wire() {
+        // A legacy item, totals and a bare keep carry none of the new keys.
+        let a = MemoryId::new();
+        let b = MemoryId::new();
+        let item = serde_json::to_value(pair_item(ReviewReason::NearDuplicate, &a, &b)).unwrap();
+        assert!(item.get("drift").is_none());
+        let totals = serde_json::to_value(ReviewTotals::default()).unwrap();
+        assert!(totals.get("anchor_changed").is_none());
+        assert_eq!(
+            serde_json::to_string(&ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            })
+            .unwrap(),
+            r#"{"action":"keep","bump":false}"#
+        );
+        // And the new shapes round-trip.
+        let drift = drift_item(&a);
+        let back: ReviewItem =
+            serde_json::from_str(&serde_json::to_string(&drift).unwrap()).unwrap();
+        assert_eq!(back, drift);
+        let keep = ReviewAction::Keep {
+            bump: false,
+            observations: drift.drift.clone(),
+            state: Some(crate::ObservedRepoState {
+                head_commit: Some("abc123".to_string()),
+                worktree_clean: true,
+            }),
+        };
+        let back: ReviewAction =
+            serde_json::from_str(&serde_json::to_string(&keep).unwrap()).unwrap();
+        assert_eq!(back, keep);
+    }
+
+    #[test]
+    fn keep_observations_are_validated_against_the_item() {
+        let id = MemoryId::new();
+        let drift = drift_item(&id);
+        let keep = ReviewAction::Keep {
+            bump: false,
+            observations: drift.drift.clone(),
+            state: None,
+        };
+        keep.validate(ReviewReason::AnchorChanged, std::slice::from_ref(&id))
+            .unwrap();
+        // A bare keep is shape-valid for every reason; the daemon refuses it
+        // for a drift item at apply time (`cannot_reaffirm`).
+        ReviewAction::Keep {
+            bump: false,
+            observations: Vec::new(),
+            state: None,
+        }
+        .validate(ReviewReason::AnchorChanged, std::slice::from_ref(&id))
+        .unwrap();
+        // Observations on any other reason, or about another memory, fail.
+        assert!(keep
+            .validate(ReviewReason::LowConfidence, std::slice::from_ref(&id))
+            .is_err());
+        assert!(keep
+            .validate(ReviewReason::AnchorChanged, &[MemoryId::new()])
+            .is_err());
+        // A malformed observation fails closed.
+        let mut bad = drift.drift.clone();
+        bad[0].current_hash = Some("not-a-hash".to_string());
+        assert!(ReviewAction::Keep {
+            bump: false,
+            observations: bad,
+            state: None,
+        }
+        .validate(ReviewReason::AnchorChanged, std::slice::from_ref(&id))
+        .is_err());
     }
 
     // --- policy parsing / planning -------------------------------------------
@@ -527,6 +722,7 @@ mod tests {
             reason: ReviewReason::LowConfidence,
             members: vec![member(&a)],
             similarity: None,
+            drift: Vec::new(),
         };
         assert_eq!(ReviewPolicy::AutoMergeDups.plan_action(&low), None);
     }
@@ -540,6 +736,7 @@ mod tests {
             reason: ReviewReason::LowConfidence,
             members: vec![member(&a)],
             similarity: None,
+            drift: Vec::new(),
         };
         assert_eq!(
             ReviewPolicy::DemoteLowConfidence.plan_action(&low),
@@ -558,6 +755,7 @@ mod tests {
             reason: ReviewReason::StaleNeverRecalled,
             members: vec![member(&a)],
             similarity: None,
+            drift: Vec::new(),
         };
         assert_eq!(ReviewPolicy::DemoteLowConfidence.plan_action(&stale), None);
         let dup = pair_item(ReviewReason::NearDuplicate, &a, &b);
@@ -572,9 +770,13 @@ mod tests {
         let b = MemoryId::new();
         let pair = [a.clone(), b.clone()];
         for reason in [ReviewReason::Contradiction, ReviewReason::NearDuplicate] {
-            ReviewAction::Keep { bump: true }
-                .validate(reason, &pair)
-                .unwrap();
+            ReviewAction::Keep {
+                bump: true,
+                observations: Vec::new(),
+                state: None,
+            }
+            .validate(reason, &pair)
+            .unwrap();
             ReviewAction::Archive { id: b.clone() }
                 .validate(reason, &pair)
                 .unwrap();
@@ -590,9 +792,13 @@ mod tests {
         ReviewAction::Merge
             .validate(ReviewReason::NearDuplicate, &pair)
             .unwrap();
-        ReviewAction::Keep { bump: false }
-            .validate(ReviewReason::LowConfidence, std::slice::from_ref(&a))
-            .unwrap();
+        ReviewAction::Keep {
+            bump: false,
+            observations: Vec::new(),
+            state: None,
+        }
+        .validate(ReviewReason::LowConfidence, std::slice::from_ref(&a))
+        .unwrap();
     }
 
     #[test]
@@ -676,13 +882,21 @@ mod tests {
     #[test]
     fn empty_or_oversized_member_lists_fail_closed() {
         let ids: Vec<MemoryId> = (0..3).map(|_| MemoryId::new()).collect();
-        let err = ReviewAction::Keep { bump: false }
-            .validate(ReviewReason::Contradiction, &[])
-            .unwrap_err();
+        let err = ReviewAction::Keep {
+            bump: false,
+            observations: Vec::new(),
+            state: None,
+        }
+        .validate(ReviewReason::Contradiction, &[])
+        .unwrap_err();
         assert!(matches!(err, crate::Error::InvalidArgument(_)), "{err}");
-        let err = ReviewAction::Keep { bump: false }
-            .validate(ReviewReason::Contradiction, &ids)
-            .unwrap_err();
+        let err = ReviewAction::Keep {
+            bump: false,
+            observations: Vec::new(),
+            state: None,
+        }
+        .validate(ReviewReason::Contradiction, &ids)
+        .unwrap_err();
         assert!(matches!(err, crate::Error::InvalidArgument(_)), "{err}");
     }
 
@@ -697,7 +911,14 @@ mod tests {
         assert_eq!(back, ReviewAction::Archive { id });
         // An absent `bump` decodes to false (never a surprise write).
         let keep: ReviewAction = serde_json::from_str(r#"{"action":"keep"}"#).unwrap();
-        assert_eq!(keep, ReviewAction::Keep { bump: false });
+        assert_eq!(
+            keep,
+            ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            }
+        );
         // An absent snooze window decodes to the documented default.
         let snooze: ReviewAction = serde_json::from_str(r#"{"action":"snooze"}"#).unwrap();
         assert_eq!(
@@ -719,6 +940,7 @@ mod tests {
                 near_duplicates: 2,
                 low_confidence: 3,
                 stale_never_recalled: 4,
+                anchor_changed: 0,
                 snoozed: 5,
             },
             policy: Some(ReviewPolicy::AutoMergeDups),

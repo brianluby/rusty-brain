@@ -274,6 +274,59 @@ async fn report_until(
 }
 
 /// Human / JSON rendering of a pass.
+/// What the drifted anchors of an `anchor_changed` review item look like in
+/// the working tree right now: the observations a `keep` (reaffirm) must
+/// carry. Fails, naming the anchor, when a drifted file is missing or cannot
+/// be read: such a memory cannot be reaffirmed, only archived, superseded or
+/// re-anchored.
+///
+/// Also returns the repository state the files were read in, when it was
+/// the same before and after reading them (the background pass's rule), so
+/// the reaffirmed anchors count for recall staleness at once.
+pub async fn fresh_observations(
+    client: &mut rb_proto::Client,
+    cwd: &Path,
+    item: &rb_types::ReviewItem,
+) -> anyhow::Result<(Vec<AnchorObservation>, Option<rb_types::ObservedRepoState>)> {
+    let ids: Vec<rb_types::MemoryId> = item.members.iter().map(|m| m.id.clone()).collect();
+    let anchors = client
+        .hashed_anchors_for(ANCHOR_PAGE, ids)
+        .await
+        .context("listing the memory's hashed anchors")?;
+    let git_timeout = Duration::from_secs(2);
+    let root = anchor_verify::project_root(cwd, git_timeout);
+    let before = anchor_verify::observed_repo_state(&root, git_timeout);
+    let mut fresh = Vec::new();
+    for drifted in &item.drift {
+        let name = match (drifted.start_line, drifted.end_line) {
+            (Some(start), Some(end)) => format!("{}:{start}-{end}", drifted.path),
+            _ => drifted.path.clone(),
+        };
+        let stored = anchors.iter().find(|hashed| {
+            hashed.memory_id == drifted.memory_id
+                && hashed.anchor.value == drifted.path
+                && hashed.anchor.start_line == drifted.start_line
+                && hashed.anchor.end_line == drifted.end_line
+        });
+        let Some(stored) = stored else {
+            anyhow::bail!("{name} is no longer a hashed anchor of this memory; re-run review");
+        };
+        match anchor_verify::verify_anchor(&root, &stored.memory_id, &stored.anchor) {
+            Some(observation) if observation.status == AnchorStatus::Missing => {
+                anyhow::bail!(
+                    "{name} is missing; archive the memory, or supersede it with one \
+                     anchored to the right file"
+                )
+            }
+            Some(observation) => fresh.push(observation),
+            None => anyhow::bail!("{name} cannot be read from {}", root.display()),
+        }
+    }
+    let after = anchor_verify::observed_repo_state(&root, git_timeout);
+    let state = (before == after && after.head_commit.is_some()).then_some(after);
+    Ok((fresh, state))
+}
+
 pub fn render(report: &VerifyReport, json: bool) -> String {
     if json {
         return serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());

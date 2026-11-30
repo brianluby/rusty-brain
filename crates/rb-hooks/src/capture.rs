@@ -740,6 +740,7 @@ async fn prepare_prompt(
         for result in &mut results {
             if let Some(stale) = check.verdicts.get(&result.memory.id) {
                 result.stale = *stale;
+                result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
             }
         }
     }
@@ -2304,6 +2305,7 @@ mod tests {
             score: 0.9,
             channels: rb_types::ChannelHits::default(),
             stale: true,
+            stale_reason: None,
             channel_scores: None,
         }])
         .unwrap();
@@ -2405,6 +2407,7 @@ mod tests {
             score: 0.9,
             channels: rb_types::ChannelHits::default(),
             stale: false,
+            stale_reason: None,
             channel_scores: None,
         }
     }
@@ -2474,6 +2477,7 @@ mod tests {
                 score: 1.0,
                 channels: Default::default(),
                 stale: false,
+                stale_reason: None,
                 channel_scores: None,
             }],
             None,
@@ -2497,6 +2501,7 @@ mod tests {
                 score: 1.0,
                 channels: Default::default(),
                 stale: false,
+                stale_reason: None,
                 channel_scores: None,
             },
             independent.clone(),

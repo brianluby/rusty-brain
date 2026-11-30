@@ -1064,11 +1064,24 @@ pub fn render_review_item(item: &rb_types::ReviewItem, position: usize, total: u
         },
         rb_types::ReviewReason::LowConfidence => "low confidence".to_string(),
         rb_types::ReviewReason::StaleNeverRecalled => "stale, never recalled".to_string(),
+        rb_types::ReviewReason::AnchorChanged => "anchored file changed".to_string(),
     };
     let mut out = format!("[{position}/{total}] {reason}\n");
     for (i, m) in item.members.iter().enumerate() {
         out.push_str(&review_member_line(i, m));
         out.push('\n');
+    }
+    for observation in &item.drift {
+        let lines = match (observation.start_line, observation.end_line) {
+            (Some(start), Some(end)) if start != end => format!(":{start}-{end}"),
+            (Some(start), _) => format!(":{start}"),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "     {} {}{lines}\n",
+            observation.status.as_str(),
+            redact(&observation.path)
+        ));
     }
     out.trim_end().to_string()
 }
@@ -1105,8 +1118,14 @@ pub fn render_review_plan(plan: &rb_types::ReviewPlan, json: bool) -> String {
         }
         return out;
     }
+    // The legacy header is unchanged when no anchor has drifted.
+    let drifted = if t.anchor_changed > 0 {
+        format!("anchor-changed {}, ", t.anchor_changed)
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "review queue: {} item(s) (contradictions {}, near-dups {}, low-confidence {}, \
+        "review queue: {} item(s) (contradictions {}, {drifted}near-dups {}, low-confidence {}, \
          stale {}; snoozed {})\n",
         plan.items.len(),
         t.contradictions,
@@ -1273,6 +1292,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             channel_scores: None,
             stale: false,
+            stale_reason: None,
         }];
         let out = render_recall(&results, false);
         assert!(out.contains("0.91"), "score shown: {out}");
@@ -1293,6 +1313,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             channel_scores: None,
             stale: false,
+            stale_reason: None,
         }];
         let out = render_recall(&results, false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
@@ -1310,6 +1331,7 @@ mod tests {
                 channels: rb_types::ChannelHits::default(),
                 channel_scores: None,
                 stale: false,
+                stale_reason: None,
             },
             SearchResult {
                 memory: note("anchored fact from an older head", 5),
@@ -1317,6 +1339,7 @@ mod tests {
                 channels: rb_types::ChannelHits::default(),
                 channel_scores: None,
                 stale: true,
+                stale_reason: None,
             },
         ];
         let out = render_recall(&results, false);
@@ -1336,6 +1359,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             channel_scores: None,
             stale: false,
+            stale_reason: None,
         }];
         let out = render_recall(&results, true);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1405,6 +1429,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             channel_scores: None,
             stale: false,
+            stale_reason: None,
         }];
         let out = render_recall(&results, true);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1682,12 +1707,14 @@ mod tests {
                 reason: rb_types::ReviewReason::NearDuplicate,
                 members: vec![a, b],
                 similarity: Some(0.97),
+                drift: Vec::new(),
             }],
             totals: rb_types::ReviewTotals {
                 contradictions: 0,
                 near_duplicates: 1,
                 low_confidence: 2,
                 stale_never_recalled: 3,
+                anchor_changed: 0,
                 snoozed: 4,
             },
             policy: Some(rb_types::ReviewPolicy::AutoMergeDups),

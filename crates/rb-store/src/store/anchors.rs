@@ -239,6 +239,31 @@ impl SqliteStore {
         }
         Ok(out)
     }
+
+    /// The latest observation of every hashed anchor of each of `ids` in
+    /// `ns`, with the state it was taken in, keyed by memory. Memories with
+    /// no observation are absent.
+    pub fn anchor_observations_many(
+        &self,
+        ns: &Namespace,
+        ids: &[MemoryId],
+    ) -> Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>> {
+        let mut out: std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>> =
+            std::collections::HashMap::new();
+        for id in ids {
+            // Per-memory reads of an indexed table; the id lists here are a
+            // recall page or the 50-entry context, never a namespace.
+            for stored in self.anchor_observations(ns, id)? {
+                out.entry(id.clone())
+                    .or_default()
+                    .push(rb_types::RecordedObservation {
+                        observation: stored.observation,
+                        state: stored.state,
+                    });
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

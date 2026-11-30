@@ -807,6 +807,7 @@ mod tests {
                 channels: rb_types::ChannelHits::default(),
                 channel_scores: None,
                 stale: false,
+                stale_reason: None,
             },
             rb_types::SearchResult {
                 memory: stale,
@@ -814,6 +815,7 @@ mod tests {
                 channels: rb_types::ChannelHits::default(),
                 channel_scores: None,
                 stale: true,
+                stale_reason: None,
             },
         ];
         let content = response_to_content(
@@ -1629,6 +1631,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     channel_scores: None,
                     stale: false,
+                    stale_reason: None,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1719,6 +1722,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     channel_scores: None,
                     stale: false,
+                    stale_reason: None,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1773,6 +1777,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     channel_scores: None,
                     stale: false,
+                    stale_reason: None,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1799,6 +1804,7 @@ mod tests {
                     channels: rb_types::ChannelHits::default(),
                     channel_scores: None,
                     stale: false,
+                    stale_reason: None,
                 }],
                 degraded: true,
                 abstained: None,

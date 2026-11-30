@@ -67,7 +67,7 @@ Before the hooks inject memories at session start or prompt submission, they SHA
 - **THEN** the injection is delivered on time with the daemon's staleness verdict and the hook reports success
 
 ### Requirement: A background pass verifies the whole namespace
-At session start the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
+At session start in a project namespace the hooks SHALL launch a verification of all hashed file anchors in the namespace as a separate process and return without waiting for it. The pass SHALL stop itself after 10 seconds, report whatever it verified, and SHALL NOT run concurrently with another pass for the same namespace. Its failure SHALL NOT affect the session.
 
 #### Scenario: Session start is not delayed
 - **WHEN** a session starts in a namespace with thousands of hashed anchors
@@ -130,12 +130,27 @@ The review queue SHALL list a memory under the reason `anchor_changed` when its 
 - **WHEN** an auto-merge or auto-demote policy pass runs while `anchor_changed` items exist
 - **THEN** those items remain in the queue unchanged
 
+### Requirement: Policy review works on the legacy queue
+A review request that names a batch policy SHALL list and act on the queue without extended reasons, even when the request asks for them, so that `anchor_changed` items never take the place of items the policy can act on and a policy preview lists exactly what the policy pass will consider.
+
+#### Scenario: Policy preview omits drift items
+- **WHEN** a client requests the review queue with extended reasons and names a policy while an `anchor_changed` item exists
+- **THEN** the response contains no `anchor_changed` items
+
+#### Scenario: Drift items do not crowd out policy work
+- **WHEN** a policy pass runs with an item limit smaller than the number of `anchor_changed` items
+- **THEN** the pass still acts on the items its policy covers
+
 ### Requirement: Keep on a drifted anchor is a reaffirmation
 Resolving an `anchor_changed` item with `keep` SHALL require a fresh `unchanged` or `changed` observation for every drifted anchor and SHALL replace each stored hash with the observed one, recording who reaffirmed and when. The resolution SHALL be refused when an observation is absent or `missing`, leaving the item in the queue. Archive, demote, snooze and supersede SHALL remain available.
 
 #### Scenario: Reaffirm re-stamps the hash
 - **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies the current hash of the changed file
 - **THEN** the anchor's stored hash becomes the supplied hash, the item leaves the queue, and recall no longer reports the memory as stale for that anchor
+
+#### Scenario: Reaffirm at a known repository state is trusted at once
+- **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and the client supplies the repository state the file was read in
+- **THEN** recall at that state reports the memory as not stale without waiting for a verification pass
 
 #### Scenario: Keep without a fresh observation is refused
 - **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies no observation

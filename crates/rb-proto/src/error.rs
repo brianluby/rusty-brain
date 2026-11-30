@@ -36,6 +36,7 @@ fn error_kind(err: &Error) -> &'static str {
         Error::PermissionDenied(_) => "permission_denied",
         Error::StalePlan(_) => "stale_plan",
         Error::RequestIdReused { .. } => "request_id_reused",
+        Error::CannotReaffirm(_) => "cannot_reaffirm",
     }
 }
 
@@ -75,6 +76,7 @@ pub fn response_error_to_error(kind: &str, message: &str) -> Error {
         // An old peer's "stale review plan: " message strips nothing here --
         // the documented no-op degradation, cosmetic only.
         "stale_plan" => Error::StalePlan(unprefixed(message, "stale plan: ")),
+        "cannot_reaffirm" => Error::CannotReaffirm(unprefixed(message, "cannot reaffirm: ")),
         "request_id_reused" => {
             // Display is "<prefix><request id>[ (first stored as <memory id>)]".
             let rest = unprefixed(message, "request id reused with different arguments: ");
