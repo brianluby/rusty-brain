@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// v3 replaces the recent/important/total context payload with stable navigation
 /// entries and their corpus/repository snapshot.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// First frame the client sends after connecting.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn contract_version_is_three() {
-        assert_eq!(CONTRACT_VERSION, 3);
+        assert_eq!(CONTRACT_VERSION, 4);
     }
 
     #[test]
@@ -1473,7 +1473,7 @@ mod tests {
     fn pong_without_recall_channels_field_decodes_to_none() {
         // Wire compat: a pre-W1.0 Pong (no recall_channels key) must decode.
         let back: Response =
-            serde_json::from_str(r#"{"result":"Pong","contract_version":3}"#).unwrap();
+            serde_json::from_str(r#"{"result":"Pong","contract_version":4}"#).unwrap();
         match back {
             Response::Pong {
                 contract_version,

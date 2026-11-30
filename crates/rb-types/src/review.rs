@@ -45,6 +45,10 @@ pub const REVIEW_MAX_DEPENDENCY_EVENTS: usize = 20;
 /// item names the dependency by id; the summary is a reminder, not the
 /// evidence, and an unbounded one per event would not fit in a reply.
 pub const REVIEW_DEPENDENCY_SUMMARY_CHARS: usize = 200;
+/// Most characters of a member's summary carried on a review item. A stored
+/// summary has no length limit of its own, and one oversized member would
+/// make its item impossible to send.
+pub const REVIEW_MEMBER_SUMMARY_CHARS: usize = 400;
 /// Default bound on queue items per sweep (the `batch_limit` precedent).
 pub const REVIEW_DEFAULT_LIMIT: u32 = 50;
 /// Hard ceiling for the per-sweep item bound.

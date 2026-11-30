@@ -139,6 +139,22 @@ impl SqliteStore {
                 )
                 .map_err(storage_err)?;
 
+            // Dependency review only counts a dependency in the SAME
+            // namespace. Moving memories into `new` can bring in a
+            // dependency that was retired or disputed long ago, at an oplog
+            // position below what a dependent was already reviewed up to;
+            // that event was never shown and must not read as reviewed.
+            // Forget the reviewed position of every dependency item in the
+            // namespace, so its dependents are listed again with all their
+            // events. Re-reviewing after a rare rename is the safe side.
+            self.conn
+                .execute(
+                    "UPDATE review_state SET reviewed_seq = NULL
+                     WHERE namespace = ?1 AND item_key LIKE 'dependency_changed:%'",
+                    rusqlite::params![new_str],
+                )
+                .map_err(storage_err)?;
+
             // Re-key anchor observations (migration 017); they mirror
             // memory_anchors.namespace like the anchors themselves.
             self.conn

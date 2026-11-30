@@ -169,9 +169,8 @@ pub fn render_preparation(
                 entry.id == hit.memory.id
                     && (!constraints_only || entry.memory_type == rb_types::MemoryType::Constraint)
                     && entry.fingerprint
-                        == rb_types::ContextEntry::fingerprint_for(
-                            &hit.memory,
-                            hit.stale,
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            hit,
                             context.repo_state.as_ref(),
                         )
             })
@@ -286,7 +285,7 @@ impl ContextDelivery {
 
 #[cfg(test)]
 mod dependency_marker_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use rb_types::{ContextEntry, MemoryNote, MemoryType, Namespace};
 
@@ -327,5 +326,64 @@ mod dependency_marker_tests {
         assert!(marked.dependency_review);
         assert_ne!(marked.fingerprint, entry.fingerprint);
         assert_eq!(marked.clone().with_dependency_review(), marked);
+    }
+
+    /// PR #120 review (Codex): a memory that is both stable context and a
+    /// recall hit must be recognised as the same thing when it is marked
+    /// for dependency review. It is rendered once, in the stable section,
+    /// and recorded as delivered, so a later change to it can be corrected.
+    #[test]
+    fn a_marked_stable_entry_matches_its_recall_hit_and_is_recorded() {
+        let memory = note();
+        for marked in [false, true] {
+            let entry = ContextEntry::from_memory(memory.clone(), false, None);
+            let entry = if marked {
+                entry.with_dependency_review()
+            } else {
+                entry
+            };
+            let context = rb_types::ProjectContext {
+                stable: vec![entry.clone()],
+                snapshot: None,
+                repo_state: None,
+            };
+            let hit = rb_types::SearchResult {
+                memory: memory.clone(),
+                score: 0.9,
+                channels: rb_types::ChannelHits::default(),
+                channel_scores: None,
+                stale: false,
+                stale_reason: None,
+                dependency_review: marked,
+            };
+            let output = render_preparation(Some(&context), false, &[hit], None).unwrap();
+            let (_, after_stable) = output
+                .split_once("# Rusty Brain — Stable project context\n")
+                .unwrap_or_else(|| panic!("marked={marked}: no stable section in {output}"));
+            assert!(
+                !output.contains("# Rusty Brain — Memories relevant to this prompt"),
+                "marked={marked}: shown once, as stable context, not again as evidence: {output}"
+            );
+            assert_eq!(
+                after_stable.matches(&memory.id.to_string()).count(),
+                1,
+                "marked={marked}"
+            );
+            assert_eq!(
+                output.contains(DEPENDENCY_REVIEW_MARKER),
+                marked,
+                "marked={marked}"
+            );
+
+            let mut delivery = ContextDelivery::default();
+            delivery.record(&context, &output);
+            assert_eq!(
+                delivery.entries,
+                vec![(memory.id.clone(), entry.fingerprint)],
+                "marked={marked}: the delivered entry is recorded"
+            );
+            // Unchanged next time: nothing to correct.
+            assert_eq!(delivery.correction(&context), None, "marked={marked}");
+        }
     }
 }

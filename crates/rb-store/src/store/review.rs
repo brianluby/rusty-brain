@@ -845,7 +845,11 @@ impl SqliteStore {
                 |r| {
                     Ok(ReviewMember {
                         id: id.clone(),
-                        summary: r.get(0)?,
+                        summary: r
+                            .get::<_, String>(0)?
+                            .chars()
+                            .take(rb_types::REVIEW_MEMBER_SUMMARY_CHARS)
+                            .collect(),
                         importance: u8::try_from(r.get::<_, i64>(1)?).unwrap_or(u8::MAX),
                         confidence: r.get::<_, f64>(2)? as f32,
                         created_at: r.get(3)?,
@@ -3445,5 +3449,56 @@ mod review_tests {
         assert_eq!(nested.totals, standalone.totals);
         assert_eq!(nested.items.len(), standalone.items.len());
         assert!(!standalone.truncated);
+    }
+
+    /// PR #120 review: a namespace merge can bring a long-retired dependency
+    /// into scope at an oplog position below what its dependent was already
+    /// reviewed up to. That event was never shown, so it must be listed.
+    #[test]
+    fn a_namespace_merge_relists_dependents_with_newly_in_scope_evidence() {
+        use rb_types::{DependencyEventKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let elsewhere = Namespace::Project("elsewhere".into());
+        let foreign = insert(
+            &store,
+            &elsewhere,
+            "a dependency in another namespace",
+            |_| {},
+        );
+        let local = plain(&store, "a dependency in this namespace");
+        let b = plain(&store, "depends on both");
+        link(&store, &b, &foreign, LinkType::Extends);
+        link(&store, &b, &local, LinkType::Extends);
+        // The foreign dependency is retired first, out of scope...
+        store.archive_memory(&foreign).unwrap();
+        // ...then the local one, which is listed and kept.
+        store.archive_memory(&local).unwrap();
+        let shown = dependency_items(&store).remove(0);
+        assert_eq!(shown.dependencies.len(), 1);
+        assert_eq!(shown.dependencies[0].id, local);
+        store
+            .record_review_resolution_up_to(
+                &ns(),
+                &shown.key,
+                "{}",
+                chrono::Utc::now(),
+                shown.reviewed_seq(),
+            )
+            .unwrap();
+        assert_eq!(flagged(&store), vec![]);
+
+        // Merging the other namespace in brings the foreign retirement into
+        // scope. Its position is below the reviewed one; it is listed anyway.
+        store.rename_namespace(&elsewhere, &ns(), true).unwrap();
+        let after = flagged(&store);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, b);
+        assert!(after[0]
+            .1
+            .contains(&(foreign.clone(), DependencyEventKind::Archived)));
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&b))
+            .unwrap()
+            .contains(&b));
     }
 }

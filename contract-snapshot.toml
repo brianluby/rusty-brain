@@ -3,10 +3,10 @@
 #   cargo run -p rb-contract-guard -- update --intent additive --note "..."   # serde-default addition, no bump
 #   cargo run -p rb-contract-guard -- update --intent breaking --note "..."   # after bumping CONTRACT_VERSION
 
-contract_version = 3
+contract_version = 4
 
 [wire]
-"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "765cd5f9ec21c075d526ef957f1479ae5befc88782adc8b803c377512d5c4787"
+"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "592c61a6047b0a737b6137556dd867f31af2e9de7c91539bb212ffb02db52e10"
 "crates/rb-proto/src/messages.rs::ClientIdentity" = "df5f6b27a044d45c548a0e3429088261fe240f7cb4277e5b03d73d52427b936d"
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
@@ -244,3 +244,8 @@ note = "removed the optional Review.extended_reasons flag (frames that still car
 contract_version = 3
 intent = "additive"
 note = "dependency review follow-ups: DependencyEvent.seq, ReviewItem.more_dependencies, Resolve.reviewed_seq"
+
+[[log]]
+contract_version = 4
+intent = "breaking"
+note = "CONTRACT_VERSION 3 -> 4. New enum variants an older peer cannot decode (LinkType::DerivedFrom, ReviewReason::AnchorChanged and DependencyChanged); Resolve.reviewed_seq is required for keep/demote of dependency items; the request_ids / anchor_hashes capabilities and Review.extended_reasons are removed. No compatibility with peers built before this change is kept."

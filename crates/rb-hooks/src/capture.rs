@@ -754,9 +754,8 @@ async fn prepare_prompt(
             delivery.entries.iter().any(|(id, fingerprint)| {
                 id == &result.memory.id
                     && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_for(
-                            &result.memory,
-                            result.stale,
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            result,
                             context.repo_state.as_ref(),
                         )
             })

@@ -9,7 +9,7 @@ use rb_types::{Error, MemoryId, MemoryType, Namespace};
 #[test]
 fn public_surface_is_reachable_and_stable() {
     // v3 replaces the context tuple with stable project navigation.
-    assert_eq!(CONTRACT_VERSION, 3);
+    assert_eq!(CONTRACT_VERSION, 4);
     // W0.5 additions are public surface: the handshake identity struct and the
     // Remember confidence field are constructed literally to lock their shape.
     let identity = ClientIdentity {

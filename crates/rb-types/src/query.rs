@@ -236,17 +236,38 @@ impl ContextEntry {
     /// the fingerprint they always had.
     #[must_use]
     pub fn with_dependency_review(mut self) -> Self {
-        use sha2::{Digest, Sha256};
         if !self.dependency_review {
             self.dependency_review = true;
-            let mut hash = Sha256::new();
-            hash.update(b"rusty-brain-context-dependency-review-v1");
-            hash.update(self.fingerprint.to_le_bytes());
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&hash.finalize()[..8]);
-            self.fingerprint = u64::from_le_bytes(bytes);
+            self.fingerprint = Self::marked_fingerprint(self.fingerprint);
         }
         self
+    }
+
+    /// The fingerprint a dependency-review mark gives an entry whose
+    /// unmarked fingerprint is `plain`.
+    fn marked_fingerprint(plain: u64) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"rusty-brain-context-dependency-review-v1");
+        hash.update(plain.to_le_bytes());
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&hash.finalize()[..8]);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// The fingerprint the stable entry for this recall result carries: the
+    /// one definition every consumer compares against, so a result and its
+    /// stable entry agree whether or not the memory is marked for
+    /// dependency review. Comparing with [`Self::fingerprint_for`] alone
+    /// would never match a marked entry.
+    #[must_use]
+    pub fn fingerprint_of_result(result: &SearchResult, repo: Option<&crate::RepoSnapshot>) -> u64 {
+        let plain = Self::fingerprint_for(&result.memory, result.stale, repo);
+        if result.dependency_review {
+            Self::marked_fingerprint(plain)
+        } else {
+            plain
+        }
     }
 }
 
@@ -594,6 +615,51 @@ pub struct MemoryUpdates {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// PR #120 review: a recall result and the stable entry for the same
+    /// memory must produce the same fingerprint, marked or not, or every
+    /// consumer that matches one against the other stops recognising it.
+    #[test]
+    fn a_result_and_its_stable_entry_agree_on_the_fingerprint() {
+        let memory = crate::MemoryNote::new(
+            crate::Namespace::Project("p".into()),
+            "ledger amounts are integer cents".into(),
+            MemoryType::Constraint,
+            8,
+        );
+        let repo = crate::RepoSnapshot::at("abc123");
+        for (stale, marked) in [(false, false), (true, false), (false, true), (true, true)] {
+            let entry = ContextEntry::from_memory(memory.clone(), stale, Some(&repo));
+            let entry = if marked {
+                entry.with_dependency_review()
+            } else {
+                entry
+            };
+            let result = SearchResult {
+                memory: memory.clone(),
+                score: 0.5,
+                channels: ChannelHits::default(),
+                channel_scores: None,
+                stale,
+                stale_reason: None,
+                dependency_review: marked,
+            };
+            assert_eq!(
+                ContextEntry::fingerprint_of_result(&result, Some(&repo)),
+                entry.fingerprint,
+                "stale={stale} marked={marked}"
+            );
+            // And a result in the other marking state does not match it.
+            let other = SearchResult {
+                dependency_review: !marked,
+                ..result
+            };
+            assert_ne!(
+                ContextEntry::fingerprint_of_result(&other, Some(&repo)),
+                entry.fingerprint
+            );
+        }
+    }
 
     #[test]
     fn an_unmarked_result_and_entry_serialize_without_the_dependency_field() {

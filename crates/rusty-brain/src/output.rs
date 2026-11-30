@@ -1142,6 +1142,12 @@ pub fn render_review_plan(plan: &rb_types::ReviewPlan, json: bool) -> String {
         });
     }
     let t = &plan.totals;
+    if plan.items.is_empty() && plan.truncated {
+        // Never report an empty queue when items exist but were not sent.
+        return "review: items need review but none could be listed; re-run with a smaller \
+                --limit"
+            .to_string();
+    }
     if plan.items.is_empty() {
         let mut out = "review: nothing needs review.".to_string();
         if t.snoozed > 0 {
