@@ -1431,6 +1431,7 @@ async fn apply_review_action<P>(
     action: &rb_types::ReviewAction,
     threshold: f32,
     explicit: bool,
+    reviewed_seq: Option<u64>,
 ) -> Result<rb_types::ReviewResolution>
 where
     P: EmbeddingProvider,
@@ -1732,7 +1733,7 @@ where
     })
     .to_string();
     job_store
-        .record_review_resolution(namespace.clone(), key, details)
+        .record_review_resolution_up_to(namespace.clone(), key, details, reviewed_seq)
         .await?;
     Ok(resolution)
 }
@@ -1782,6 +1783,7 @@ where
             &action,
             threshold,
             false,
+            None,
         )
         .await
         {
@@ -2444,13 +2446,23 @@ where
             ids,
             action,
             threshold,
+            reviewed_seq,
         } => {
             let threshold = match threshold {
                 Some(t) if t.is_finite() => t.clamp(rb_types::REVIEW_MIN_THRESHOLD, 1.0),
                 _ => rb_types::REVIEW_DEFAULT_THRESHOLD,
             };
             match apply_review_action(
-                engine, job_store, provenance, namespace, reason, &ids, &action, threshold, true,
+                engine,
+                job_store,
+                provenance,
+                namespace,
+                reason,
+                &ids,
+                &action,
+                threshold,
+                true,
+                reviewed_seq,
             )
             .await
             {

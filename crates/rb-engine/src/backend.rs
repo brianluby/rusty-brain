@@ -522,6 +522,18 @@ mod tests {
         assert!(observations.is_empty());
     }
 
+    /// A backend that does not override `pending_dependency_reviews` tracks
+    /// none: recall and context then mark nothing.
+    #[tokio::test]
+    async fn a_backend_without_dependency_tracking_reports_none() {
+        let backend = MockBackend::default();
+        let pending = backend
+            .pending_dependency_reviews(Namespace::Project("p".into()), vec![MemoryId::new()])
+            .await
+            .unwrap();
+        assert!(pending.is_empty());
+    }
+
     #[tokio::test]
     async fn mock_backend_round_trips_write_and_get() {
         let backend = MockBackend::default();

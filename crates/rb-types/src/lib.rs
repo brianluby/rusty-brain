@@ -69,7 +69,8 @@ pub use review::{
     ReviewAction, ReviewItem, ReviewMember, ReviewOutcome, ReviewPlan, ReviewPolicy, ReviewReason,
     ReviewResolution, ReviewTotals, REVIEW_DEFAULT_LIMIT, REVIEW_DEFAULT_SNOOZE_DAYS,
     REVIEW_DEFAULT_THRESHOLD, REVIEW_DEMOTE_STEP, REVIEW_KEEP_BUMP, REVIEW_LOW_CONFIDENCE_BOUND,
-    REVIEW_MAX_LIMIT, REVIEW_MAX_SNOOZE_DAYS, REVIEW_MIN_THRESHOLD, REVIEW_STALE_DAYS,
+    REVIEW_MAX_DEPENDENCY_EVENTS, REVIEW_MAX_LIMIT, REVIEW_MAX_SNOOZE_DAYS, REVIEW_MIN_THRESHOLD,
+    REVIEW_STALE_DAYS,
 };
 pub use staleness::{evaluate_staleness, staleness_reason, RepoSnapshot, StaleReason};
 pub use stats::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};

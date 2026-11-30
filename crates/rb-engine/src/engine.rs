@@ -4632,7 +4632,9 @@ mod tests {
     /// backend cannot answer.
     #[tokio::test]
     async fn a_pending_dependency_review_marks_results_without_moving_them() {
-        let eng = engine();
+        // A fixed clock: scores carry a recency term, and this test compares
+        // them across separate recalls.
+        let eng = engine().with_fixed_now(chrono::Utc::now());
         let mut ids = Vec::new();
         for text in [
             "dependency marker probe alpha",

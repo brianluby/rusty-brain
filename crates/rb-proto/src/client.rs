@@ -1099,6 +1099,32 @@ where
                 ids,
                 action,
                 threshold,
+                reviewed_seq: None,
+            })
+            .await?;
+        match resp {
+            Resp::Resolved { resolution } => Ok(resolution),
+            other => Err(self.unexpected(other)),
+        }
+    }
+
+    /// Resolve `item` as it was listed: its reason and members, and its
+    /// evidence only as far as the listing showed it. An event that reached
+    /// the item after it was listed is not acknowledged; the item comes back
+    /// with it.
+    pub async fn resolve_listed_item(
+        &mut self,
+        item: &rb_types::ReviewItem,
+        action: rb_types::ReviewAction,
+        threshold: Option<f32>,
+    ) -> Result<rb_types::ReviewResolution> {
+        let resp = self
+            .request(Request::Resolve {
+                reason: item.reason,
+                ids: item.members.iter().map(|m| m.id.clone()).collect(),
+                action,
+                threshold,
+                reviewed_seq: item.reviewed_seq(),
             })
             .await?;
         match resp {

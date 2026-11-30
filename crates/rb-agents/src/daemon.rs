@@ -605,6 +605,59 @@ mod tests {
         (dir, socket, tx, handle)
     }
 
+    /// The injection-time anchor fetch: nothing to ask for is an empty
+    /// answer without a round trip, and a real daemon is always asked
+    /// (there is no capability to check first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hashed_anchors_for_asks_the_daemon_unless_there_is_nothing_to_ask() {
+        let (_dir, socket, shutdown, handle) = start_daemon().await;
+        let mut client = DaemonClient::connect(
+            &socket,
+            Namespace::Project("rb-agents-anchors".to_string()),
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .expect("connect must succeed against a live daemon");
+        assert_eq!(
+            client
+                .hashed_anchors_for(Vec::new(), Duration::from_secs(5))
+                .await,
+            Some(Vec::new())
+        );
+
+        let mut anchor =
+            rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, "src/db.rs").unwrap();
+        anchor.file_hash = Some(rb_types::content_hash(b"fn open() {}\n"));
+        let id = client
+            .client
+            .remember_anchored(
+                "the pool is opened lazily".to_string(),
+                None,
+                MemoryType::Insight,
+                5,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                vec![anchor.clone()],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let anchors = client
+            .hashed_anchors_for(vec![id.clone()], Duration::from_secs(5))
+            .await
+            .expect("the daemon answers");
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].memory_id, id);
+        assert_eq!(anchors[0].anchor.file_hash, anchor.file_hash);
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remember_then_context_round_trip_over_real_daemon() {
         let (_dir, socket, shutdown, handle) = start_daemon().await;

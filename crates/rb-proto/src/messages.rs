@@ -396,6 +396,13 @@ pub enum Request {
         /// the default and a `None` stays off the wire.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         threshold: Option<f32>,
+        /// The highest evidence position the reviewer was shown
+        /// (`ReviewItem::reviewed_seq`). The resolution acknowledges the
+        /// item's events up to it and no later one, so an event that arrived
+        /// while the reviewer was deciding is listed again, not cleared
+        /// unseen. Absent: everything recorded so far is acknowledged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_seq: Option<u64>,
     },
 }
 
@@ -2169,6 +2176,7 @@ mod tests {
             ids: vec![a.clone(), b.clone()],
             action: rb_types::ReviewAction::Archive { id: b.clone() },
             threshold: Some(0.9),
+            reviewed_seq: Some(41),
         };
         let json = serde_json::to_string(&req).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2181,7 +2189,9 @@ mod tests {
                 ids,
                 action,
                 threshold,
+                reviewed_seq,
             } => {
+                assert_eq!(reviewed_seq, Some(41));
                 assert_eq!(reason, rb_types::ReviewReason::NearDuplicate);
                 assert_eq!(ids, vec![a, b.clone()]);
                 assert_eq!(action, rb_types::ReviewAction::Archive { id: b });

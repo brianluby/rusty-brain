@@ -62,11 +62,23 @@ fn not_snoozed_sql(key_expr: &str, ns_param: usize, now_param: usize) -> String 
 /// (`LinkType::is_dependency`), and the target was superseded or archived
 /// and still is, or was marked wrong. Events from before the link existed do
 /// not count: a memory that deliberately builds on an already-retired one
-/// was written knowing it.
+/// was written knowing it. "Before" is decided by oplog position against the
+/// `link` row written with the edge, because both carry whole-second
+/// timestamps and often share one. An edge with no `link` row (copied onto a
+/// merged memory) falls back to comparing the timestamps.
 const DEPENDENCY_EVENT_PREDICATE: &str = "l.link_type IN ('extends', 'implements', 'derived_from')
                AND ((o.op IN ('supersede', 'archive') AND d.archived_at IS NOT NULL)
                  OR (o.op = 'feedback' AND json_extract(o.details, '$.kind') = 'wrong'))
-               AND o.at >= l.created_at";
+               AND CASE WHEN (SELECT MAX(lo.seq) FROM memory_oplog lo
+                               WHERE lo.memory_id = l.source_id AND lo.op = 'link'
+                                 AND json_extract(lo.details, '$.target') = l.target_id
+                                 AND json_extract(lo.details, '$.type') = l.link_type) IS NULL
+                        THEN o.at >= l.created_at
+                        ELSE o.seq > (SELECT MAX(lo.seq) FROM memory_oplog lo
+                               WHERE lo.memory_id = l.source_id AND lo.op = 'link'
+                                 AND json_extract(lo.details, '$.target') = l.target_id
+                                 AND json_extract(lo.details, '$.type') = l.link_type)
+                   END";
 
 /// The dependency-review probe: the memory aliased `{alias}` depends on a
 /// memory in the same namespace with a dependency event newer than the
@@ -232,6 +244,7 @@ impl SqliteStore {
                     similarity: None,
                     drift: Vec::new(),
                     dependencies: Vec::new(),
+                    more_dependencies: 0,
                 });
             }
         }
@@ -269,6 +282,7 @@ impl SqliteStore {
                     similarity: None,
                     drift: self.drifted_observations(ns, id)?,
                     dependencies: Vec::new(),
+                    more_dependencies: 0,
                 });
             }
             truncated |= drift_count > drift_ids.len() as u64;
@@ -291,13 +305,22 @@ impl SqliteStore {
             )?;
             totals.dependency_changed = dependency_count;
             for id in &dependency_ids {
+                let (dependencies, more_dependencies) =
+                    self.dependency_events(ns, id, params.since)?;
+                // The tier's reads are separate statements. If the item was
+                // resolved between them it has no events left: leave it out
+                // rather than list an item with nothing to review.
+                if dependencies.is_empty() {
+                    continue;
+                }
                 items.push(ReviewItem {
                     key: review_item_key(ReviewReason::DependencyChanged, std::slice::from_ref(id)),
                     reason: ReviewReason::DependencyChanged,
                     members: vec![self.review_member(id, now_ts)?],
                     similarity: None,
                     drift: Vec::new(),
-                    dependencies: self.dependency_events(ns, id, params.since)?,
+                    dependencies,
+                    more_dependencies,
                 });
             }
             truncated |= dependency_count > dependency_ids.len() as u64;
@@ -368,6 +391,7 @@ impl SqliteStore {
                         similarity: Some(similarity),
                         drift: Vec::new(),
                         dependencies: Vec::new(),
+                        more_dependencies: 0,
                     });
                 }
                 break; // one pair per anchor per sweep
@@ -411,6 +435,7 @@ impl SqliteStore {
                 similarity: None,
                 drift: Vec::new(),
                 dependencies: Vec::new(),
+                more_dependencies: 0,
             });
         }
         truncated |= low_count > low_ids.len() as u64;
@@ -452,6 +477,7 @@ impl SqliteStore {
                 similarity: None,
                 drift: Vec::new(),
                 dependencies: Vec::new(),
+                more_dependencies: 0,
             });
         }
         truncated |= stale_count > stale_ids.len() as u64;
@@ -474,14 +500,14 @@ impl SqliteStore {
         ns: &Namespace,
         id: &MemoryId,
         since: Option<u64>,
-    ) -> Result<Vec<rb_types::DependencyEvent>> {
+    ) -> Result<(Vec<rb_types::DependencyEvent>, u32)> {
         let since_frag = if since.is_some() {
             " AND o.seq > ?3"
         } else {
             ""
         };
         let sql = format!(
-            "SELECT l.target_id, o.op, o.at, d.summary
+            "SELECT l.target_id, o.op, o.at, d.summary, o.seq
              FROM memory_links l
              JOIN memories d ON d.memory_id = l.target_id
              JOIN memory_oplog o ON o.memory_id = l.target_id
@@ -505,12 +531,13 @@ impl SqliteStore {
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })
             .map_err(storage_err)?;
         let mut out: Vec<rb_types::DependencyEvent> = Vec::new();
         for row in rows {
-            let (dependency, op, at, summary) = row.map_err(storage_err)?;
+            let (dependency, op, at, summary, seq) = row.map_err(storage_err)?;
             let event = match op.as_str() {
                 "supersede" => rb_types::DependencyEventKind::Superseded,
                 "archive" => rb_types::DependencyEventKind::Archived,
@@ -525,9 +552,17 @@ impl SqliteStore {
                 event,
                 at,
                 summary,
+                seq: u64::try_from(seq).unwrap_or(0),
             });
         }
-        Ok(out)
+        // Oldest first, bounded: the rest are counted and come up once the
+        // listed ones are resolved (a resolution acknowledges only what it
+        // was shown).
+        let more = out
+            .len()
+            .saturating_sub(rb_types::REVIEW_MAX_DEPENDENCY_EVENTS);
+        out.truncate(rb_types::REVIEW_MAX_DEPENDENCY_EVENTS);
+        Ok((out, u32::try_from(more).unwrap_or(u32::MAX)))
     }
 
     /// Which of `ids` in `ns` are live and have an unreviewed dependency
@@ -850,13 +885,30 @@ impl SqliteStore {
         details: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        self.record_review_resolution_up_to(ns, key, details, now, None)
+    }
+
+    /// [`Self::record_review_resolution`] for a reviewer who saw the item's
+    /// evidence only up to oplog position `reviewed_seq`
+    /// (`ReviewItem::reviewed_seq`). The resolution acknowledges events up
+    /// to that position and no later one, so an event that arrived while the
+    /// reviewer was deciding is not cleared unseen: the item is listed again
+    /// with it. `None` acknowledges everything recorded so far.
+    pub fn record_review_resolution_up_to(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        details: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        reviewed_seq: Option<u64>,
+    ) -> Result<()> {
         if key.trim().is_empty() {
             return Err(Error::InvalidArgument(
                 "review item key must not be empty".to_string(),
             ));
         }
         immediate_tx(&self.conn, || {
-            self.upsert_review_state(ns, key, now.timestamp(), None)?;
+            self.upsert_review_state_up_to(ns, key, now.timestamp(), None, reviewed_seq)?;
             self.append_review_oplog(ns, "review_resolve", details, now)
         })
     }
@@ -1141,6 +1193,20 @@ impl SqliteStore {
         reviewed_at: i64,
         snooze_until: Option<i64>,
     ) -> Result<()> {
+        self.upsert_review_state_up_to(ns, key, reviewed_at, snooze_until, None)
+    }
+
+    /// `reviewed_up_to` caps the recorded position (see
+    /// [`Self::record_review_resolution_up_to`]); it can never raise it past
+    /// the log's end or lower it below a position already recorded.
+    fn upsert_review_state_up_to(
+        &self,
+        ns: &Namespace,
+        key: &str,
+        reviewed_at: i64,
+        snooze_until: Option<i64>,
+        reviewed_up_to: Option<u64>,
+    ) -> Result<()> {
         self.conn
             .execute(
                 // `reviewed_seq` is the oplog position of a real resolution:
@@ -1151,15 +1217,23 @@ impl SqliteStore {
                    (item_key, namespace, reviewed_at, snooze_until, reviewed_seq)
                  VALUES (?1, ?2, ?3, ?4,
                          CASE WHEN ?4 IS NULL
-                              THEN (SELECT COALESCE(MAX(seq), 0) FROM memory_oplog) END)
+                              THEN MIN((SELECT COALESCE(MAX(seq), 0) FROM memory_oplog),
+                                       COALESCE(?5, 9223372036854775807)) END)
                  ON CONFLICT(item_key) DO UPDATE SET
                    namespace = excluded.namespace,
                    reviewed_at = excluded.reviewed_at,
                    snooze_until = excluded.snooze_until,
                    reviewed_seq = CASE WHEN excluded.snooze_until IS NULL
-                                       THEN excluded.reviewed_seq
+                                       THEN MAX(excluded.reviewed_seq,
+                                                COALESCE(review_state.reviewed_seq, 0))
                                        ELSE review_state.reviewed_seq END",
-                rusqlite::params![key, ns.as_db_string(), reviewed_at, snooze_until],
+                rusqlite::params![
+                    key,
+                    ns.as_db_string(),
+                    reviewed_at,
+                    snooze_until,
+                    reviewed_up_to.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
+                ],
             )
             .map_err(storage_err)?;
         Ok(())
@@ -3043,14 +3117,61 @@ mod review_tests {
         assert_eq!(flagged(&store)[0].1.len(), 1);
     }
 
+    /// PR #120 review: "before the link existed" is decided by commit order,
+    /// not by timestamps, which are whole seconds and equal here.
     #[test]
-    fn a_dependency_retired_before_the_link_existed_does_not_flag() {
+    fn link_and_event_order_is_decided_by_sequence_within_one_second() {
+        use rb_types::{DependencyEventKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        // Retired first, linked after, same second: written knowing it.
+        let old = plain(&store, "a decision retired a moment ago");
+        let knowing = plain(&store, "written knowingly building on it");
+        store.archive_memory(&old).unwrap();
+        link(&store, &knowing, &old, LinkType::DerivedFrom);
+        // Linked first, retired after, same second: a real event.
+        let current = plain(&store, "a decision still in force");
+        let surprised = plain(&store, "built on the decision in force");
+        link(&store, &surprised, &current, LinkType::DerivedFrom);
+        store.archive_memory(&current).unwrap();
+        let same_second: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(DISTINCT at) FROM memory_oplog WHERE op IN ('archive', 'link')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(same_second <= 2, "the fixture is meant to share timestamps");
+
+        assert_eq!(
+            flagged(&store),
+            vec![(surprised, vec![(current, DependencyEventKind::Archived)])]
+        );
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&knowing))
+            .unwrap()
+            .is_empty());
+
+        // Marked wrong after the link: flags, even though the retirement
+        // before the link did not.
+        store
+            .record_feedback(&old, rb_types::FeedbackKind::Wrong, None)
+            .unwrap();
+        assert!(flagged(&store)
+            .iter()
+            .any(|(dependent, events)| *dependent == knowing
+                && events == &vec![(old.clone(), DependencyEventKind::MarkedWrong)]));
+    }
+
+    /// An edge with no `link` oplog row (as on a merged memory, whose edges
+    /// are copied) falls back to comparing timestamps.
+    #[test]
+    fn an_edge_without_a_link_row_falls_back_to_timestamps() {
         use rb_types::LinkType;
         let store = SqliteStore::open_in_memory(8).unwrap();
-        let old = plain(&store, "a decision retired long ago");
-        let b = plain(&store, "written later, knowingly building on it");
+        let old = plain(&store, "retired long ago");
+        let b = plain(&store, "linked later");
         store.archive_memory(&old).unwrap();
-        // Backdate the retirement, then link.
         store
             .conn
             .execute(
@@ -3058,8 +3179,123 @@ mod review_tests {
                 [old.to_string()],
             )
             .unwrap();
-        link(&store, &b, &old, LinkType::DerivedFrom);
+        link(&store, &b, &old, LinkType::Extends);
+        store
+            .conn
+            .execute("DELETE FROM memory_oplog WHERE op = 'link'", [])
+            .unwrap();
         assert_eq!(flagged(&store), vec![]);
+        // Bring the retirement forward past the link: now it counts.
+        store
+            .conn
+            .execute(
+                "UPDATE memory_oplog SET at = at + 7200 WHERE memory_id = ?1",
+                [old.to_string()],
+            )
+            .unwrap();
+        assert_eq!(flagged(&store).len(), 1);
+    }
+
+    /// PR #120 review: keep acknowledges the events the reviewer was shown,
+    /// not one that arrived while they were deciding.
+    #[test]
+    fn keep_acknowledges_only_the_events_that_were_listed() {
+        use rb_types::{DependencyEventKind, FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "first dependency");
+        let d = plain(&store, "second dependency");
+        let b = plain(&store, "depends on both");
+        link(&store, &b, &a, LinkType::Extends);
+        link(&store, &b, &d, LinkType::Extends);
+        store.archive_memory(&a).unwrap();
+
+        // The reviewer is shown a's retirement...
+        let shown = dependency_items(&store).remove(0);
+        assert_eq!(shown.dependencies.len(), 1);
+        let reviewed = shown.reviewed_seq();
+        assert!(reviewed.is_some());
+        // ...and d is marked wrong before they answer.
+        store
+            .record_feedback(&d, FeedbackKind::Wrong, None)
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        store
+            .record_review_resolution_up_to(&ns(), &shown.key, "{}", now, reviewed)
+            .unwrap();
+        assert_eq!(
+            flagged(&store),
+            vec![(
+                b.clone(),
+                vec![(d.clone(), DependencyEventKind::MarkedWrong)]
+            )],
+            "the unseen event is still pending, and only it"
+        );
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&b))
+            .unwrap()
+            .contains(&b));
+
+        // An older watermark cannot undo what was already acknowledged.
+        store
+            .record_review_resolution_up_to(&ns(), &shown.key, "{}", now, Some(1))
+            .unwrap();
+        assert_eq!(flagged(&store)[0].1.len(), 1);
+
+        // Resolving the re-listed item clears it.
+        let again = dependency_items(&store).remove(0);
+        store
+            .record_review_resolution_up_to(&ns(), &again.key, "{}", now, again.reviewed_seq())
+            .unwrap();
+        assert_eq!(flagged(&store), vec![]);
+        // With no watermark, everything recorded so far is acknowledged.
+        store
+            .record_feedback(&d, FeedbackKind::Wrong, None)
+            .unwrap();
+        assert_eq!(flagged(&store).len(), 1);
+        store
+            .record_review_resolution(&ns(), &again.key, "{}", now)
+            .unwrap();
+        assert_eq!(flagged(&store), vec![]);
+    }
+
+    /// PR #120 review: one item lists a bounded number of events, counts the
+    /// rest, and shows them once the listed ones are resolved.
+    #[test]
+    fn an_item_lists_a_bounded_number_of_events_and_counts_the_rest() {
+        use rb_types::{LinkType, REVIEW_MAX_DEPENDENCY_EVENTS};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let dependent = plain(&store, "a summary that read many memories");
+        let total = REVIEW_MAX_DEPENDENCY_EVENTS + 5;
+        let mut retired = Vec::new();
+        for i in 0..total {
+            let dependency = plain(&store, &format!("source memory {i}"));
+            link(&store, &dependent, &dependency, LinkType::DerivedFrom);
+            retired.push(dependency);
+        }
+        for dependency in &retired {
+            store.archive_memory(dependency).unwrap();
+        }
+        let first = dependency_items(&store).remove(0);
+        assert_eq!(first.dependencies.len(), REVIEW_MAX_DEPENDENCY_EVENTS);
+        assert_eq!(first.more_dependencies, 5);
+        // Oldest events first.
+        let listed: Vec<MemoryId> = first.dependencies.iter().map(|d| d.id.clone()).collect();
+        assert_eq!(listed, retired[..REVIEW_MAX_DEPENDENCY_EVENTS]);
+
+        store
+            .record_review_resolution_up_to(
+                &ns(),
+                &first.key,
+                "{}",
+                chrono::Utc::now(),
+                first.reviewed_seq(),
+            )
+            .unwrap();
+        let rest = dependency_items(&store).remove(0);
+        let listed: Vec<MemoryId> = rest.dependencies.iter().map(|d| d.id.clone()).collect();
+        assert_eq!(listed, retired[REVIEW_MAX_DEPENDENCY_EVENTS..]);
+        assert_eq!(rest.more_dependencies, 0);
     }
 
     /// Task 4.2 at the store: `derived_from` edges are never walked, so they

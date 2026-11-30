@@ -1143,11 +1143,7 @@ async fn review_interactive(
                 continue 'items;
             }
         };
-        let ids: Vec<rb_types::MemoryId> = item.members.iter().map(|m| m.id.clone()).collect();
-        match client
-            .resolve_review_item(item.reason, ids, action, threshold)
-            .await
-        {
+        match client.resolve_listed_item(item, action, threshold).await {
             Ok(resolution) => {
                 resolved += 1;
                 println!("{}", output::render_review_resolution(&resolution, false));

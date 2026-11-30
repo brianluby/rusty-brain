@@ -37,6 +37,10 @@ pub const REVIEW_DEMOTE_STEP: f32 = 0.15;
 pub const REVIEW_DEFAULT_SNOOZE_DAYS: u32 = 7;
 /// Hard ceiling for a snooze window so a typo cannot hide an item forever.
 pub const REVIEW_MAX_SNOOZE_DAYS: u32 = 365;
+/// Most dependency events listed on one `dependency_changed` item. A memory
+/// can depend on any number of others; without a bound a queue of such items
+/// would not fit in one reply. The rest are counted, not dropped.
+pub const REVIEW_MAX_DEPENDENCY_EVENTS: usize = 20;
 /// Default bound on queue items per sweep (the `batch_limit` precedent).
 pub const REVIEW_DEFAULT_LIMIT: u32 = 50;
 /// Hard ceiling for the per-sweep item bound.
@@ -112,6 +116,11 @@ pub struct DependencyEvent {
     /// The dependency's stored summary; renderers redact before display.
     #[serde(default)]
     pub summary: String,
+    /// Position of the event in the daemon's operation log. A resolution
+    /// that names the highest `seq` it was shown acknowledges the events up
+    /// to it and no later one.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 impl ReviewReason {
@@ -193,6 +202,20 @@ pub struct ReviewItem {
     /// (dependency-changed items only), oldest event first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<DependencyEvent>,
+    /// How many further dependency events exist beyond the
+    /// [`REVIEW_MAX_DEPENDENCY_EVENTS`] listed. They are listed once the
+    /// shown ones are resolved.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub more_dependencies: u32,
+}
+
+impl ReviewItem {
+    /// The highest dependency-event position this item shows: what a
+    /// resolution of the item has actually reviewed. `None` for items of
+    /// other reasons.
+    pub fn reviewed_seq(&self) -> Option<u64> {
+        self.dependencies.iter().map(|event| event.seq).max()
+    }
 }
 
 /// A documented non-interactive policy (REV-3 `--policy`).
@@ -248,6 +271,10 @@ impl ReviewPolicy {
             _ => None,
         }
     }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -529,6 +556,7 @@ mod tests {
             similarity: Some(0.97),
             drift: Vec::new(),
             dependencies: Vec::new(),
+            more_dependencies: 0,
         }
     }
 
@@ -603,6 +631,7 @@ mod tests {
                 None,
             )],
             dependencies: Vec::new(),
+            more_dependencies: 0,
         }
     }
 
@@ -618,7 +647,9 @@ mod tests {
                 event: DependencyEventKind::Superseded,
                 at: 1_700_000_000,
                 summary: "the retired decision".to_string(),
+                seq: 7,
             }],
+            more_dependencies: 0,
         }
     }
 
@@ -830,6 +861,7 @@ mod tests {
             similarity: None,
             drift: Vec::new(),
             dependencies: Vec::new(),
+            more_dependencies: 0,
         };
         assert_eq!(ReviewPolicy::AutoMergeDups.plan_action(&low), None);
     }
@@ -845,6 +877,7 @@ mod tests {
             similarity: None,
             drift: Vec::new(),
             dependencies: Vec::new(),
+            more_dependencies: 0,
         };
         assert_eq!(
             ReviewPolicy::DemoteLowConfidence.plan_action(&low),
@@ -865,6 +898,7 @@ mod tests {
             similarity: None,
             drift: Vec::new(),
             dependencies: Vec::new(),
+            more_dependencies: 0,
         };
         assert_eq!(ReviewPolicy::DemoteLowConfidence.plan_action(&stale), None);
         let dup = pair_item(ReviewReason::NearDuplicate, &a, &b);

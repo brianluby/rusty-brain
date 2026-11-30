@@ -69,6 +69,10 @@ A `dependency_changed` item SHALL accept `keep`, `archive`, `demote` and `snooze
 - **WHEN** B was kept after A was superseded and B's other dependency D is later marked wrong
 - **THEN** B is listed again naming D
 
+#### Scenario: Keep does not clear an event the reviewer was not shown
+- **WHEN** B is listed naming A, D is then marked wrong, and the reviewer keeps the item as it was listed
+- **THEN** B is listed again naming D
+
 #### Scenario: Merge is rejected
 - **WHEN** a reviewer resolves a `dependency_changed` item with `merge`
 - **THEN** the resolution is rejected with a validation error

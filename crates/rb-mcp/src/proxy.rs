@@ -517,7 +517,7 @@ fn render_indexed_results(results: &[rb_types::SearchResult], now: DateTime<Utc>
         // Rests on a superseded, archived or disputed memory and has not
         // been reviewed since (openspec `dependency-review`).
         let dependency = if r.dependency_review {
-            " ⚠ dependency retired"
+            " ⚠ dependency retired or disputed"
         } else {
             ""
         };
@@ -871,7 +871,10 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(
-            content.text.matches("⚠ dependency retired").count(),
+            content
+                .text
+                .matches("⚠ dependency retired or disputed")
+                .count(),
             1,
             "exactly the flagged hit is marked: {}",
             content.text

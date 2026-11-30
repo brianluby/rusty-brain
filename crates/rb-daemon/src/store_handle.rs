@@ -326,6 +326,8 @@ enum WriteCommand {
         namespace: Namespace,
         key: String,
         details: String,
+        /// Acknowledge evidence only up to this oplog position.
+        reviewed_seq: Option<u64>,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Reaffirm a memory with drifted anchors: re-stamp the hashes and write
@@ -1490,11 +1492,25 @@ impl StoreHandle {
         key: String,
         details: String,
     ) -> Result<()> {
+        self.record_review_resolution_up_to(namespace, key, details, None)
+            .await
+    }
+
+    /// [`Self::record_review_resolution`], acknowledging the item's evidence
+    /// only up to oplog position `reviewed_seq` (what the reviewer saw).
+    pub async fn record_review_resolution_up_to(
+        &self,
+        namespace: Namespace,
+        key: String,
+        details: String,
+        reviewed_seq: Option<u64>,
+    ) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         let cmd = WriteCommand::ReviewResolutionRecord {
             namespace,
             key,
             details,
+            reviewed_seq,
             reply,
         };
         self.send_write(cmd, rx).await
@@ -2664,6 +2680,7 @@ fn writer_loop(
                 namespace,
                 key,
                 details,
+                reviewed_seq,
                 reply,
             } => {
                 let report = run_store_op(
@@ -2671,7 +2688,15 @@ fn writer_loop(
                     &db_path,
                     embedding_dim,
                     embedding_model.as_deref(),
-                    |s| s.record_review_resolution(&namespace, &key, &details, chrono::Utc::now()),
+                    |s| {
+                        s.record_review_resolution_up_to(
+                            &namespace,
+                            &key,
+                            &details,
+                            chrono::Utc::now(),
+                            reviewed_seq,
+                        )
+                    },
                 );
                 let writer_usable = report.writer_usable;
                 let _ = reply.send(report.result);

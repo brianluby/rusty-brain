@@ -1093,6 +1093,12 @@ pub fn render_review_item(item: &rb_types::ReviewItem, position: usize, total: u
             redact(&dependency.summary)
         ));
     }
+    if item.more_dependencies > 0 {
+        out.push_str(&format!(
+            "     and {} more; they are listed once these are resolved\n",
+            item.more_dependencies
+        ));
+    }
     for observation in &item.drift {
         let lines = match (observation.start_line, observation.end_line) {
             (Some(start), Some(end)) if start != end => format!(":{start}-{end}"),
@@ -1743,6 +1749,7 @@ mod tests {
                 similarity: Some(0.97),
                 drift: Vec::new(),
                 dependencies: Vec::new(),
+                more_dependencies: 0,
             }],
             totals: rb_types::ReviewTotals {
                 contradictions: 0,
@@ -1775,7 +1782,9 @@ mod tests {
             event: rb_types::DependencyEventKind::MarkedWrong,
             at: 1_700_000_000,
             summary: "the old decision, key sk-abc123def456ghi789jkl012mno".to_string(),
+            seq: 12,
         }];
+        item.more_dependencies = 3;
         plan.totals.dependency_changed = 1;
         plan.policy = None;
         plan.planned.clear();
@@ -1787,6 +1796,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("dependency-changed 1"), "{out}");
+        assert!(out.contains("and 3 more"), "{out}");
         assert!(!out.contains("sk-abc123"), "summaries are redacted: {out}");
         let json = render_review_plan(&plan, true);
         assert!(json.contains("\"marked_wrong\""), "{json}");
