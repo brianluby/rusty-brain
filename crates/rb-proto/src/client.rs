@@ -1086,6 +1086,10 @@ where
     /// item is identified by `reason` + member `ids`; the daemon recomputes
     /// the canonical key, validates the action fail-closed, and applies it
     /// atomically through the existing primitives.
+    ///
+    /// This sends no evidence position, so the daemon refuses a keep or
+    /// demote of a `dependency_changed` item through it. Resolve those with
+    /// [`Self::resolve_listed_item`], from the item as it was listed.
     pub async fn resolve_review_item(
         &mut self,
         reason: rb_types::ReviewReason,

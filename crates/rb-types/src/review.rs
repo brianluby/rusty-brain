@@ -41,6 +41,10 @@ pub const REVIEW_MAX_SNOOZE_DAYS: u32 = 365;
 /// can depend on any number of others; without a bound a queue of such items
 /// would not fit in one reply. The rest are counted, not dropped.
 pub const REVIEW_MAX_DEPENDENCY_EVENTS: usize = 20;
+/// Most characters of a dependency's summary carried on a review item. The
+/// item names the dependency by id; the summary is a reminder, not the
+/// evidence, and an unbounded one per event would not fit in a reply.
+pub const REVIEW_DEPENDENCY_SUMMARY_CHARS: usize = 200;
 /// Default bound on queue items per sweep (the `batch_limit` precedent).
 pub const REVIEW_DEFAULT_LIMIT: u32 = 50;
 /// Hard ceiling for the per-sweep item bound.

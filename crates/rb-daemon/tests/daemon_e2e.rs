@@ -2891,13 +2891,35 @@ async fn dependency_review_flags_marks_and_resolves_over_the_wire() {
         .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
 
-    // Keep clears the item and the mark; ranking is exactly what it was
-    // while the mark was shown, so the mark never moved anything.
-    for id in [&rounding, &summary] {
+    // A keep that does not say what was reviewed is refused: it would
+    // acknowledge events the reviewer may never have been shown.
+    let err = client
+        .resolve_review_item(
+            ReviewReason::DependencyChanged,
+            vec![rounding.clone()],
+            ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument(m) if m.contains("reviewed_seq")),
+        "{err:?}"
+    );
+    assert_eq!(dependency_items(&mut client).await.len(), 2);
+
+    // Keep, of each item as listed, clears the item and the mark; ranking
+    // is exactly what it was while the mark was shown, so the mark never
+    // moved anything.
+    for item in dependency_items(&mut client).await {
+        assert!(item.reviewed_seq().is_some());
         let resolution = client
-            .resolve_review_item(
-                ReviewReason::DependencyChanged,
-                vec![id.clone()],
+            .resolve_listed_item(
+                &item,
                 ReviewAction::Keep {
                     bump: false,
                     observations: Vec::new(),

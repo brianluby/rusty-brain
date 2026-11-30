@@ -135,6 +135,27 @@ impl SqliteStore {
         params: &ReviewQueueParams,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<ReviewPlan> {
+        // One read transaction for the whole queue: every tier reads a
+        // count, then ids, then per-item detail, and a resolution committed
+        // between those reads would otherwise make them disagree (a count
+        // one too high reports a truncation that did not happen; an item
+        // listed with nothing left to review). A caller already inside a
+        // transaction keeps its own snapshot.
+        if !self.conn.is_autocommit() {
+            return self.review_queue_in_snapshot(ns, params, now);
+        }
+        let snapshot = self.conn.unchecked_transaction().map_err(storage_err)?;
+        let plan = self.review_queue_in_snapshot(ns, params, now)?;
+        snapshot.commit().map_err(storage_err)?;
+        Ok(plan)
+    }
+
+    fn review_queue_in_snapshot(
+        &self,
+        ns: &Namespace,
+        params: &ReviewQueueParams,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ReviewPlan> {
         if !params.threshold.is_finite()
             || params.threshold < REVIEW_MIN_THRESHOLD
             || params.threshold > 1.0
@@ -305,8 +326,7 @@ impl SqliteStore {
             )?;
             totals.dependency_changed = dependency_count;
             for id in &dependency_ids {
-                let (dependencies, more_dependencies) =
-                    self.dependency_events(ns, id, params.since)?;
+                let (dependencies, more_dependencies) = self.dependency_events(ns, id)?;
                 // The tier's reads are separate statements. If the item was
                 // resolved between them it has no events left: leave it out
                 // rather than list an item with nothing to review.
@@ -493,19 +513,18 @@ impl SqliteStore {
 
     /// The events that put `id` up for dependency review: for each memory it
     /// depends on, the latest unreviewed supersede, archive or wrong-feedback
-    /// event, oldest first. `since` restricts to events after that oplog
-    /// cursor, like the queue.
+    /// event, oldest first.
+    ///
+    /// Always ALL of the memory's unreviewed events, whatever `--since`
+    /// cursor selected the item. A resolution acknowledges everything up to
+    /// the highest position it was shown, so an older pending event that was
+    /// left out of the listing would be acknowledged without ever having
+    /// been shown.
     fn dependency_events(
         &self,
         ns: &Namespace,
         id: &MemoryId,
-        since: Option<u64>,
     ) -> Result<(Vec<rb_types::DependencyEvent>, u32)> {
-        let since_frag = if since.is_some() {
-            " AND o.seq > ?3"
-        } else {
-            ""
-        };
         let sql = format!(
             "SELECT l.target_id, o.op, o.at, d.summary, o.seq
              FROM memory_links l
@@ -515,14 +534,10 @@ impl SqliteStore {
                AND d.namespace = ?1
                AND o.seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
                                       WHERE rs.item_key = 'dependency_changed:' || ?2), 0)
-               {since_frag}
              ORDER BY o.seq"
         );
-        let mut params: Vec<rusqlite::types::Value> =
+        let params: Vec<rusqlite::types::Value> =
             vec![ns.as_db_string().into(), id.to_string().into()];
-        if let Some(since) = since {
-            params.push(i64::try_from(since).unwrap_or(i64::MAX).into());
-        }
         let mut stmt = self.conn.prepare(&sql).map_err(storage_err)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params), |r| {
@@ -551,7 +566,10 @@ impl SqliteStore {
                 id: dependency,
                 event,
                 at,
-                summary,
+                summary: summary
+                    .chars()
+                    .take(rb_types::REVIEW_DEPENDENCY_SUMMARY_CHARS)
+                    .collect(),
                 seq: u64::try_from(seq).unwrap_or(0),
             });
         }
@@ -3322,5 +3340,110 @@ mod review_tests {
         assert!(links
             .iter()
             .any(|l| l.link_type == LinkType::DerivedFrom && l.target_id == a));
+    }
+
+    /// PR #120 review: `--since` selects which items are listed, never which
+    /// of an item's events. An older pending event left out of the listing
+    /// would be acknowledged, unseen, by the watermark of a newer one.
+    #[test]
+    fn since_selects_items_but_an_item_always_shows_all_its_pending_events() {
+        use rb_types::{DependencyEventKind, FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = plain(&store, "first dependency");
+        let d = plain(&store, "second dependency");
+        let b = plain(&store, "depends on both");
+        let quiet_dependency = plain(&store, "retired before the cursor");
+        let quiet = plain(&store, "nothing new since the cursor");
+        link(&store, &b, &a, LinkType::Extends);
+        link(&store, &b, &d, LinkType::Extends);
+        link(&store, &quiet, &quiet_dependency, LinkType::Extends);
+        store.archive_memory(&a).unwrap();
+        store.archive_memory(&quiet_dependency).unwrap();
+        let cursor: i64 = store
+            .conn
+            .query_row("SELECT MAX(seq) FROM memory_oplog", [], |r| r.get(0))
+            .unwrap();
+        store
+            .record_feedback(&d, FeedbackKind::Wrong, None)
+            .unwrap();
+
+        let since = ReviewQueueParams {
+            since: Some(u64::try_from(cursor).unwrap()),
+            ..with_evidence()
+        };
+        let items: Vec<_> = queue(&store, &since)
+            .items
+            .into_iter()
+            .filter(|item| item.reason == ReviewReason::DependencyChanged)
+            .collect();
+        // Only the memory with something new since the cursor is listed...
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].members[0].id, b);
+        // ...with BOTH of its pending events, the older one included.
+        let events: Vec<_> = items[0]
+            .dependencies
+            .iter()
+            .map(|e| (e.id.clone(), e.event))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (a, DependencyEventKind::Archived),
+                (d, DependencyEventKind::MarkedWrong)
+            ]
+        );
+        // So keeping it as listed leaves nothing of b's unseen behind, and
+        // the other memory is still pending for an unrestricted review.
+        store
+            .record_review_resolution_up_to(
+                &ns(),
+                &items[0].key,
+                "{}",
+                chrono::Utc::now(),
+                items[0].reviewed_seq(),
+            )
+            .unwrap();
+        let rest = flagged(&store);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].0, quiet);
+    }
+
+    #[test]
+    fn a_dependency_summary_is_bounded_on_the_item() {
+        use rb_types::{LinkType, REVIEW_DEPENDENCY_SUMMARY_CHARS};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let long = "\u{1F9E0}".repeat(REVIEW_DEPENDENCY_SUMMARY_CHARS * 3);
+        let dependency = plain(&store, &long);
+        let dependent = plain(&store, "depends on a memory with a very long summary");
+        link(&store, &dependent, &dependency, LinkType::Extends);
+        store.archive_memory(&dependency).unwrap();
+        let item = dependency_items(&store).remove(0);
+        assert_eq!(
+            item.dependencies[0].summary.chars().count(),
+            REVIEW_DEPENDENCY_SUMMARY_CHARS
+        );
+        assert_eq!(item.dependencies[0].id, dependency);
+    }
+
+    /// The queue reads inside one snapshot, and still works for a caller
+    /// that is already inside a transaction.
+    #[test]
+    fn the_queue_reads_in_one_snapshot_and_nests_in_a_callers_transaction() {
+        use rb_types::LinkType;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let dependency = plain(&store, "a dependency");
+        let dependent = plain(&store, "its dependent");
+        link(&store, &dependent, &dependency, LinkType::Extends);
+        store.archive_memory(&dependency).unwrap();
+
+        let standalone = queue(&store, &with_evidence());
+        assert!(store.conn.is_autocommit(), "the snapshot is released");
+        let nested = super::super::internal::immediate_tx(&store.conn, || {
+            store.review_queue(&ns(), &with_evidence(), chrono::Utc::now())
+        })
+        .unwrap();
+        assert_eq!(nested.totals, standalone.totals);
+        assert_eq!(nested.items.len(), standalone.items.len());
+        assert!(!standalone.truncated);
     }
 }

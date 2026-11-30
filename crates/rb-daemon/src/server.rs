@@ -1439,6 +1439,24 @@ where
     use rb_types::{MemberConfidence, ReviewAction};
 
     action.validate(reason, ids)?;
+    // A dependency item is resolved against the evidence that was listed.
+    // Without the position the reviewer was shown up to, a keep or demote
+    // would acknowledge every event recorded so far, including ones that
+    // arrived after the listing and were never shown. Fail closed. (Archive
+    // retires the dependent, and snooze acknowledges nothing.)
+    if reason == rb_types::ReviewReason::DependencyChanged
+        && matches!(
+            action,
+            ReviewAction::Keep { .. } | ReviewAction::Demote { .. }
+        )
+        && reviewed_seq.is_none()
+    {
+        return Err(Error::InvalidArgument(
+            "resolving a dependency_changed item needs reviewed_seq, the highest event \
+             position the item listed; list the queue and resolve the item as listed"
+                .to_string(),
+        ));
+    }
     let key = rb_types::review_item_key(reason, ids);
 
     // Resolve-time revalidation of the claimed relationship (PR #63 TOCTOU
@@ -1863,6 +1881,41 @@ where
         params.threshold,
     )
     .await
+}
+
+/// A review plan that fits in one frame. Item count is bounded by the
+/// request's limit, but an item's size is not: member and dependency
+/// summaries, drift lists and up to 20 dependency events each add up, and a
+/// plan that does not fit would be rejected by the encoder and never reach
+/// the client. Whole items are dropped from the END of the queue (the lowest
+/// priority) until the reply fits, and the plan says it was truncated, so the
+/// client re-runs to continue. Items are never cut down: what a reviewer
+/// resolves is exactly what an item listed, and its evidence position stays
+/// valid. `totals` keep the full counts.
+fn bounded_review_response(mut plan: rb_types::ReviewPlan) -> Result<Response> {
+    loop {
+        let response = Response::ReviewPlanned { plan };
+        if history_frame_fits(&response)? {
+            return Ok(response);
+        }
+        let Response::ReviewPlanned { plan: oversized } = response else {
+            unreachable!("constructed as ReviewPlanned above");
+        };
+        plan = oversized;
+        if plan.items.is_empty() {
+            return Err(Error::Storage(
+                "review plan exceeds the wire byte budget with no items".to_string(),
+            ));
+        }
+        // Drop a quarter of the items each round, at least one.
+        let keep = plan.items.len() - (plan.items.len() / 4).max(1);
+        plan.items.truncate(keep);
+        let kept: std::collections::HashSet<&str> =
+            plan.items.iter().map(|item| item.key.as_str()).collect();
+        plan.planned
+            .retain(|planned| kept.contains(planned.key.as_str()));
+        plan.truncated = true;
+    }
 }
 
 fn history_frame_fits(response: &Response) -> Result<bool> {
@@ -2413,7 +2466,10 @@ where
                                 })
                                 .collect();
                         }
-                        Response::ReviewPlanned { plan }
+                        match bounded_review_response(plan) {
+                            Ok(response) => response,
+                            Err(e) => error_to_response(e),
+                        }
                     }
                     Err(e) => error_to_response(e),
                 }
@@ -3770,5 +3826,118 @@ mod tests {
         assert_eq!(outcome.skipped, 1, "the stale item is counted as skipped");
 
         handle.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod review_frame_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use rb_types::{
+        DependencyEvent, DependencyEventKind, MemoryId, PlannedResolution, ReviewAction,
+        ReviewItem, ReviewMember, ReviewPlan, ReviewReason, REVIEW_DEPENDENCY_SUMMARY_CHARS,
+        REVIEW_MAX_DEPENDENCY_EVENTS, REVIEW_MAX_LIMIT,
+    };
+
+    /// The largest dependency item the store produces: a full event list
+    /// with summaries at the bound, in four-byte characters.
+    fn largest_dependency_item() -> ReviewItem {
+        let id = MemoryId::new();
+        ReviewItem {
+            key: rb_types::review_item_key(
+                ReviewReason::DependencyChanged,
+                std::slice::from_ref(&id),
+            ),
+            reason: ReviewReason::DependencyChanged,
+            members: vec![ReviewMember {
+                id,
+                summary: "a summary that read many memories".to_string(),
+                ..Default::default()
+            }],
+            similarity: None,
+            drift: Vec::new(),
+            dependencies: (0..REVIEW_MAX_DEPENDENCY_EVENTS)
+                .map(|n| DependencyEvent {
+                    id: MemoryId::new(),
+                    event: DependencyEventKind::MarkedWrong,
+                    at: 1_800_000_000,
+                    summary: "\u{1F9E0}".repeat(REVIEW_DEPENDENCY_SUMMARY_CHARS),
+                    seq: n as u64 + 1,
+                })
+                .collect(),
+            more_dependencies: 5,
+        }
+    }
+
+    fn plan_of(count: usize) -> ReviewPlan {
+        let items: Vec<ReviewItem> = (0..count).map(|_| largest_dependency_item()).collect();
+        ReviewPlan {
+            planned: items
+                .iter()
+                .map(|item| PlannedResolution {
+                    key: item.key.clone(),
+                    action: ReviewAction::Snooze { days: 7 },
+                })
+                .collect(),
+            items,
+            ..Default::default()
+        }
+    }
+
+    /// PR #120 review: with summaries bounded, a full default-size queue of
+    /// the largest dependency items fits in one frame as it is.
+    #[test]
+    fn a_default_size_queue_of_the_largest_items_fits_untouched() {
+        let plan = plan_of(rb_types::REVIEW_DEFAULT_LIMIT as usize);
+        let Response::ReviewPlanned { plan: bounded } =
+            bounded_review_response(plan.clone()).unwrap()
+        else {
+            panic!("expected a review plan");
+        };
+        assert_eq!(bounded, plan);
+    }
+
+    /// At the maximum limit it does not fit, and is cut to whole items from
+    /// the high-priority end instead of being rejected by the encoder.
+    #[test]
+    fn a_maximum_size_queue_is_cut_to_whole_items_that_fit() {
+        let count = REVIEW_MAX_LIMIT as usize;
+        let plan = plan_of(count);
+        let original = plan.clone();
+        assert!(
+            !history_frame_fits(&Response::ReviewPlanned { plan: plan.clone() }).unwrap(),
+            "the fixture must be over the frame limit"
+        );
+        let response = bounded_review_response(plan).unwrap();
+        assert!(history_frame_fits(&response).unwrap());
+        let Response::ReviewPlanned { plan } = response else {
+            panic!("expected a review plan");
+        };
+        assert!(plan.truncated, "the client is told to re-run");
+        assert!(!plan.items.is_empty() && plan.items.len() < count);
+        // The highest-priority items survive, whole and in order.
+        assert_eq!(plan.items[..], original.items[..plan.items.len()]);
+        for item in &plan.items {
+            assert_eq!(item.dependencies.len(), REVIEW_MAX_DEPENDENCY_EVENTS);
+            assert_eq!(
+                item.reviewed_seq(),
+                Some(REVIEW_MAX_DEPENDENCY_EVENTS as u64)
+            );
+        }
+        // Planned actions only for items that are still listed.
+        assert_eq!(plan.planned.len(), plan.items.len());
+        assert_eq!(plan.planned[..], original.planned[..plan.items.len()]);
+    }
+
+    #[test]
+    fn a_plan_that_fits_is_returned_untouched() {
+        let plan = plan_of(3);
+        let Response::ReviewPlanned { plan: bounded } =
+            bounded_review_response(plan.clone()).unwrap()
+        else {
+            panic!("expected a review plan");
+        };
+        assert_eq!(bounded, plan);
+        assert!(!bounded.truncated);
     }
 }
