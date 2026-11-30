@@ -426,7 +426,9 @@ impl SqliteStore {
     /// the same transaction.
     ///
     /// Refused with [`Error::CannotReaffirm`] when a drifted anchor has no
-    /// fresh observation or its file is missing; nothing is written. A
+    /// fresh observation, its file is missing, or an `unchanged` observation
+    /// of a whole-file anchor does not match the stored hash; nothing is
+    /// written. A
     /// memory that is no longer drifted is a stale plan.
     ///
     /// The stored observation takes the repository `state` the fresh ones
@@ -469,11 +471,12 @@ impl SqliteStore {
                 }
                 Some(true) => {}
             }
-            let drifted: Vec<(i64, String, Option<i64>, Option<i64>)> = {
+            type Drifted = (i64, String, Option<i64>, Option<i64>, Option<String>);
+            let drifted: Vec<Drifted> = {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT a.id, a.path, a.start_line, a.end_line
+                        "SELECT a.id, a.path, a.start_line, a.end_line, a.file_hash
                          FROM anchor_observations o
                          JOIN memory_anchors a ON a.id = o.anchor_id
                          WHERE o.namespace = ?1 AND o.memory_id = ?2
@@ -483,7 +486,7 @@ impl SqliteStore {
                     .map_err(storage_err)?;
                 let rows = stmt
                     .query_map(rusqlite::params![ns_str, id_str], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .map_err(storage_err)?;
                 rows.collect::<std::result::Result<_, _>>()
@@ -496,7 +499,7 @@ impl SqliteStore {
                 )));
             }
             let mut restamped = 0u64;
-            for (anchor_id, path, start, end) in &drifted {
+            for (anchor_id, path, start, end, stored_hash) in &drifted {
                 let anchor_name = match (start, end) {
                     (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
                     _ => path.clone(),
@@ -520,6 +523,25 @@ impl SqliteStore {
                          memory instead"
                     )));
                 };
+                // An `unchanged` claim must agree with the stored hash. For a
+                // whole-file anchor that is checkable here: the file's hash
+                // must BE the stored one. A mismatch means the observation
+                // was taken against an older baseline (or is simply wrong),
+                // and accepting it would clear drift nobody looked at. A
+                // ranged anchor can be unchanged with a different file hash
+                // (its text survived an edit elsewhere), which only the
+                // client holding the file can tell, so it is accepted.
+                if observation.status == rb_types::AnchorStatus::Unchanged
+                    && start.is_none()
+                    && stored_hash.as_deref() != Some(current_hash)
+                {
+                    return Err(Error::CannotReaffirm(format!(
+                        "the observation of {anchor_name} is out of date: it reports the \
+                         file unchanged, but its content does not match the stored hash; \
+                         verify the file and keep again, or archive, supersede or \
+                         re-anchor the memory"
+                    )));
+                }
                 if observation.status == rb_types::AnchorStatus::Changed {
                     self.conn
                         .execute(
@@ -2501,5 +2523,96 @@ mod review_tests {
             Err(Error::StalePlan(_))
         ));
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
+    }
+
+    /// PR #119 review: an `unchanged` observation that disagrees with the
+    /// stored hash is stale (taken against an older baseline) and must not
+    /// clear the drift.
+    #[test]
+    fn reaffirm_refuses_an_unchanged_observation_that_contradicts_the_stored_hash() {
+        use rb_types::AnchorStatus;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let db = hashed("src/db.rs", 'a');
+        let id = insert(&store, &ns(), "about the db layer", |m| {
+            m.anchors = vec![db.clone()];
+        });
+        observe(&store, &id, &db, AnchorStatus::Changed, Some('c'));
+        let before = store.anchor_observations(&ns(), &id).unwrap();
+
+        // "Unchanged" at a hash that is not the stored one.
+        let delayed = rb_types::AnchorObservation::of(
+            id.clone(),
+            &db,
+            AnchorStatus::Unchanged,
+            Some(hash('f')),
+            None,
+        );
+        let err = store
+            .review_reaffirm(
+                &ns(),
+                &id,
+                &[delayed],
+                &Default::default(),
+                "{}",
+                chrono::Utc::now(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::CannotReaffirm(m) if m.contains("out of date")),
+            "{err:?}"
+        );
+        assert_eq!(store.anchor_observations(&ns(), &id).unwrap(), before);
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 1);
+
+        // The file really is back at the stored hash: accepted, no re-stamp.
+        let back = rb_types::AnchorObservation::of(
+            id.clone(),
+            &db,
+            AnchorStatus::Unchanged,
+            Some(hash('a')),
+            None,
+        );
+        let restamped = store
+            .review_reaffirm(
+                &ns(),
+                &id,
+                &[back],
+                &Default::default(),
+                "{}",
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(restamped, 0);
+        assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('a')));
+        assert_eq!(queue(&store, &extended()).totals.anchor_changed, 0);
+
+        // A ranged anchor may be unchanged at a different file hash (its
+        // text survived an edit elsewhere); the store cannot check that and
+        // accepts the client's reading.
+        let mut ranged = rb_types::MemoryAnchor::parse_file_spec("src/api.rs:2-3").unwrap();
+        ranged.file_hash = Some(hash('a'));
+        ranged.range_hash = Some(hash('b'));
+        let rid = insert(&store, &ns(), "about a range", |m| {
+            m.anchors = vec![ranged.clone()];
+        });
+        observe(&store, &rid, &ranged, AnchorStatus::Changed, Some('c'));
+        let survived = rb_types::AnchorObservation::of(
+            rid.clone(),
+            &ranged,
+            AnchorStatus::Unchanged,
+            Some(hash('d')),
+            Some(hash('e')),
+        );
+        store
+            .review_reaffirm(
+                &ns(),
+                &rid,
+                &[survived],
+                &Default::default(),
+                "{}",
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(stored_hash(&store, &rid, "src/api.rs"), Some(hash('a')));
     }
 }

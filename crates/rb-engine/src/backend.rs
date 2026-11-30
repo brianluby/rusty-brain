@@ -498,6 +498,18 @@ mod tests {
         }
     }
 
+    /// A backend that does not override `anchor_observations` stores none:
+    /// recall then decides staleness by the commit rule alone.
+    #[tokio::test]
+    async fn a_backend_without_observation_storage_reports_none() {
+        let backend = MockBackend::default();
+        let observations = backend
+            .anchor_observations(Namespace::Project("p".into()), vec![MemoryId::new()])
+            .await
+            .unwrap();
+        assert!(observations.is_empty());
+    }
+
     #[tokio::test]
     async fn mock_backend_round_trips_write_and_get() {
         let backend = MockBackend::default();

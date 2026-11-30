@@ -1153,23 +1153,12 @@ async fn review_interactive(
         // Keeping a memory whose anchored file changed is a reaffirmation:
         // send what the files look like now so the daemon can re-stamp the
         // hashes. A file that is gone cannot be reaffirmed.
-        let action = match action {
-            rb_types::ReviewAction::Keep { bump, .. }
-                if item.reason == rb_types::ReviewReason::AnchorChanged =>
-            {
-                match crate::anchors::fresh_observations(client, &cwd, item).await {
-                    Ok((observations, state)) => rb_types::ReviewAction::Keep {
-                        bump,
-                        observations,
-                        state,
-                    },
-                    Err(e) => {
-                        eprintln!("cannot reaffirm (item left in the queue): {e:#}");
-                        continue 'items;
-                    }
-                }
+        let action = match crate::anchors::reaffirm_action(client, &cwd, item, action).await {
+            Ok(action) => action,
+            Err(e) => {
+                eprintln!("cannot reaffirm (item left in the queue): {e:#}");
+                continue 'items;
             }
-            other => other,
         };
         let ids: Vec<rb_types::MemoryId> = item.members.iter().map(|m| m.id.clone()).collect();
         match client

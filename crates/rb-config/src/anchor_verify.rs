@@ -64,6 +64,49 @@ pub fn observed_repo_state(cwd: &Path, timeout: Duration) -> ObservedRepoState {
     }
 }
 
+/// Largest `git ls-files` listing accepted (64 MiB). A larger one is treated
+/// as unknown, never read in part.
+const TRACKED_LIST_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The paths git tracks under the worktree `root`, relative to it. `None`
+/// when git cannot say (no repository, a failed or timed-out call, a listing
+/// over the size limit).
+///
+/// A repository state (HEAD plus a clean worktree) says nothing about files
+/// git does not track: an untracked or ignored file can change without the
+/// state changing. An observation may therefore be labelled with a state
+/// only when its file is in this set; see [`split_state_bound`].
+#[must_use]
+pub fn tracked_files(root: &Path, timeout: Duration) -> Option<std::collections::HashSet<String>> {
+    let listing = crate::git_proc::run_git_bounded_with_output_limit(
+        root,
+        &["ls-files", "-z"],
+        timeout,
+        Some(TRACKED_LIST_MAX_BYTES),
+    )?;
+    Some(
+        listing
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .filter_map(|path| std::str::from_utf8(path).ok())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Split `observations` into those a repository state covers (their file is
+/// tracked) and the rest, which must be reported with no state. With no
+/// tracked set (`None`) nothing is covered.
+#[must_use]
+pub fn split_state_bound(
+    observations: Vec<AnchorObservation>,
+    tracked: Option<&std::collections::HashSet<String>>,
+) -> (Vec<AnchorObservation>, Vec<AnchorObservation>) {
+    observations
+        .into_iter()
+        .partition(|observation| tracked.is_some_and(|set| set.contains(&observation.path)))
+}
+
 /// The directory anchor paths are relative to: the git worktree root when
 /// `cwd` is inside one (anchors are repo-relative by convention), otherwise
 /// `cwd` itself.
@@ -361,5 +404,92 @@ mod tests {
         let state = observed_repo_state(dir.path(), Duration::from_secs(2));
         assert_eq!(state, ObservedRepoState::default());
         assert!(!state.worktree_clean, "unknown is never reported as clean");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// PR #119 review: the repository state does not cover untracked or
+    /// ignored files, so their observations must not be labelled with it.
+    #[test]
+    fn only_tracked_files_are_covered_by_the_repository_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/tracked.rs"), "tracked\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        git(root, &["init"]);
+        git(root, &["add", "src/tracked.rs", ".gitignore"]);
+        git(root, &["commit", "-m", "initial"]);
+        std::fs::write(root.join("untracked.rs"), "untracked\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "ignored\n").unwrap();
+        let timeout = Duration::from_secs(10);
+
+        let tracked = tracked_files(root, timeout).expect("a repository");
+        assert!(tracked.contains("src/tracked.rs"));
+        assert!(!tracked.contains("untracked.rs") && !tracked.contains("ignored.txt"));
+
+        // The premise of the finding: editing an untracked or ignored file
+        // leaves the snapshot exactly as it was.
+        let before = repo_snapshot(root, timeout).unwrap();
+        assert!(before.clean_worktree);
+        std::fs::write(root.join("untracked.rs"), "edited\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "edited\n").unwrap();
+        assert_eq!(repo_snapshot(root, timeout).unwrap(), before);
+
+        let id = MemoryId::new();
+        let observations: Vec<AnchorObservation> =
+            ["src/tracked.rs", "untracked.rs", "ignored.txt"]
+                .into_iter()
+                .map(|path| {
+                    AnchorObservation::of(
+                        id.clone(),
+                        &file_anchor(path),
+                        AnchorStatus::Unchanged,
+                        Some(content_hash(b"x")),
+                        None,
+                    )
+                })
+                .collect();
+        let paths = |list: &[AnchorObservation]| -> Vec<String> {
+            list.iter().map(|o| o.path.clone()).collect()
+        };
+        let (bound, unbound) = split_state_bound(observations.clone(), Some(&tracked));
+        assert_eq!(paths(&bound), ["src/tracked.rs"]);
+        assert_eq!(paths(&unbound), ["untracked.rs", "ignored.txt"]);
+        // When git cannot say what is tracked, nothing is covered.
+        let (bound, unbound) = split_state_bound(observations, None);
+        assert!(bound.is_empty());
+        assert_eq!(unbound.len(), 3);
+    }
+
+    #[test]
+    fn tracked_files_are_unknown_outside_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(tracked_files(dir.path(), Duration::from_secs(10)).is_none());
     }
 }

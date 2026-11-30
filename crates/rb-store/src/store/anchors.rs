@@ -584,4 +584,54 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0, "no anchor or observation row outlives the memory");
     }
+
+    #[test]
+    fn observations_of_many_memories_are_grouped_and_scoped() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let ns = Namespace::Project("many".into());
+        let other = Namespace::Project("elsewhere".into());
+        let a = seed(
+            &store,
+            &ns,
+            vec![hashed("src/a.rs", 'a'), hashed("src/b.rs", 'b')],
+        );
+        let b = seed(&store, &ns, vec![hashed("src/c.rs", 'c')]);
+        let unobserved = seed(&store, &ns, vec![hashed("src/d.rs", 'd')]);
+        let foreign = seed(&store, &other, vec![hashed("src/e.rs", 'e')]);
+        let observe = |ns: &Namespace, note: &MemoryNote, status: AnchorStatus| {
+            let observations: Vec<AnchorObservation> = note
+                .anchors
+                .iter()
+                .map(|anchor| {
+                    let current = (status != AnchorStatus::Missing).then(|| hash('f'));
+                    AnchorObservation::of(note.id.clone(), anchor, status, current, None)
+                })
+                .collect();
+            store
+                .record_anchor_observations(ns, &observations, &state("head"), NOW)
+                .unwrap();
+        };
+        observe(&ns, &a, AnchorStatus::Changed);
+        observe(&ns, &b, AnchorStatus::Missing);
+        observe(&other, &foreign, AnchorStatus::Changed);
+
+        let ids = [
+            a.id.clone(),
+            b.id.clone(),
+            unobserved.id.clone(),
+            foreign.id.clone(),
+        ];
+        let many = store.anchor_observations_many(&ns, &ids).unwrap();
+        assert_eq!(many.len(), 2, "unobserved and foreign memories are absent");
+        assert_eq!(many[&a.id].len(), 2);
+        assert!(many[&a.id]
+            .iter()
+            .all(|o| o.observation.status == AnchorStatus::Changed && o.state == state("head")));
+        assert_eq!(many[&b.id].len(), 1);
+        assert_eq!(many[&b.id][0].observation.status, AnchorStatus::Missing);
+        // The same call scoped to the other namespace sees only its own.
+        let elsewhere = store.anchor_observations_many(&other, &ids).unwrap();
+        assert_eq!(elsewhere.keys().collect::<Vec<_>>(), vec![&foreign.id]);
+        assert!(store.anchor_observations_many(&ns, &[]).unwrap().is_empty());
+    }
 }

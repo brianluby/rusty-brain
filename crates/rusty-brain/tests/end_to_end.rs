@@ -1657,20 +1657,28 @@ fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
                 .find(|item| item.reason == rb_types::ReviewReason::AnchorChanged)
                 .expect("a drift item")
                 .clone();
-            let (observations, state) =
-                rusty_brain::anchors::fresh_observations(&mut client, &project, &item).await?;
+            // The same step the interactive loop takes for `keep`.
+            let action = rusty_brain::anchors::reaffirm_action(
+                &mut client,
+                &project,
+                &item,
+                rb_types::ReviewAction::Keep {
+                    bump: false,
+                    observations: Vec::new(),
+                    state: None,
+                },
+            )
+            .await?;
+            // Any other action passes through untouched.
+            let snooze = rb_types::ReviewAction::Snooze { days: 3 };
+            assert_eq!(
+                rusty_brain::anchors::reaffirm_action(&mut client, &project, &item, snooze.clone())
+                    .await?,
+                snooze
+            );
             let ids = item.members.iter().map(|m| m.id.clone()).collect();
             client
-                .resolve_review_item(
-                    item.reason,
-                    ids,
-                    rb_types::ReviewAction::Keep {
-                        bump: false,
-                        observations,
-                        state,
-                    },
-                    None,
-                )
+                .resolve_review_item(item.reason, ids, action, None)
                 .await
                 .map_err(anyhow::Error::from)
         })

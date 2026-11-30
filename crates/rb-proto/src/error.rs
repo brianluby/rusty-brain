@@ -128,6 +128,19 @@ mod tests {
     }
 
     #[test]
+    fn cannot_reaffirm_round_trips_with_its_guidance_and_display() {
+        let guidance = "src/gone.rs is missing; archive it instead";
+        let display = Error::CannotReaffirm(guidance.into()).to_string();
+        let back = round_trip(Error::CannotReaffirm(guidance.into()));
+        assert!(
+            matches!(&back, Error::CannotReaffirm(m) if m == guidance),
+            "{back:?}"
+        );
+        // The prefix is stripped on the way back, so it is not doubled.
+        assert_eq!(back.to_string(), display);
+    }
+
+    #[test]
     fn request_id_reused_round_trips_with_and_without_the_stored_memory() {
         let id = MemoryId::new();
         let with = Error::RequestIdReused {

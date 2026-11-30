@@ -1508,7 +1508,34 @@ where
                     )
                     .await?;
             }
-            if *bump {
+            if *bump && reason == rb_types::ReviewReason::AnchorChanged {
+                // The reaffirmation above is committed. A bump that fails
+                // now must not turn the reply into an error for a keep that
+                // did happen (a retry would get `stale_plan`): it is logged
+                // and left out of the reply's confidence list.
+                let note = &notes[0];
+                let confidence = (note.confidence + rb_types::REVIEW_KEEP_BUMP).clamp(0.0, 1.0);
+                match engine
+                    .update(
+                        note.id.clone(),
+                        rb_types::MemoryUpdates {
+                            confidence: Some(confidence),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => resolution.confidence.push(MemberConfidence {
+                        id: note.id.clone(),
+                        confidence,
+                    }),
+                    Err(e) => warn!(
+                        error = %e,
+                        memory = %note.id,
+                        "reaffirmed, but the confidence bump failed; not retried"
+                    ),
+                }
+            } else if *bump {
                 for note in &notes {
                     let confidence = (note.confidence + rb_types::REVIEW_KEEP_BUMP).clamp(0.0, 1.0);
                     engine

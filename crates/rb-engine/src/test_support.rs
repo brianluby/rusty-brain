@@ -27,6 +27,8 @@ pub(crate) struct MockBackend {
     fail_snapshot: std::sync::atomic::AtomicBool,
     changing_snapshot: std::sync::atomic::AtomicBool,
     snapshot_reads: std::sync::atomic::AtomicU64,
+    anchor_observations: Mutex<HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>,
+    fail_observations: std::sync::atomic::AtomicBool,
 }
 
 impl MockBackend {
@@ -50,6 +52,23 @@ impl MockBackend {
     /// the store's real-hop-distance contract (W1.5).
     pub fn set_graph_neighbors(&self, id: MemoryId, neighbors: Vec<(MemoryId, u8)>) {
         self.graph.lock().unwrap().insert(id, neighbors);
+    }
+
+    /// Stub the stored anchor observations of `id`.
+    pub fn set_anchor_observations(
+        &self,
+        id: MemoryId,
+        observations: Vec<rb_types::RecordedObservation>,
+    ) {
+        self.anchor_observations
+            .lock()
+            .unwrap()
+            .insert(id, observations);
+    }
+
+    pub fn set_fail_observations(&self, fail: bool) {
+        self.fail_observations
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn set_keyword_results(&self, ids: Vec<MemoryId>) {
@@ -410,6 +429,26 @@ impl MemoryBackend for MockBackend {
         Ok(ids
             .iter()
             .filter_map(|id| guard.get(id).filter(|n| n.namespace == ns).cloned())
+            .collect())
+    }
+
+    async fn anchor_observations(
+        &self,
+        _ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<HashMap<MemoryId, Vec<rb_types::RecordedObservation>>> {
+        if self
+            .fail_observations
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(rb_types::Error::Storage(
+                "anchor_observations forced failure".to_string(),
+            ));
+        }
+        let stored = self.anchor_observations.lock().unwrap();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| stored.get(&id).cloned().map(|o| (id, o)))
             .collect())
     }
 

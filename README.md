@@ -302,7 +302,9 @@ mark an entry `[stale]` when its file changed. Both need an upgraded,
 restarted daemon; against an older one anchors are stored without hashes.
 
 Once a pass has checked a memory's hashed files at the current commit with a
-clean worktree, recall and `context` decide `[stale]` from those files: stale
+clean worktree, recall and `context` decide `[stale]` from those files (files
+git does not track never count here, because they can change without the
+repository state changing): stale
 if one changed or is missing, current otherwise, even when unrelated commits
 have moved HEAD past the memory's commit anchor. `recall --json` says which
 rule fired in `stale_reason` (`anchor_changed` or `repo_state_changed`). Until
@@ -314,8 +316,12 @@ as `anchored file changed`, listing each file and what was found, ahead of
 near-duplicates and low-confidence items. In `rusty-brain review
 --interactive`, `keep` on such an item is a reaffirmation: the CLI re-reads
 the files (run it from the project) and the stored hashes are replaced with
-the current ones, so the memory is trusted again at once and until the file
-next changes.
+the current ones, which takes the item out of the review queue until a file
+changes again. For `[stale]` the rule above still applies: the reaffirmed
+files count at once when git tracks them and the worktree was clean, but the
+memory's other hashed files must have been checked at the current commit too,
+and a later commit hands the decision back to the commit rule until the next
+check.
 It is refused when a file is missing; archive the memory or supersede it with
 one anchored to the right file instead. `--policy` passes never touch these
 items.

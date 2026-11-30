@@ -73,6 +73,20 @@ mod tests {
     use rb_types::{Error, MemoryId};
 
     #[test]
+    fn cannot_reaffirm_is_client_safe_guidance() {
+        let guidance = "src/gone.rs is missing; archive, supersede or re-anchor the memory instead";
+        match error_to_response(Error::CannotReaffirm(guidance.into())) {
+            Response::Error { kind, message } => {
+                assert_eq!(kind, "cannot_reaffirm");
+                // Passed through verbatim, not the "internal error" sentinel:
+                // the message is what tells the reviewer what to do instead.
+                assert_eq!(message, format!("cannot reaffirm: {guidance}"));
+            }
+            other => panic!("expected Response::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn request_id_reused_is_client_safe_and_names_the_first_memory() {
         let id = MemoryId::new();
         let resp = error_to_response(Error::RequestIdReused {

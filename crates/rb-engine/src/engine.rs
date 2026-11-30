@@ -1450,10 +1450,14 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             for memory in &mut memories {
                 memory.contested = contested.contains(&memory.id);
             }
-            let repo_after = self.current_repo_snapshot().await;
+            // Load the observations BEFORE the closing repository read, so a
+            // HEAD that moves while they load fails the comparison below and
+            // retries; the verdicts are then never tied to a state older
+            // than the one reported.
             let observations = self
-                .observations_for(memories.iter(), repo_after.as_ref())
+                .observations_for(memories.iter(), repo_before.as_ref())
                 .await?;
+            let repo_after = self.current_repo_snapshot().await;
             let after = self.backend.corpus_snapshot(self.namespace.clone()).await?;
             if after != Some(before) || repo_before != repo_after {
                 continue;
@@ -4522,6 +4526,68 @@ mod tests {
             .unwrap();
         let hit = results.iter().find(|r| r.memory.id == id).unwrap();
         assert!(!hit.stale, "no provider = no staleness claim");
+    }
+
+    /// Recall takes verified file content over the commit rule when the
+    /// backend has it, keeps the commit rule on a backend that stores no
+    /// observations (the trait default), and fails open to the commit rule
+    /// when the observations cannot be read.
+    #[tokio::test]
+    async fn recall_staleness_uses_backend_observations_and_fails_open() {
+        use rb_types::{AnchorObservation, AnchorStatus, MemoryAnchor, StaleReason};
+        let mut file = MemoryAnchor::new(rb_types::AnchorKind::File, "src/db.rs").unwrap();
+        file.file_hash = Some("a".repeat(64));
+        let commit = MemoryAnchor::new(rb_types::AnchorKind::Commit, "aaaaaaaa").unwrap();
+        // HEAD has moved past the commit anchor; the worktree is clean.
+        let eng = engine().with_repo_state_provider(std::sync::Arc::new(
+            crate::FixedRepoState::new(Some(rb_types::RepoSnapshot::at("bbbbbbbb"))),
+        ));
+        let mut inp = input("observed anchor probe decision", 5);
+        inp.anchors = vec![commit, file.clone()];
+        let id = eng.remember(inp).await.unwrap();
+        let reason = || async {
+            let results = eng
+                .recall(
+                    "observed anchor probe",
+                    10,
+                    &rb_types::RecallFilter::default(),
+                )
+                .await
+                .unwrap();
+            let hit = results.iter().find(|r| r.memory.id == id).unwrap();
+            assert_eq!(hit.stale, hit.stale_reason.is_some());
+            hit.stale_reason
+        };
+        let observed = |status: AnchorStatus| rb_types::RecordedObservation {
+            observation: AnchorObservation::of(
+                id.clone(),
+                &file,
+                status,
+                Some("b".repeat(64)),
+                None,
+            ),
+            state: rb_types::ObservedRepoState {
+                head_commit: Some("bbbbbbbb".to_string()),
+                worktree_clean: true,
+            },
+        };
+
+        // A backend with no observations: the commit rule.
+        assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
+
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
+        assert_eq!(reason().await, None, "verified unchanged at this HEAD");
+
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Changed)]);
+        assert_eq!(reason().await, Some(StaleReason::AnchorChanged));
+
+        // Unreadable observations must not fail the recall or hide staleness.
+        eng.backend()
+            .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
+        eng.backend().set_fail_observations(true);
+        assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
     }
 
     #[tokio::test]
