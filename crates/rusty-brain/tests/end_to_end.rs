@@ -1650,7 +1650,7 @@ fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
             let mut client = rb_proto::Client::connect(&socket, ns.clone())
                 .await
                 .unwrap();
-            let plan = client.review_plan_extended(None, None, None).await.unwrap();
+            let plan = client.review_plan(None, None, None, None).await.unwrap();
             let item = plan
                 .items
                 .iter()
@@ -1723,4 +1723,94 @@ fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
     std::fs::write(project.join("src/db.rs"), "fn open() { other() }\n").unwrap();
     json(&["anchors", "verify", "--json"]);
     assert_eq!(drift_items(&json(&["review", "--json"])).len(), 1);
+}
+
+/// openspec `dependency-review` task 4.7: the documented commands run as
+/// written. Link a summary to a decision with `derived_from`, retire the
+/// decision, and the summary shows up for review and is marked in recall.
+#[test]
+fn dependency_review_runs_through_the_documented_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime").join("rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let text = |args: &[&str]| {
+        let out = cli(&exe, &socket, &db, dir.path(), "dependencies")
+            .args(args)
+            .output()
+            .expect("run rusty-brain");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json =
+        |args: &[&str]| serde_json::from_str::<serde_json::Value>(&text(args)).expect("JSON");
+    let remember = |content: &str| {
+        json(&["remember", content, "--json"])["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let decision = remember("Invoice totals are computed in integer cents");
+    let summary = remember("Session summary: rewrote the invoice totals export");
+    text(&["link", &summary, &decision, "--type", "derived_from"]);
+    let got = json(&["get", &summary, "--json"]);
+    assert!(
+        got["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target_id"] == decision.as_str()),
+        "{got}"
+    );
+    assert!(!text(&["review"]).contains("dependency retired"));
+
+    // Retire the decision.
+    text(&[
+        "remember",
+        "Invoice totals are computed in decimal with four places",
+        "--supersedes",
+        &decision,
+    ]);
+
+    let listing = text(&["review"]);
+    assert!(
+        listing.contains("dependency retired or disputed"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains(&format!("depends on {decision} (superseded")),
+        "{listing}"
+    );
+    let plan = json(&["review", "--json"]);
+    let item = plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["reason"] == "dependency_changed")
+        .expect("a dependency item");
+    assert_eq!(item["members"][0]["id"], summary.as_str());
+    assert_eq!(item["dependencies"][0]["event"], "superseded");
+
+    // Recall marks it, in text and in JSON.
+    let recalled = text(&["recall", "invoice totals export"]);
+    let line = recalled
+        .lines()
+        .find(|line| line.contains(&summary))
+        .expect("the summary is recalled");
+    assert!(line.contains("[dependency-review]"), "{recalled}");
+    let hits = json(&["recall", "invoice totals export", "--json"]);
+    let hit = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["memory"]["id"] == summary.as_str())
+        .unwrap();
+    assert_eq!(hit["dependency_review"], true);
 }

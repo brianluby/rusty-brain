@@ -298,8 +298,7 @@ session start in a project they launch the same pass in the background (not
 for the global namespace, where paths depend on the starting directory), and
 before
 injecting memories they check just those memories' files (within 100 ms) and
-mark an entry `[stale]` when its file changed. Both need an upgraded,
-restarted daemon; against an older one anchors are stored without hashes.
+mark an entry `[stale]` when its file changed.
 
 Once a pass has checked a memory's hashed files at the current commit with a
 clean worktree, recall and `context` decide `[stale]` from those files (files
@@ -326,14 +325,32 @@ It is refused when a file is missing; archive the memory or supersede it with
 one anchored to the right file instead. `--policy` passes never touch these
 items.
 
+**Dependencies between memories.** A memory depends on another when it has an
+`extends`, `implements` or `derived_from` link to it (`references` and
+`contradicts` are not dependencies). `derived_from` records provenance: the
+first memory was produced using the second. It never affects recall ranking.
+
+```bash
+rusty-brain link <summary-id> <decision-id> --type derived_from
+```
+
+When a memory is superseded, archived or marked `wrong`, the memories that
+depend on it appear in `rusty-brain review` as `dependency retired or
+disputed`, naming the dependency and what happened to it. Until someone
+reviews them, `recall` and `context` show them with `[dependency-review]`
+(`"dependency_review": true` under `--json`); their rank does not change.
+`keep` records that you checked the memory against that event, so it does not
+come back for it; a later event on the same or another dependency lists it
+again. Only direct dependents are flagged: a memory that depends on a flagged
+one is listed only if the flagged one is itself retired or marked wrong.
+`--policy` passes never touch these items.
+
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
 `remember` with the same id and identical arguments prints the original memory
 id (with `"replay":true` under `--json`) and writes nothing; the same id with
 any different argument is rejected as `request id reused with different
-arguments`. A write that fails does not use up its id. The daemon must be
-upgraded and restarted to honor request ids; against an older daemon the CLI
-warns and stores without one.
+arguments`. A write that fails does not use up its id.
 
 `human_curated` defaults to false. It protects authored state from automatic
 duplicate collapse, policy review, importance/confidence maintenance and retention.

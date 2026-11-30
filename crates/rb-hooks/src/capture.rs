@@ -754,9 +754,8 @@ async fn prepare_prompt(
             delivery.entries.iter().any(|(id, fingerprint)| {
                 id == &result.memory.id
                     && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_for(
-                            &result.memory,
-                            result.stale,
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            result,
                             context.repo_state.as_ref(),
                         )
             })
@@ -1422,10 +1421,6 @@ mod tests {
         issued: Vec<MemoryId>,
         archives: Vec<MemoryId>,
         refused_archives: Vec<MemoryId>,
-        /// Advertise request-id support and keep a ledger like the daemon's.
-        request_ids_supported: bool,
-        /// Advertise anchor-hash support.
-        anchor_hashes_supported: bool,
         /// Answer a reused request id without naming the first memory.
         reused_hides_memory: bool,
         /// The request id on each Remember that arrived, in order.
@@ -1455,17 +1450,7 @@ mod tests {
                 // The mock plays a CURRENT daemon: advertise anchor support
                 // so the fail-open DaemonClient forwards anchors and the
                 // auto-anchor e2e below can assert them.
-                capabilities: {
-                    let s = state.lock().await;
-                    let mut caps = vec![rb_proto::CAP_ANCHORS.to_string()];
-                    if s.request_ids_supported {
-                        caps.push(rb_proto::CAP_REQUEST_IDS.to_string());
-                    }
-                    if s.anchor_hashes_supported {
-                        caps.push(rb_proto::CAP_ANCHOR_HASHES.to_string());
-                    }
-                    caps
-                },
+                capabilities: vec![rb_proto::CAP_ANCHORS.to_string()],
             },
         )
         .await;
@@ -2306,6 +2291,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             stale: true,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         }])
         .unwrap();
@@ -2408,6 +2394,7 @@ mod tests {
             channels: rb_types::ChannelHits::default(),
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         }
     }
@@ -2478,6 +2465,7 @@ mod tests {
                 channels: Default::default(),
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
                 channel_scores: None,
             }],
             None,
@@ -2502,6 +2490,7 @@ mod tests {
                 channels: Default::default(),
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
                 channel_scores: None,
             },
             independent.clone(),
@@ -2785,7 +2774,7 @@ mod tests {
         let mut memory = sample_note("", 5);
         memory.summary = "x".repeat(500);
         memory.contested = true;
-        let bounded = rb_tokens::context::memory_preview(&memory, 80, true);
+        let bounded = rb_tokens::context::memory_preview(&memory, 80, true, false);
         assert!(bounded.contains(&memory.id.to_string()));
         assert!(bounded.contains("[contested][stale]"));
         assert!(bounded.ends_with("…\""));
@@ -3253,7 +3242,7 @@ mod tests {
 
     /// Run one session end that touched `src/db.rs` against a mock daemon and
     /// return the anchors that arrived with the summary.
-    async fn summary_anchors(anchor_hashes_supported: bool) -> Vec<rb_types::MemoryAnchor> {
+    async fn summary_anchors() -> Vec<rb_types::MemoryAnchor> {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("src")).unwrap();
         std::fs::write(tmp.path().join("src/db.rs"), "fn open() {}\n").unwrap();
@@ -3261,10 +3250,7 @@ mod tests {
         big.set_len(20 * 1024 * 1024).unwrap();
         let socket = tmp.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let state = Arc::new(Mutex::new(MockObserved {
-            anchor_hashes_supported,
-            ..Default::default()
-        }));
+        let state = Arc::new(Mutex::new(MockObserved::default()));
         let server = tokio::spawn(serve_remembers(listener, Arc::clone(&state)));
         let mut client = DaemonClient::connect(
             &socket,
@@ -3286,7 +3272,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_end_hashes_the_summary_anchors_and_leaves_oversized_files_unhashed() {
-        let anchors = summary_anchors(true).await;
+        let anchors = summary_anchors().await;
         let by_path = |p: &str| anchors.iter().find(|a| a.value == p).unwrap();
         assert_eq!(
             by_path("src/db.rs").file_hash,
@@ -3297,13 +3283,6 @@ mod tests {
             !by_path("big.bin").is_hashed(),
             "a 20 MB file is anchored without a hash and the capture still succeeds"
         );
-    }
-
-    #[tokio::test]
-    async fn a_daemon_without_anchor_hash_support_is_sent_plain_anchors() {
-        let anchors = summary_anchors(false).await;
-        assert_eq!(anchors.len(), 2, "the anchors themselves still arrive");
-        assert!(anchors.iter().all(|a| !a.is_hashed()));
     }
 
     /// A scripted daemon that advertises anchor-hash support, answers each
@@ -3330,10 +3309,7 @@ mod tests {
                     contract_version: CONTRACT_VERSION,
                     ok: true,
                     message: None,
-                    capabilities: vec![
-                        rb_proto::CAP_ANCHORS.to_string(),
-                        rb_proto::CAP_ANCHOR_HASHES.to_string(),
-                    ],
+                    capabilities: vec![rb_proto::CAP_ANCHORS.to_string()],
                 },
             )
             .await
@@ -3586,10 +3562,9 @@ mod tests {
         server.abort();
     }
 
-    /// Connect a hook client to a mock daemon with the given request-id support.
+    /// Connect a hook client to a mock daemon.
     async fn keyed_mock(
         dir: &Path,
-        request_ids_supported: bool,
     ) -> (
         DaemonClient,
         Arc<Mutex<MockObserved>>,
@@ -3597,10 +3572,7 @@ mod tests {
     ) {
         let socket = dir.join("daemon.sock");
         let listener = UnixListener::bind(&socket).unwrap();
-        let state = Arc::new(Mutex::new(MockObserved {
-            request_ids_supported,
-            ..Default::default()
-        }));
+        let state = Arc::new(Mutex::new(MockObserved::default()));
         let server = tokio::spawn(serve_remembers(listener, Arc::clone(&state)));
         let client = DaemonClient::connect(
             &socket,
@@ -3617,7 +3589,7 @@ mod tests {
     #[tokio::test]
     async fn session_end_run_twice_after_a_lost_response_stores_one_summary() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
         let scratch = scratch_at(tmp.path());
         scratch.append(scratch::Kind::File, "src/lib.rs");
         scratch.append(scratch::Kind::Command, "cargo test");
@@ -3655,7 +3627,7 @@ mod tests {
     #[tokio::test]
     async fn session_end_retry_with_changed_text_supersedes_the_lost_summary() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
         let scratch = scratch_at(tmp.path());
         scratch.append(scratch::Kind::File, "src/lib.rs");
         let before_fold = scratch.read();
@@ -3701,7 +3673,7 @@ mod tests {
     #[tokio::test]
     async fn a_reused_id_without_the_first_memory_keeps_every_observation() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
         state.lock().await.reused_hides_memory = true;
         let scratch = scratch_at(tmp.path());
         scratch.append(scratch::Kind::File, "src/lib.rs");
@@ -3766,7 +3738,7 @@ mod tests {
     #[tokio::test]
     async fn resumed_session_gets_a_new_request_id_and_supersedes() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut client, state, server) = keyed_mock(tmp.path(), true).await;
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
         let scratch = scratch_at(tmp.path());
         scratch.append(scratch::Kind::File, "src/lib.rs");
         session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
@@ -3781,21 +3753,6 @@ mod tests {
             observed.issued.first(),
             "the resumed fold supersedes the first summary"
         );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_daemon_without_the_capability_is_sent_no_request_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut client, state, server) = keyed_mock(tmp.path(), false).await;
-        let scratch = scratch_at(tmp.path());
-        scratch.append(scratch::Kind::File, "src/lib.rs");
-        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
-
-        let observed = state.lock().await;
-        assert_eq!(observed.remembers.len(), 1, "stored as it always was");
-        assert_eq!(observed.request_ids, vec![None]);
-        assert!(scratch.read().prior_summary_id.is_some());
         server.abort();
     }
 

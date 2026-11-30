@@ -2708,12 +2708,276 @@ async fn cli_client(socket: &std::path::Path, ns: &Namespace) -> rb_types::Resul
     .await
 }
 
-/// openspec `anchor-drift` tasks 3.2 and 3.3 over the wire: a drifted anchor
-/// reaches the review queue of a client that asks for extended reasons and
-/// of no other, batch policies leave it alone, and `keep` reaffirms it only
-/// with a fresh observation.
+/// openspec `dependency-review` (group 4) over the wire: `derived_from`
+/// links are stored and never move ranking; retiring or disputing a
+/// dependency puts its dependents up for review;
+/// recall and context mark them without moving them; keep clears the item
+/// and merge is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
+async fn dependency_review_flags_marks_and_resolves_over_the_wire() {
+    use rb_types::{DependencyEventKind, LinkType, MemoryId, ReviewAction, ReviewReason};
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("review-dependency".to_string());
+    let mut client = cli_client(&daemon.socket, &ns).await.unwrap();
+
+    let decision = client
+        .remember(
+            "The billing ledger uses integer cents everywhere".to_string(),
+            None,
+            MemoryType::ArchitectureDecision,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+    let rounding = store_plain(
+        &mut client,
+        "Billing ledger rounding happens once, at invoice time",
+        1.0,
+    )
+    .await;
+    let summary = store_plain(
+        &mut client,
+        "Session summary: reworked the billing ledger export",
+        1.0,
+    )
+    .await;
+    let unrelated = store_plain(&mut client, "The billing ledger export runs nightly", 1.0).await;
+    // A topical edge, so the graph channel has something to rank with.
+    client
+        .link(
+            rounding.clone(),
+            decision.clone(),
+            LinkType::Extends,
+            Some("rounding builds on the cents decision".to_string()),
+        )
+        .await
+        .unwrap();
+
+    let ranked = async |client: &mut Client| -> Vec<(MemoryId, f32)> {
+        client
+            .recall("billing ledger".to_string(), None, vec![], 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.memory.id, r.score))
+            .collect()
+    };
+    // Same memories in the same order, with the same scores. Scores carry
+    // a recency term that moves in the last float digits between two
+    // recalls, so they are compared to four decimal places.
+    let same_ranking = |a: &[(MemoryId, f32)], b: &[(MemoryId, f32)], why: &str| {
+        let ids = |list: &[(MemoryId, f32)]| list.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(a), ids(b), "{why}");
+        for (x, y) in a.iter().zip(b) {
+            assert!((x.1 - y.1).abs() < 1e-4, "{why}: {a:?} vs {b:?}");
+        }
+    };
+    let before = ranked(&mut client).await;
+    assert_eq!(before.len(), 4, "{before:?}");
+
+    // Provenance links in every direction between the stored memories.
+    for (from, to) in [
+        (&summary, &decision),
+        (&summary, &rounding),
+        (&summary, &unrelated),
+        (&unrelated, &summary),
+    ] {
+        client
+            .link(from.clone(), to.clone(), LinkType::DerivedFrom, None)
+            .await
+            .unwrap();
+    }
+    let stored = client.get(summary.clone()).await.unwrap().unwrap();
+    assert!(stored
+        .links
+        .iter()
+        .any(|l| l.link_type == LinkType::DerivedFrom && l.target_id == decision));
+    same_ranking(
+        &ranked(&mut client).await,
+        &before,
+        "derived_from links must not change ranks or scores",
+    );
+
+    let dependency_items = async |client: &mut Client| -> Vec<rb_types::ReviewItem> {
+        client
+            .review_plan(None, None, None, None)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .filter(|item| item.reason == ReviewReason::DependencyChanged)
+            .collect()
+    };
+    assert!(dependency_items(&mut client).await.is_empty());
+
+    // Supersede the decision: both dependents are flagged, naming it.
+    let revised = client
+        .remember_superseding(
+            "The billing ledger uses decimal amounts with four places".to_string(),
+            None,
+            MemoryType::ArchitectureDecision,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+            decision.clone(),
+        )
+        .await
+        .unwrap();
+    let items = dependency_items(&mut client).await;
+    let mut flagged: Vec<MemoryId> = items.iter().map(|i| i.members[0].id.clone()).collect();
+    flagged.sort_by_key(ToString::to_string);
+    let mut expected = vec![rounding.clone(), summary.clone()];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(flagged, expected);
+    for item in &items {
+        assert_eq!(item.dependencies.len(), 1);
+        assert_eq!(item.dependencies[0].id, decision);
+        assert_eq!(item.dependencies[0].event, DependencyEventKind::Superseded);
+    }
+    // A policy request lists the queue the policy works on, without them.
+    let for_policy = client
+        .review_plan(
+            Some(rb_types::ReviewPolicy::AutoMergeDups),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let for_policy_json = serde_json::to_string(&for_policy).unwrap();
+    assert!(!for_policy_json.contains("dependency"), "{for_policy_json}");
+    // No batch policy acts on these items.
+    for policy in [
+        rb_types::ReviewPolicy::AutoMergeDups,
+        rb_types::ReviewPolicy::DemoteLowConfidence,
+    ] {
+        client.review_apply(policy, None, None, None).await.unwrap();
+    }
+    assert_eq!(dependency_items(&mut client).await.len(), 2);
+
+    // Recall marks the two dependents and nothing else, in the order and
+    // with the scores an unmarked recall of the same corpus gives.
+    let results = client
+        .recall("billing ledger".to_string(), None, vec![], 10)
+        .await
+        .unwrap();
+    let marked: Vec<&MemoryId> = results
+        .iter()
+        .filter(|r| r.dependency_review)
+        .map(|r| &r.memory.id)
+        .collect();
+    assert_eq!(marked.len(), 2);
+    assert!(marked.contains(&&rounding) && marked.contains(&&summary));
+    let order: Vec<(MemoryId, f32)> = results
+        .iter()
+        .map(|r| (r.memory.id.clone(), r.score))
+        .collect();
+
+    // Merge is not a way to resolve a dependency item.
+    let err = client
+        .resolve_review_item(
+            ReviewReason::DependencyChanged,
+            vec![rounding.clone()],
+            ReviewAction::Merge,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+
+    // A keep that does not say what was reviewed is refused: it would
+    // acknowledge events the reviewer may never have been shown.
+    let err = client
+        .resolve_review_item(
+            ReviewReason::DependencyChanged,
+            vec![rounding.clone()],
+            ReviewAction::Keep {
+                bump: false,
+                observations: Vec::new(),
+                state: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument(m) if m.contains("reviewed_seq")),
+        "{err:?}"
+    );
+    assert_eq!(dependency_items(&mut client).await.len(), 2);
+
+    // Keep, of each item as listed, clears the item and the mark; ranking
+    // is exactly what it was while the mark was shown, so the mark never
+    // moved anything.
+    for item in dependency_items(&mut client).await {
+        assert!(item.reviewed_seq().is_some());
+        let resolution = client
+            .resolve_listed_item(
+                &item,
+                ReviewAction::Keep {
+                    bump: false,
+                    observations: Vec::new(),
+                    state: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolution.action, "keep");
+    }
+    assert!(dependency_items(&mut client).await.is_empty());
+    let unmarked = client
+        .recall("billing ledger".to_string(), None, vec![], 10)
+        .await
+        .unwrap();
+    assert!(unmarked.iter().all(|r| !r.dependency_review));
+    same_ranking(
+        &unmarked
+            .iter()
+            .map(|r| (r.memory.id.clone(), r.score))
+            .collect::<Vec<_>>(),
+        &order,
+        "the marker must not change position or score",
+    );
+
+    // A later event flags a kept memory again: the revision is marked wrong
+    // and the rounding note is linked to it.
+    client
+        .link(
+            rounding.clone(),
+            revised.clone(),
+            LinkType::Implements,
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .feedback(revised.clone(), rb_types::FeedbackKind::Wrong)
+        .await
+        .unwrap();
+    let again = dependency_items(&mut client).await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].members[0].id, rounding);
+    assert_eq!(again[0].dependencies[0].id, revised);
+    assert_eq!(
+        again[0].dependencies[0].event,
+        DependencyEventKind::MarkedWrong
+    );
+
+    daemon.stop().await;
+}
+
+/// openspec `anchor-drift` tasks 3.2 and 3.3 over the wire: a drifted anchor
+/// reaches the review queue, policy requests and passes leave it alone, and
+/// `keep` reaffirms it only with a fresh observation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anchor_drift_reaches_review_and_keep_reaffirms() {
     use rb_types::{AnchorObservation, AnchorStatus, ReviewAction, ReviewReason};
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("review-drift".to_string());
@@ -2764,15 +3028,8 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
             .collect()
     };
 
-    // A client that does not ask gets no new reason and no new key.
-    let legacy = client.review_plan(None, None, None, None).await.unwrap();
-    assert!(drift_items(&legacy).is_empty());
-    let legacy_json = serde_json::to_string(&legacy).unwrap();
-    assert!(!legacy_json.contains("anchor_changed"), "{legacy_json}");
-    assert!(!legacy_json.contains("drift"), "{legacy_json}");
-
-    // A client that asks sees the item, naming the anchor and its observation.
-    let plan = client.review_plan_extended(None, None, None).await.unwrap();
+    // The queue lists the item, naming the anchor and its observation.
+    let plan = client.review_plan(None, None, None, None).await.unwrap();
     let before = drift_items(&plan);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].members[0].id, id);
@@ -2784,24 +3041,21 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
         "drift outranks near-duplicates and low confidence: {plan:?}"
     );
 
-    // Naming a policy selects the legacy queue even when the request asks
-    // for extended reasons: the preview lists what the pass will consider.
+    // Naming a policy selects the queue that policy works on: the preview
+    // lists what the pass will consider, with no drift items in it.
     let preview = client
-        .request(rb_proto::Request::Review {
-            policy: Some(rb_types::ReviewPolicy::AutoMergeDups),
-            dry_run: true,
-            since: None,
-            limit: Some(1),
-            threshold: None,
-            extended_reasons: true,
-        })
+        .review_plan(
+            Some(rb_types::ReviewPolicy::AutoMergeDups),
+            None,
+            Some(1),
+            None,
+        )
         .await
         .unwrap();
-    let rb_proto::Response::ReviewPlanned { plan: preview } = preview else {
-        panic!("expected a review plan, got {preview:?}");
-    };
     assert!(drift_items(&preview).is_empty());
     assert_eq!(preview.totals.anchor_changed, 0);
+    let preview_json = serde_json::to_string(&preview).unwrap();
+    assert!(!preview_json.contains("anchor_changed"), "{preview_json}");
     assert_eq!(
         preview.planned.len(),
         1,
@@ -2835,7 +3089,7 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
         .await
         .unwrap();
     assert_eq!(demoted.demoted, 1, "the low-confidence item is in scope");
-    let after_policies = client.review_plan_extended(None, None, None).await.unwrap();
+    let after_policies = client.review_plan(None, None, None, None).await.unwrap();
     let after = drift_items(&after_policies);
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].key, before[0].key);
@@ -2879,7 +3133,7 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
     for action in ["archive", "supersede", "re-anchor"] {
         assert!(message.contains(action), "{message}");
     }
-    let still = client.review_plan_extended(None, None, None).await.unwrap();
+    let still = client.review_plan(None, None, None, None).await.unwrap();
     assert_eq!(drift_items(&still).len(), 1, "the item stays in the queue");
     let stored = client.get(id.clone()).await.unwrap().unwrap();
     assert_eq!(stored.anchors[0].file_hash, Some(captured.clone()));
@@ -2901,7 +3155,7 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
     assert_eq!(resolution.action, "keep");
     let stored = client.get(id.clone()).await.unwrap().unwrap();
     assert_eq!(stored.anchors[0].file_hash, Some(edited.clone()));
-    let cleared = client.review_plan_extended(None, None, None).await.unwrap();
+    let cleared = client.review_plan(None, None, None, None).await.unwrap();
     assert!(drift_items(&cleared).is_empty());
 
     // The file changes again and a client reports it: flagged again.
@@ -2916,7 +3170,7 @@ async fn anchor_drift_review_is_opt_in_and_keep_reaffirms() {
         .report_anchor_observations(vec![again], Default::default())
         .await
         .unwrap();
-    let reflagged = client.review_plan_extended(None, None, None).await.unwrap();
+    let reflagged = client.review_plan(None, None, None, None).await.unwrap();
     assert_eq!(drift_items(&reflagged).len(), 1);
 
     daemon.stop().await;
@@ -3934,7 +4188,7 @@ async fn remember_keyed(
     tags: &[&str],
     importance: u8,
 ) -> Result<(rb_types::MemoryId, bool), Error> {
-    assert!(client.set_next_request_id(request_id.to_string())?);
+    client.set_next_request_id(request_id.to_string())?;
     let id = client
         .remember(
             content.to_string(),
@@ -3955,7 +4209,6 @@ async fn request_id_replays_an_identical_write_and_rejects_a_changed_one() {
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("idem".to_string());
     let mut client = Client::connect(&daemon.socket, ns.clone()).await.unwrap();
-    assert!(client.supports_request_ids(), "capability is advertised");
 
     let (first, replay) = remember_keyed(&mut client, "sess-42:end", "the decision", &["a"], 5)
         .await
@@ -4078,7 +4331,7 @@ async fn request_id_replayed_supersede_archives_the_target_once() {
 
     let mut ids = Vec::new();
     for _ in 0..2 {
-        assert!(client.set_next_request_id("sup-1".to_string()).unwrap());
+        client.set_next_request_id("sup-1".to_string()).unwrap();
         let id = client
             .remember_superseding(
                 "new truth".into(),
@@ -4110,7 +4363,6 @@ async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("anchor-hash".to_string());
     let mut client = Client::connect(&daemon.socket, ns).await.unwrap();
-    assert!(client.supports_anchor_hashes(), "capability is advertised");
     let hash = |c: char| c.to_string().repeat(64);
 
     let mut hashed = MemoryAnchor::new(AnchorKind::File, "src/db.rs").unwrap();

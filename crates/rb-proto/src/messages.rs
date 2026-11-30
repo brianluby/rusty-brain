@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// v3 replaces the recent/important/total context payload with stable navigation
 /// entries and their corpus/repository snapshot.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// First frame the client sends after connecting.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -60,16 +60,6 @@ pub const CAP_ANCHORS: &str = "anchors";
 pub const CAP_HUMAN_CURATION: &str = "human_curation";
 /// Capability required to preserve historical quarantine during portable restore.
 pub const CAP_LEGACY_QUARANTINE: &str = "legacy_quarantine";
-/// Capability a daemon advertises when it honors `Remember.request_id`
-/// (openspec `idempotent-writes`). A daemon without it would silently drop
-/// the field and store a duplicate on retry, so clients send a request id
-/// only after seeing this capability.
-pub const CAP_REQUEST_IDS: &str = "request_ids";
-/// Capability a daemon advertises when it stores anchor content hashes and
-/// accepts anchor observations (openspec `anchor-drift`). A daemon without
-/// it would reject the hash fields' companion requests and silently drop the
-/// hashes, so clients send hashes and observations only after seeing it.
-pub const CAP_ANCHOR_HASHES: &str = "anchor_hashes";
 
 /// Daemon reply to a `Handshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -101,8 +91,7 @@ pub enum Request {
     /// the hashed file anchors of active memories in the connection
     /// namespace, longest-unverified first, one page of at most `limit`
     /// starting at `offset`. The daemon may return fewer than `limit` before
-    /// the end, so a client pages until it gets an empty page. Requires
-    /// [`CAP_ANCHOR_HASHES`].
+    /// the end, so a client pages until it gets an empty page.
     HashedAnchors {
         limit: usize,
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -115,7 +104,7 @@ pub enum Request {
     /// Report what a client found when it compared hashed file anchors with
     /// its working tree. Replaces any earlier observation of the same
     /// anchors; observations naming no hashed anchor in the connection
-    /// namespace are skipped. Requires [`CAP_ANCHOR_HASHES`].
+    /// namespace are skipped.
     ReportAnchorObservations {
         observations: Vec<rb_types::AnchorObservation>,
         /// Repository state the observations were taken in.
@@ -194,7 +183,7 @@ pub enum Request {
         /// `replay`; a repeat with different arguments is rejected as
         /// `request_id_reused`. Additive + `#[serde(default,
         /// skip_serializing_if)]`: byte-identical wire without it, so NO
-        /// CONTRACT_VERSION bump. Clients gate on [`CAP_REQUEST_IDS`].
+        /// CONTRACT_VERSION bump.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
@@ -384,13 +373,6 @@ pub enum Request {
         limit: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         threshold: Option<f32>,
-        /// Ask for the extended review reasons (`anchor_changed`). Off by
-        /// default and absent from the wire when off: a client that
-        /// predates those reasons could not decode a reply containing one.
-        /// Ignored when a `policy` is named, so a policy pass plans and
-        /// applies over exactly the queue it always did.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        extended_reasons: bool,
     },
     /// Apply ONE review resolution (REV-2 interactive mode): keep / merge /
     /// archive / demote / snooze on the item identified by `reason` + member
@@ -414,6 +396,13 @@ pub enum Request {
         /// the default and a `None` stays off the wire.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         threshold: Option<f32>,
+        /// The highest evidence position the reviewer was shown
+        /// (`ReviewItem::reviewed_seq`). The resolution acknowledges the
+        /// item's events up to it and no later one, so an event that arrived
+        /// while the reviewer was deciding is listed again, not cleared
+        /// unseen. Absent: everything recorded so far is acknowledged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reviewed_seq: Option<u64>,
     },
 }
 
@@ -712,7 +701,7 @@ mod tests {
 
     #[test]
     fn contract_version_is_three() {
-        assert_eq!(CONTRACT_VERSION, 3);
+        assert_eq!(CONTRACT_VERSION, 4);
     }
 
     #[test]
@@ -1274,6 +1263,7 @@ mod tests {
                     channel_scores: None,
                     stale: false,
                     stale_reason: None,
+                    dependency_review: false,
                 }],
                 degraded: false,
                 abstained: None,
@@ -1483,7 +1473,7 @@ mod tests {
     fn pong_without_recall_channels_field_decodes_to_none() {
         // Wire compat: a pre-W1.0 Pong (no recall_channels key) must decode.
         let back: Response =
-            serde_json::from_str(r#"{"result":"Pong","contract_version":3}"#).unwrap();
+            serde_json::from_str(r#"{"result":"Pong","contract_version":4}"#).unwrap();
         match back {
             Response::Pong {
                 contract_version,
@@ -2125,9 +2115,7 @@ mod tests {
                 since,
                 limit,
                 threshold,
-                extended_reasons,
             } => {
-                assert!(!extended_reasons, "extended reasons are opt-in");
                 assert!(dry_run, "absent dry_run must decode to a preview");
                 assert!(policy.is_none());
                 assert!(since.is_none() && limit.is_none() && threshold.is_none());
@@ -2139,7 +2127,6 @@ mod tests {
             policy: None,
             dry_run: true,
             since: None,
-            extended_reasons: false,
             limit: None,
             threshold: None,
         })
@@ -2153,7 +2140,6 @@ mod tests {
             policy: Some(rb_types::ReviewPolicy::AutoMergeDups),
             dry_run: false,
             since: Some(42),
-            extended_reasons: false,
             limit: Some(10),
             threshold: Some(0.97),
         };
@@ -2190,6 +2176,7 @@ mod tests {
             ids: vec![a.clone(), b.clone()],
             action: rb_types::ReviewAction::Archive { id: b.clone() },
             threshold: Some(0.9),
+            reviewed_seq: Some(41),
         };
         let json = serde_json::to_string(&req).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -2202,7 +2189,9 @@ mod tests {
                 ids,
                 action,
                 threshold,
+                reviewed_seq,
             } => {
+                assert_eq!(reviewed_seq, Some(41));
                 assert_eq!(reason, rb_types::ReviewReason::NearDuplicate);
                 assert_eq!(ids, vec![a, b.clone()]);
                 assert_eq!(action, rb_types::ReviewAction::Archive { id: b });

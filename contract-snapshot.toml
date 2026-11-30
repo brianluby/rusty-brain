@@ -3,15 +3,15 @@
 #   cargo run -p rb-contract-guard -- update --intent additive --note "..."   # serde-default addition, no bump
 #   cargo run -p rb-contract-guard -- update --intent breaking --note "..."   # after bumping CONTRACT_VERSION
 
-contract_version = 3
+contract_version = 4
 
 [wire]
-"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "765cd5f9ec21c075d526ef957f1479ae5befc88782adc8b803c377512d5c4787"
+"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "592c61a6047b0a737b6137556dd867f31af2e9de7c91539bb212ffb02db52e10"
 "crates/rb-proto/src/messages.rs::ClientIdentity" = "df5f6b27a044d45c548a0e3429088261fe240f7cb4277e5b03d73d52427b936d"
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
 "crates/rb-proto/src/messages.rs::RecallChannelTotals" = "2aac88f5866b68f3291c4f3c1d5b922eec1c691533b5a3d9008598547e226f78"
-"crates/rb-proto/src/messages.rs::Request" = "ddd37cfdc73c6c13e2c4609484b917d336680f480030924c3ad30e027cc8a81a"
+"crates/rb-proto/src/messages.rs::Request" = "d551c39656757944f2d7129c12002cb372b2ff574d17a4abc1212e0558dea2c3"
 "crates/rb-proto/src/messages.rs::Response" = "db31f836e85d5dbb0e7561eb88bd9530a13f25c4ce2ff1a62ba0491942d0e7a4"
 "crates/rb-proto/src/messages.rs::ScrubCheckpoint" = "dfe99a03b49da585b2e26b8825493a07cb95b11c615bf1ed4b48a339ea6976cc"
 "crates/rb-proto/src/messages.rs::ScrubResult" = "89eb31711254dae32468bce07ea31c707f4fa0a6d32dfe9ca33dc4707f922918"
@@ -34,7 +34,7 @@ contract_version = 3
 "crates/rb-types/src/history.rs::MemoryHistory" = "2d3a511c5de4f8154e92ec3b6e452932b91036130c37cbffef0a013873bd0e21"
 "crates/rb-types/src/job.rs::JobKind" = "3a57cc7d386b30a18c67877d0e822f778a36659a4bba51dc314720dd3c84d243"
 "crates/rb-types/src/link.rs::MemoryLink" = "7e1c5377ec99d7e609c289b14fed82fa2a2c5275650bb688ea1afbe03fb37f4d"
-"crates/rb-types/src/link_type.rs::LinkType" = "2394c0b6dc86235d55ce3e3bb9b7d5d8b058672f07b1e57532930e897ca644f2"
+"crates/rb-types/src/link_type.rs::LinkType" = "fe948a3c4fbab928d1352b68c20a28137242a87752912b7a8d716280960e766f"
 "crates/rb-types/src/memory.rs::MemoryNote" = "bf3473ca0a3de2c1a71db86af6770dbbdba52578986775a1a25591adddf57ae4"
 "crates/rb-types/src/memory_id.rs::MemoryId" = "688b5e41d43d9004ae80916922636c569b7dceb0e4b9ab80e1e83d9d1ed622f0"
 "crates/rb-types/src/memory_type.rs::MemoryType" = "238c3095d32261dc60d19ec7e787249c1f3a0e1bfd40917a5e670fa8e4270ac3"
@@ -43,13 +43,13 @@ contract_version = 3
 "crates/rb-types/src/query.rs::AnchorKind" = "911669d5a3dad2d65e13994be15d6ec594e0c3f78d0326dc0a84982fa5e3bb6b"
 "crates/rb-types/src/query.rs::ChannelHits" = "34168a59378e913813f5c759c87925242ee72ef8a2fb107e4d460a6e87d3b298"
 "crates/rb-types/src/query.rs::ChannelScores" = "c5a9954d38b7d068c90b662503b8be067d7cb8cb7c31f8f834051605e4dda464"
-"crates/rb-types/src/query.rs::ContextEntry" = "23ef3c52a74a895dbe8f92e018722b149b7c24b230a1ec05e4d5a9cfe1433522"
+"crates/rb-types/src/query.rs::ContextEntry" = "fe4843bf8a3361f8d36129bfbfbe29d9788edc8ef3150b201a4aad68d395a64b"
 "crates/rb-types/src/query.rs::MemoryState" = "62ea53a8a4e8ec3040760fb8ccb113b12d3d84c7619f9d3be88354491e544904"
 "crates/rb-types/src/query.rs::MemoryUpdates" = "93e89260e1049ca0a46c5d5474ec005faae8f2d97e527a1eb3d9620644906397"
 "crates/rb-types/src/query.rs::ProjectContext" = "80ad71f27912d6f5bd1fba80080c87137deb0738ef722c3074775b8d9998c91c"
 "crates/rb-types/src/query.rs::RecallFilter" = "c9974d0b2ab0afad41dc33432f0ca776d7b9c842bfc3fa9a4ea038c3845e55a0"
 "crates/rb-types/src/query.rs::SearchQuery" = "09cf14ba050d24ee74a6757b4b30eb8dd9baa81b6df9e5c1f50340f2b402197b"
-"crates/rb-types/src/query.rs::SearchResult" = "b1803d65ad36ae79926c97bb3113a79df4fe506d974df54b90315fab161f624e"
+"crates/rb-types/src/query.rs::SearchResult" = "c503f23d054ab72fc1e3d3872afc6a61a8b72a2f7991ed3927bad54079b44d80"
 "crates/rb-types/src/request.rs::KeyedWrite" = "5a7dd5771311d9b73557bdf605cf4744dc268959cd148fa2b1b82bcff7cb6273"
 "crates/rb-types/src/request.rs::RequestKey" = "791348bfc3f2033313b354ce6b63372d58029c385a9938706c63081f22578bf8"
 "crates/rb-types/src/request.rs::RequestRecord" = "5f2307aa6e8c9135bce704a9bfa6b05dcc2c13c06e778ad9060abd134fdda237"
@@ -59,17 +59,19 @@ contract_version = 3
 "crates/rb-types/src/retention.rs::ForgetPlan" = "6211f4307be6ddac772b354e4430b794994b2c34f98566a6b0405b6f32785984"
 "crates/rb-types/src/retention.rs::ForgetRule" = "c7054d9aa7e213a2f3ef3dd9af26f0d81b365174ee51a95187c110af34302abd"
 "crates/rb-types/src/retention.rs::RetentionPolicy" = "bff5adcdadc3efbcf99ba4c2cbeb725c16f968f79acd5df84020f6984179c48a"
+"crates/rb-types/src/review.rs::DependencyEvent" = "c71a035580b162a7ee8cb717d4b53f61a4c849f2a0d7df055f0b0ee387584ac9"
+"crates/rb-types/src/review.rs::DependencyEventKind" = "b345b536d23773440416ce638b173438b251186cf2e3d2592b82ab7f1de28074"
 "crates/rb-types/src/review.rs::MemberConfidence" = "4b62c5e265ee2304c28c2b7ca61fac86ed423d18d52c8d53f65d86035c91ac65"
 "crates/rb-types/src/review.rs::PlannedResolution" = "16462e1f7e7e5dff6c06aba8b5faba932ea89315869d9decad0e53880d731ef3"
 "crates/rb-types/src/review.rs::ReviewAction" = "3bb2397a261b3a3a0fe4bee01531ccd74bc9574f2885e428e9ed1d3d31bad3e7"
-"crates/rb-types/src/review.rs::ReviewItem" = "9d2c761dd63219786bc85db065fa6f794257778c17ae866d28a47f0e57784478"
+"crates/rb-types/src/review.rs::ReviewItem" = "64455f2ffd454362196fd7837dad4d7073d4736e4e1477f674ac3808a1710584"
 "crates/rb-types/src/review.rs::ReviewMember" = "346453a27730e334054c00336d5b500831a3b362feca73053eaee2d181aec02d"
 "crates/rb-types/src/review.rs::ReviewOutcome" = "2388dc58f480caf6b0df7a81d467a8b430062a3619090f464db4a681534cf456"
 "crates/rb-types/src/review.rs::ReviewPlan" = "c17af0851f1b651910f5650c350fd8bac8954bb1d265e646724b462359f411c4"
 "crates/rb-types/src/review.rs::ReviewPolicy" = "d16e28f9323ea9c32dbf5852536112459766583788b9f1a847c6a18bd8de5374"
-"crates/rb-types/src/review.rs::ReviewReason" = "e76f6a069ff9bbe52060219023ffc9e7f99399658504b613778d58e4c5093011"
+"crates/rb-types/src/review.rs::ReviewReason" = "56a1d27549517c4a4d4fb6e536294e265b8e2644e8277bc7e3690466ec3337ff"
 "crates/rb-types/src/review.rs::ReviewResolution" = "86028eeb5d8bff0514cb84c606bb62b63b933d871b80fa5fc5330c430d679b39"
-"crates/rb-types/src/review.rs::ReviewTotals" = "298db671f29153696d0fdfbbab9d572468db93145e959d4036befb29c2911aaa"
+"crates/rb-types/src/review.rs::ReviewTotals" = "0e5261ea8f636daeb103ed3119e670dbbf8cdef23e0119b7b1b00e9c44593dae"
 "crates/rb-types/src/staleness.rs::RepoSnapshot" = "0e04750c920966a962a1989d9aff0c389f282a8c5f92ee5c62db941804943a38"
 "crates/rb-types/src/staleness.rs::StaleReason" = "92a407f2f05ec786fdd2d0cc3bea1283b523084b5cc3737c712f02ef64292c22"
 "crates/rb-types/src/stats.rs::FeedbackTotals" = "ab6a1ea796d5866a566a9372536caed43217046b16245604cf41225963bbcd23"
@@ -101,6 +103,7 @@ contract_version = 3
 "015_legacy_unknown.sql" = "134273861f473cfacbce5e3c1f29f989958655407b9478cf088d196a5f9a57fc"
 "016_remember_requests.sql" = "76facc0a978223b359df96894e32ad8c061bdabdecba2114498dc0faff1f5234"
 "017_anchor_hashes.sql" = "82d6c0c1bbad006e8d38afb75b3b896a5e6831f6aa92392670c2e069791287c1"
+"018_derived_from_links.sql" = "5a4746428e2485435b71a550cfee9fb868b931e9672b39d6d8466b18cbc502db"
 
 [[log]]
 contract_version = 2
@@ -226,3 +229,23 @@ note = "anchor drift review: SearchResult.stale_reason, ReviewReason::AnchorChan
 contract_version = 3
 intent = "additive"
 note = "ReviewAction::Keep.state: optional repository state for a reaffirm"
+
+[[log]]
+contract_version = 3
+intent = "additive"
+note = "dependency review: LinkType::DerivedFrom, ReviewReason::DependencyChanged (extended reasons only), ReviewItem.dependencies, ReviewTotals.dependency_changed, SearchResult.dependency_review, ContextEntry.dependency_review"
+
+[[log]]
+contract_version = 3
+intent = "additive"
+note = "removed the optional Review.extended_reasons flag (frames that still carry it decode; it is ignored) and the request_ids / anchor_hashes capability strings; no compatibility with peers built before this change is kept"
+
+[[log]]
+contract_version = 3
+intent = "additive"
+note = "dependency review follow-ups: DependencyEvent.seq, ReviewItem.more_dependencies, Resolve.reviewed_seq"
+
+[[log]]
+contract_version = 4
+intent = "breaking"
+note = "CONTRACT_VERSION 3 -> 4. New enum variants an older peer cannot decode (LinkType::DerivedFrom, ReviewReason::AnchorChanged and DependencyChanged); Resolve.reviewed_seq is required for keep/demote of dependency items; the request_ids / anchor_hashes capabilities and Review.extended_reasons are removed. No compatibility with peers built before this change is kept."

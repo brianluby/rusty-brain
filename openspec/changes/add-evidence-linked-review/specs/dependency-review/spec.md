@@ -25,7 +25,7 @@ A memory SHALL be treated as depending on another memory when it has an `extends
 - **THEN** B does not appear in the review queue for that event
 
 ### Requirement: Dependents are flagged when a dependency is retired or marked wrong
-The review queue SHALL list an active memory under the reason `dependency_changed` when a memory it depends on is superseded, archived, or receives `wrong` feedback after the dependent was last reviewed for that dependency. The item SHALL identify the dependency and the triggering event. The reason SHALL be returned only to clients that request extended review reasons, and batch policies SHALL NOT resolve it automatically.
+The review queue SHALL list an active memory under the reason `dependency_changed` when a memory it depends on is superseded, archived, or receives `wrong` feedback after the dependent was last reviewed for that dependency. The item SHALL identify the dependency and the triggering event. A review request that names a batch policy SHALL NOT list these items, and batch policies SHALL NOT resolve them.
 
 #### Scenario: Superseded dependency flags its dependent
 - **WHEN** memory A is superseded by A2 and memory B has an `extends` link to A
@@ -38,6 +38,10 @@ The review queue SHALL list an active memory under the reason `dependency_change
 #### Scenario: Helpful feedback does not flag
 - **WHEN** memory A receives `helpful` or `stale` feedback
 - **THEN** no `dependency_changed` item is created for A's dependents
+
+#### Scenario: Dependency retired before the link existed does not flag
+- **WHEN** memory B is linked to memory A after A was already archived
+- **THEN** no `dependency_changed` item is created for B from that earlier event
 
 #### Scenario: Archived dependents are not listed
 - **WHEN** memory A is superseded and its dependent B is already archived
@@ -63,6 +67,10 @@ A `dependency_changed` item SHALL accept `keep`, `archive`, `demote` and `snooze
 
 #### Scenario: New event re-flags a kept memory
 - **WHEN** B was kept after A was superseded and B's other dependency D is later marked wrong
+- **THEN** B is listed again naming D
+
+#### Scenario: Keep does not clear an event the reviewer was not shown
+- **WHEN** B is listed naming A, D is then marked wrong, and the reviewer keeps the item as it was listed
 - **THEN** B is listed again naming D
 
 #### Scenario: Merge is rejected

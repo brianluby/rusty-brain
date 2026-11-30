@@ -28,6 +28,8 @@ pub(crate) struct MockBackend {
     changing_snapshot: std::sync::atomic::AtomicBool,
     snapshot_reads: std::sync::atomic::AtomicU64,
     anchor_observations: Mutex<HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>,
+    dependency_reviews: Mutex<std::collections::HashSet<MemoryId>>,
+    fail_dependency_reviews: std::sync::atomic::AtomicBool,
     fail_observations: std::sync::atomic::AtomicBool,
 }
 
@@ -64,6 +66,16 @@ impl MockBackend {
             .lock()
             .unwrap()
             .insert(id, observations);
+    }
+
+    /// Stub which memories have a pending dependency review.
+    pub fn set_dependency_reviews(&self, ids: Vec<MemoryId>) {
+        *self.dependency_reviews.lock().unwrap() = ids.into_iter().collect();
+    }
+
+    pub fn set_fail_dependency_reviews(&self, fail: bool) {
+        self.fail_dependency_reviews
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn set_fail_observations(&self, fail: bool) {
@@ -430,6 +442,23 @@ impl MemoryBackend for MockBackend {
             .iter()
             .filter_map(|id| guard.get(id).filter(|n| n.namespace == ns).cloned())
             .collect())
+    }
+
+    async fn pending_dependency_reviews(
+        &self,
+        _ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashSet<MemoryId>> {
+        if self
+            .fail_dependency_reviews
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(rb_types::Error::Storage(
+                "pending_dependency_reviews forced failure".to_string(),
+            ));
+        }
+        let pending = self.dependency_reviews.lock().unwrap();
+        Ok(ids.into_iter().filter(|id| pending.contains(id)).collect())
     }
 
     async fn anchor_observations(

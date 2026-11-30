@@ -1141,8 +1141,6 @@ async fn handle_connection(
             rb_proto::CAP_ANCHORS.to_string(),
             CAP_HUMAN_CURATION.to_string(),
             rb_proto::CAP_LEGACY_QUARANTINE.to_string(),
-            rb_proto::CAP_REQUEST_IDS.to_string(),
-            rb_proto::CAP_ANCHOR_HASHES.to_string(),
         ],
     };
     write_frame(&mut framed, &ack).await?;
@@ -1433,6 +1431,7 @@ async fn apply_review_action<P>(
     action: &rb_types::ReviewAction,
     threshold: f32,
     explicit: bool,
+    reviewed_seq: Option<u64>,
 ) -> Result<rb_types::ReviewResolution>
 where
     P: EmbeddingProvider,
@@ -1440,6 +1439,24 @@ where
     use rb_types::{MemberConfidence, ReviewAction};
 
     action.validate(reason, ids)?;
+    // A dependency item is resolved against the evidence that was listed.
+    // Without the position the reviewer was shown up to, a keep or demote
+    // would acknowledge every event recorded so far, including ones that
+    // arrived after the listing and were never shown. Fail closed. (Archive
+    // retires the dependent, and snooze acknowledges nothing.)
+    if reason == rb_types::ReviewReason::DependencyChanged
+        && matches!(
+            action,
+            ReviewAction::Keep { .. } | ReviewAction::Demote { .. }
+        )
+        && reviewed_seq.is_none()
+    {
+        return Err(Error::InvalidArgument(
+            "resolving a dependency_changed item needs reviewed_seq, the highest event \
+             position the item listed; list the queue and resolve the item as listed"
+                .to_string(),
+        ));
+    }
     let key = rb_types::review_item_key(reason, ids);
 
     // Resolve-time revalidation of the claimed relationship (PR #63 TOCTOU
@@ -1734,7 +1751,7 @@ where
     })
     .to_string();
     job_store
-        .record_review_resolution(namespace.clone(), key, details)
+        .record_review_resolution_up_to(namespace.clone(), key, details, reviewed_seq)
         .await?;
     Ok(resolution)
 }
@@ -1784,6 +1801,7 @@ where
             &action,
             threshold,
             false,
+            None,
         )
         .await
         {
@@ -1852,7 +1870,12 @@ async fn run_review_sweep<P>(
 where
     P: EmbeddingProvider,
 {
-    let plan = job_store.review_plan(namespace.clone(), params).await?;
+    // The same preparation the preview uses, so the pass acts on exactly
+    // the items a preview of this queue lists.
+    let plan = prepare_review_plan(
+        job_store.review_plan(namespace.clone(), params).await?,
+        Some(policy),
+    )?;
     execute_review_plan(
         engine,
         job_store,
@@ -1863,6 +1886,80 @@ where
         params.threshold,
     )
     .await
+}
+
+/// The plan a review request works with: the queue, the policy's planned
+/// actions when a policy is named, fitted to one frame.
+///
+/// Item count is bounded by the request's limit, but an item's size is not:
+/// summaries, drift lists and up to 20 dependency events each add up, and a
+/// plan that does not fit would be rejected by the encoder and never reach
+/// the client. Whole items are dropped from the END of the queue (the lowest
+/// priority) until the reply fits, and the plan says it was truncated, so the
+/// client re-runs to continue. Items are never cut down: what a reviewer
+/// resolves is exactly what an item listed, and its evidence position stays
+/// valid. `totals` keep the full counts.
+///
+/// BOTH the preview and the apply pass go through this, so a policy pass
+/// acts on exactly the items its preview listed and never on one the
+/// preview had to leave out.
+///
+/// An item too large to send alone is an error naming the item, never an
+/// empty plan: an empty plan reads as "nothing needs review".
+fn prepare_review_plan(
+    mut plan: rb_types::ReviewPlan,
+    policy: Option<rb_types::ReviewPolicy>,
+) -> Result<rb_types::ReviewPlan> {
+    if let Some(policy) = policy {
+        plan.policy = Some(policy);
+        plan.planned = plan
+            .items
+            .iter()
+            .filter_map(|item| {
+                policy
+                    .plan_action(item)
+                    .map(|action| rb_types::PlannedResolution {
+                        key: item.key.clone(),
+                        action,
+                    })
+            })
+            .collect();
+    }
+    loop {
+        let response = Response::ReviewPlanned { plan };
+        let fits = history_frame_fits(&response)?;
+        let Response::ReviewPlanned { plan: checked } = response else {
+            unreachable!("constructed as ReviewPlanned above");
+        };
+        plan = checked;
+        if fits {
+            return Ok(plan);
+        }
+        match plan.items.as_slice() {
+            [] => {
+                return Err(Error::Storage(
+                    "review plan exceeds the wire byte budget with no items".to_string(),
+                ))
+            }
+            [only] => {
+                return Err(Error::InvalidArgument(format!(
+                    "review item {} is too large to send in one reply; resolve it by id \
+                     (rusty-brain get, then update, archive or supersede the memory)",
+                    only.key
+                )))
+            }
+            _ => {}
+        }
+        // Drop a quarter of the items each round, at least one, never the
+        // first: a single item that cannot be sent is the error above.
+        let keep = (plan.items.len() - (plan.items.len() / 4).max(1)).max(1);
+        plan.items.truncate(keep);
+        let kept: std::collections::HashSet<&str> =
+            plan.items.iter().map(|item| item.key.as_str()).collect();
+        plan.planned
+            .retain(|planned| kept.contains(planned.key.as_str()));
+        plan.truncated = true;
+    }
 }
 
 fn history_frame_fits(response: &Response) -> Result<bool> {
@@ -2379,13 +2476,13 @@ where
             since,
             limit,
             threshold,
-            extended_reasons,
         } => {
             let params = rb_store::ReviewQueueParams {
-                // A policy pass plans and applies over the legacy queue only:
-                // no policy acts on an extended reason, and letting those
-                // items take queue slots would starve the pass of its own.
-                extended_reasons: extended_reasons && policy.is_none(),
+                // A policy request lists and works on the queue without the
+                // evidence items (anchor drift, retired dependencies): no
+                // policy acts on them, and letting them take queue slots
+                // would starve the pass of its own.
+                evidence_items: policy.is_none(),
                 threshold: match threshold {
                     Some(t) if t.is_finite() => t.clamp(rb_types::REVIEW_MIN_THRESHOLD, 1.0),
                     _ => rb_types::REVIEW_DEFAULT_THRESHOLD,
@@ -2397,24 +2494,10 @@ where
             };
             if dry_run {
                 match job_store.review_plan(namespace.clone(), params).await {
-                    Ok(mut plan) => {
-                        if let Some(policy) = policy {
-                            plan.policy = Some(policy);
-                            plan.planned = plan
-                                .items
-                                .iter()
-                                .filter_map(|item| {
-                                    policy.plan_action(item).map(|action| {
-                                        rb_types::PlannedResolution {
-                                            key: item.key.clone(),
-                                            action,
-                                        }
-                                    })
-                                })
-                                .collect();
-                        }
-                        Response::ReviewPlanned { plan }
-                    }
+                    Ok(plan) => match prepare_review_plan(plan, policy) {
+                        Ok(plan) => Response::ReviewPlanned { plan },
+                        Err(e) => error_to_response(e),
+                    },
                     Err(e) => error_to_response(e),
                 }
             } else {
@@ -2446,13 +2529,23 @@ where
             ids,
             action,
             threshold,
+            reviewed_seq,
         } => {
             let threshold = match threshold {
                 Some(t) if t.is_finite() => t.clamp(rb_types::REVIEW_MIN_THRESHOLD, 1.0),
                 _ => rb_types::REVIEW_DEFAULT_THRESHOLD,
             };
             match apply_review_action(
-                engine, job_store, provenance, namespace, reason, &ids, &action, threshold, true,
+                engine,
+                job_store,
+                provenance,
+                namespace,
+                reason,
+                &ids,
+                &action,
+                threshold,
+                true,
+                reviewed_seq,
             )
             .await
             {
@@ -3214,6 +3307,7 @@ mod tests {
             channels: ChannelHits { fts, vector, graph },
             stale: false,
             stale_reason: None,
+            dependency_review: false,
             channel_scores: None,
         };
 
@@ -3725,7 +3819,7 @@ mod tests {
             threshold: rb_types::REVIEW_DEFAULT_THRESHOLD,
             limit: 50,
             since: None,
-            extended_reasons: false,
+            evidence_items: false,
         };
         let plan = handle.review_plan(ns.clone(), params).await.unwrap();
         let dup_items = plan
@@ -3759,5 +3853,164 @@ mod tests {
         assert_eq!(outcome.skipped, 1, "the stale item is counted as skipped");
 
         handle.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod review_frame_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use rb_types::{
+        DependencyEvent, DependencyEventKind, MemoryId, PlannedResolution, ReviewAction,
+        ReviewItem, ReviewMember, ReviewPlan, ReviewReason, REVIEW_DEPENDENCY_SUMMARY_CHARS,
+        REVIEW_MAX_DEPENDENCY_EVENTS, REVIEW_MAX_LIMIT,
+    };
+
+    /// The largest dependency item the store produces: a full event list
+    /// with summaries at the bound, in four-byte characters.
+    fn largest_dependency_item() -> ReviewItem {
+        let id = MemoryId::new();
+        ReviewItem {
+            key: rb_types::review_item_key(
+                ReviewReason::DependencyChanged,
+                std::slice::from_ref(&id),
+            ),
+            reason: ReviewReason::DependencyChanged,
+            members: vec![ReviewMember {
+                id,
+                summary: "a summary that read many memories".to_string(),
+                ..Default::default()
+            }],
+            similarity: None,
+            drift: Vec::new(),
+            dependencies: (0..REVIEW_MAX_DEPENDENCY_EVENTS)
+                .map(|n| DependencyEvent {
+                    id: MemoryId::new(),
+                    event: DependencyEventKind::MarkedWrong,
+                    at: 1_800_000_000,
+                    summary: "\u{1F9E0}".repeat(REVIEW_DEPENDENCY_SUMMARY_CHARS),
+                    seq: n as u64 + 1,
+                })
+                .collect(),
+            more_dependencies: 5,
+        }
+    }
+
+    fn plan_of(count: usize) -> ReviewPlan {
+        let items: Vec<ReviewItem> = (0..count).map(|_| largest_dependency_item()).collect();
+        ReviewPlan {
+            planned: items
+                .iter()
+                .map(|item| PlannedResolution {
+                    key: item.key.clone(),
+                    action: ReviewAction::Snooze { days: 7 },
+                })
+                .collect(),
+            items,
+            ..Default::default()
+        }
+    }
+
+    /// PR #120 review: with summaries bounded, a full default-size queue of
+    /// the largest dependency items fits in one frame as it is.
+    #[test]
+    fn a_default_size_queue_of_the_largest_items_fits_untouched() {
+        let mut plan = plan_of(rb_types::REVIEW_DEFAULT_LIMIT as usize);
+        plan.planned.clear();
+        assert_eq!(prepare_review_plan(plan.clone(), None).unwrap(), plan);
+    }
+
+    /// At the maximum limit it does not fit, and is cut to whole items from
+    /// the high-priority end instead of being rejected by the encoder.
+    #[test]
+    fn a_maximum_size_queue_is_cut_to_whole_items_that_fit() {
+        let count = REVIEW_MAX_LIMIT as usize;
+        let mut original = plan_of(count);
+        original.planned.clear();
+        assert!(
+            !history_frame_fits(&Response::ReviewPlanned {
+                plan: original.clone()
+            })
+            .unwrap(),
+            "the fixture must be over the frame limit"
+        );
+        let plan = prepare_review_plan(original.clone(), None).unwrap();
+        assert!(history_frame_fits(&Response::ReviewPlanned { plan: plan.clone() }).unwrap());
+        assert!(plan.truncated, "the client is told to re-run");
+        assert!(!plan.items.is_empty() && plan.items.len() < count);
+        // The highest-priority items survive, whole and in order.
+        assert_eq!(plan.items[..], original.items[..plan.items.len()]);
+        for item in &plan.items {
+            assert_eq!(item.dependencies.len(), REVIEW_MAX_DEPENDENCY_EVENTS);
+            assert_eq!(
+                item.reviewed_seq(),
+                Some(REVIEW_MAX_DEPENDENCY_EVENTS as u64)
+            );
+        }
+    }
+
+    /// PR #120 review: the apply pass must act only on what a preview of the
+    /// same queue lists. Both call `prepare_review_plan` with the policy; an
+    /// oversized queue of items the policy covers is cut identically, and
+    /// the planned actions are exactly those of the items that remain.
+    #[test]
+    fn a_truncated_policy_plan_plans_only_the_items_it_still_lists() {
+        let policy = rb_types::ReviewPolicy::DemoteLowConfidence;
+        let mut queue = plan_of(REVIEW_MAX_LIMIT as usize);
+        for item in &mut queue.items {
+            // Re-shape into items the policy acts on, keeping their size.
+            item.reason = ReviewReason::LowConfidence;
+        }
+        queue.planned.clear();
+        let preview = prepare_review_plan(queue.clone(), Some(policy)).unwrap();
+        let applied = prepare_review_plan(queue.clone(), Some(policy)).unwrap();
+        assert_eq!(preview, applied, "preview and apply see one plan");
+        assert!(preview.truncated && preview.items.len() < queue.items.len());
+        assert_eq!(preview.planned.len(), preview.items.len());
+        for (planned, item) in preview.planned.iter().zip(&preview.items) {
+            assert_eq!(planned.key, item.key);
+            assert_eq!(
+                planned.action,
+                ReviewAction::Demote {
+                    id: item.members[0].id.clone()
+                }
+            );
+        }
+        // Nothing is planned for an item the preview had to leave out.
+        let listed: std::collections::HashSet<&str> =
+            preview.items.iter().map(|i| i.key.as_str()).collect();
+        assert!(queue.items[preview.items.len()..]
+            .iter()
+            .all(|item| !listed.contains(item.key.as_str())));
+    }
+
+    /// PR #120 review: an item too large to send alone is an explicit error
+    /// naming it, never an empty plan that reads as "nothing needs review".
+    #[test]
+    fn a_single_oversized_item_is_an_error_not_an_empty_plan() {
+        let mut item = largest_dependency_item();
+        // Far past any bound the store applies: only a defect or a future
+        // unbounded field could produce this.
+        item.members[0].summary = "x".repeat(rb_proto::MAX_FRAME_BYTES + 1);
+        let key = item.key.clone();
+        let small = largest_dependency_item();
+        let plan = ReviewPlan {
+            items: vec![item, small],
+            ..Default::default()
+        };
+        let err = prepare_review_plan(plan, None).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(m) if m.contains(&key)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_plan_that_fits_is_returned_untouched() {
+        let mut plan = plan_of(3);
+        plan.planned.clear();
+        let prepared = prepare_review_plan(plan.clone(), None).unwrap();
+        assert_eq!(prepared, plan);
+        assert!(!prepared.truncated);
     }
 }

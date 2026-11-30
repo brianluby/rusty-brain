@@ -10,9 +10,30 @@ pub enum LinkType {
     Implements,
     References,
     Supersedes,
+    /// Provenance: the source memory was produced using the target (a
+    /// session summary and the memories that session read). Not topical
+    /// relatedness, so it stays out of graph-proximity ranking and the
+    /// similarity linker never creates it.
+    DerivedFrom,
 }
 
 impl LinkType {
+    /// Whether the source DEPENDS on the target: retiring or disputing the
+    /// target puts the source up for review (openspec `dependency-review`).
+    /// `references`, `contradicts` and `supersedes` do not create a
+    /// dependency.
+    pub fn is_dependency(&self) -> bool {
+        matches!(
+            self,
+            LinkType::Extends | LinkType::Implements | LinkType::DerivedFrom
+        )
+    }
+
+    /// Whether the link takes part in graph-proximity ranking.
+    pub fn ranks_in_graph(&self) -> bool {
+        !matches!(self, LinkType::DerivedFrom)
+    }
+
     /// Stable db string. MUST stay in lockstep with the SQL CHECK constraint.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -21,6 +42,7 @@ impl LinkType {
             LinkType::Implements => "implements",
             LinkType::References => "references",
             LinkType::Supersedes => "supersedes",
+            LinkType::DerivedFrom => "derived_from",
         }
     }
 
@@ -32,6 +54,7 @@ impl LinkType {
             "implements" => Ok(LinkType::Implements),
             "references" => Ok(LinkType::References),
             "supersedes" => Ok(LinkType::Supersedes),
+            "derived_from" => Ok(LinkType::DerivedFrom),
             other => Err(Error::InvalidLinkType(other.to_string())),
         }
     }
@@ -43,13 +66,32 @@ mod tests {
     use super::*;
     use crate::error::Error;
 
-    const ALL: [LinkType; 5] = [
+    const ALL: [LinkType; 6] = [
         LinkType::Extends,
         LinkType::Contradicts,
         LinkType::Implements,
         LinkType::References,
         LinkType::Supersedes,
+        LinkType::DerivedFrom,
     ];
+
+    #[test]
+    fn dependency_and_ranking_roles() {
+        let dependencies: Vec<LinkType> = ALL.into_iter().filter(LinkType::is_dependency).collect();
+        assert_eq!(
+            dependencies,
+            [
+                LinkType::Extends,
+                LinkType::Implements,
+                LinkType::DerivedFrom
+            ]
+        );
+        let unranked: Vec<LinkType> = ALL
+            .into_iter()
+            .filter(|link| !link.ranks_in_graph())
+            .collect();
+        assert_eq!(unranked, [LinkType::DerivedFrom]);
+    }
 
     #[test]
     fn as_str_matches_sql_check_values() {
@@ -58,6 +100,7 @@ mod tests {
         assert_eq!(LinkType::Implements.as_str(), "implements");
         assert_eq!(LinkType::References.as_str(), "references");
         assert_eq!(LinkType::Supersedes.as_str(), "supersedes");
+        assert_eq!(LinkType::DerivedFrom.as_str(), "derived_from");
     }
 
     #[test]

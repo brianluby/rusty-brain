@@ -930,6 +930,7 @@ fn stocked_corpus() -> MockCorpus {
                 channel_scores: None,
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
             },
             rb_types::SearchResult {
                 memory: disputed,
@@ -938,6 +939,7 @@ fn stocked_corpus() -> MockCorpus {
                 channel_scores: None,
                 stale: false,
                 stale_reason: None,
+                dependency_review: false,
             },
         ],
     }
@@ -1046,6 +1048,7 @@ fn omp_supported_preparation_shares_one_token_budget_for_stable_and_five_hits() 
                     channels: Default::default(),
                     stale: true,
                     stale_reason: None,
+                    dependency_review: false,
                     channel_scores: None,
                 }
             })

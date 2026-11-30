@@ -582,7 +582,10 @@ pub enum Command {
         from: String,
         /// Target memory id (UUID).
         to: String,
-        /// Link type: `contradicts`, `extends`, `implements`, or `references`.
+        /// Link type: `contradicts`, `extends`, `implements`, `references`, or
+        /// `derived_from` (FROM was produced using TO; never affects ranking).
+        /// When TO is later superseded, archived or marked wrong, a FROM that
+        /// extends, implements or is derived from it comes up for review.
         #[arg(long = "type", value_parser = parse_link_type)]
         link_type: LinkType,
         /// Why this link exists (stored on the edge).
