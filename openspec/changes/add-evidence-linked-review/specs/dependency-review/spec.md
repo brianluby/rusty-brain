@@ -13,6 +13,10 @@ The system SHALL support a `derived_from` link from a memory to a memory it was 
 - **WHEN** a client links memory B to memory A with type `derived_from`
 - **THEN** reading B shows a `derived_from` link to A
 
+#### Scenario: Derived-from link to an archived memory is refused
+- **WHEN** a client links memory B to an archived memory A with type `derived_from`
+- **THEN** the link is rejected with a validation error and nothing is stored
+
 #### Scenario: Derived-from links do not change ranking
 - **WHEN** the same query is run before and after adding `derived_from` links between stored memories
 - **THEN** the ranked recall results are identical

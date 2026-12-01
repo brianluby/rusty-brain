@@ -1333,8 +1333,17 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .get_scoped(from.clone())
             .await?
             .ok_or_else(|| rb_types::Error::NotFound(from.clone()))?;
-        if self.get_scoped(to.clone()).await?.is_none() {
+        let Some(target) = self.get_scoped(to.clone()).await? else {
             return Err(rb_types::Error::NotFound(to));
+        };
+        // Provenance points at what was actually read. A memory that is
+        // already archived is not something a new memory was derived from in
+        // any way review can act on: its retirement predates the link, so
+        // dependency review would never list the dependent for it.
+        if link_type == rb_types::LinkType::DerivedFrom && target.archived_at.is_some() {
+            return Err(rb_types::Error::InvalidArgument(format!(
+                "cannot record derived_from to {to}: it is archived"
+            )));
         }
         if source
             .links

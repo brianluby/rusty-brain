@@ -444,3 +444,42 @@ Claude Code and OMP (through `before_agent_start`). Codex and OpenCode lack a
 verified native prompt channel. Any agent whose tooling can issue an HTTP request
 can wire recall-before-work through the opt-in loopback listener; see
 "Agent-agnostic prompt-time recall (CA6)" above.
+
+## Session read set
+
+While a session runs, the hooks keep a list of the memories the agent was
+shown or looked up. When the session's summary is stored, it is linked to
+those memories with `derived_from`, so that if one of them is later
+superseded, archived or marked wrong, the summary comes up in
+`rusty-brain review` as resting on it.
+
+- **Injected:** every memory the session-start and prompt-submission hooks
+  put into the agent's context. The list is read from the text actually
+  delivered, so a memory that was fetched but cut by the token budget is not
+  counted.
+- **Recalled:** every memory returned by a rusty-brain `recall`, `get` or
+  `context` tool call, when the harness reports tool results to hooks. A
+  harness that does not simply contributes no recalled entries; the read set
+  is a lower bound, never a guess.
+- **At session end:** the summary is linked to at most 50 of them, recalled
+  before injected and the most recently surfaced first. A memory that can no
+  longer be linked (archived since, for one) is skipped. The summary's text is
+  not changed by any of this.
+- **Only ids are kept.** The read set lives in the per-session scratch file
+  (private to the user, like the rest of the scratch) and holds a memory id,
+  the channel and the order of surfacing. It never holds what a memory says:
+
+<!-- read-set-example -->
+```json
+{"read_set":[{"id":"0b6f3a52-7c1d-4e8a-9f20-3d5c8e1a7b94","channel":"injected","at":0},{"id":"c41e9d07-2a6b-4f35-8b1c-6e0d9a2f5c83","channel":"recalled","at":1}],"read_clock":2}
+```
+
+- **It never blocks the session.** Recording and linking fail open: an
+  unwritable scratch loses the record and nothing else, and a link that fails
+  leaves the stored summary in place.
+- **Lifetime.** The read set is removed when the session end is stored. If
+  that write fails and the scratch is kept for a retry, the read set is kept
+  with it and the retry links to it. A checkpoint (harnesses without a true
+  session end) keeps it, so each later summary is linked as well. A session
+  with nothing to summarize stores no links and its read set is discarded.
+

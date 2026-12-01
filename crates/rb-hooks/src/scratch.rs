@@ -35,9 +35,18 @@ const MAX_FAILURES: usize = 50;
 /// bloat the file. Head-kept with no marker — the scratch is internal, never
 /// shown to the model; the folded summary is what carries forward.
 const MAX_ENTRY_CHARS: usize = 500;
+/// Most memories kept in a session's read set. Once full, a new id is not
+/// added; ids already present are still refreshed.
+const MAX_READ_SET: usize = 500;
+/// Most read-set memories a session summary is linked to.
+pub const MAX_READ_LINKS: usize = 50;
 /// Stale-scratch TTL: a scratch file untouched for this long belongs to an
 /// abandoned/crashed session whose SessionEnd never fired; pruned opportunistically.
 const STALE_TTL_SECONDS: u64 = 24 * 60 * 60;
+
+/// The one lock file every scratch in a directory shares (see
+/// [`Scratch::update`]). Its name keeps it out of the stale-scratch prune.
+const LOCK_FILE: &str = "scratch.lock";
 
 /// Per-session exact source dedup; never inferred from embedding similarity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +72,27 @@ impl CapturedFact {
                 marker.eq_ignore_ascii_case("correction") || marker.eq_ignore_ascii_case("reversal")
             })
     }
+}
+
+/// How a memory reached the agent during the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadChannel {
+    /// The hooks put it into the agent's context at session start or prompt
+    /// submission.
+    Injected,
+    /// The agent looked it up with a rusty-brain recall, get or context tool.
+    Recalled,
+}
+
+/// One member of the session read set (openspec `session-read-set`): a
+/// memory id, how it surfaced, and when it last did. Never any content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadEntry {
+    pub id: String,
+    pub channel: ReadChannel,
+    /// Position in the session's order of surfacing; higher is more recent.
+    pub at: u64,
 }
 
 /// The fold-once-per-session capture buffer, persisted as JSON.
@@ -99,9 +129,41 @@ pub struct ScratchData {
     pub context_known: bool,
     #[serde(default)]
     pub context_currentness_unknown: bool,
+    /// The memories this session was shown or looked up (openspec
+    /// `session-read-set`): ids and channel only. At session end the summary
+    /// is linked to them with `derived_from`. Dropped with the observations
+    /// when a session end is durably stored; kept through a degraded write
+    /// so the retry links to the same set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_set: Vec<ReadEntry>,
+    /// Next value of [`ReadEntry::at`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub read_clock: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl ScratchData {
+    /// The read-set memories a summary is linked to: at most
+    /// [`MAX_READ_LINKS`], recalled before injected, and within each the
+    /// most recently surfaced first.
+    pub fn link_targets(&self) -> Vec<String> {
+        let mut entries: Vec<&ReadEntry> = self.read_set.iter().collect();
+        entries.sort_by_key(|entry| {
+            (
+                entry.channel != ReadChannel::Recalled,
+                std::cmp::Reverse(entry.at),
+            )
+        });
+        entries
+            .into_iter()
+            .take(MAX_READ_LINKS)
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
     /// True when nothing worth folding has been recorded (no files, commands,
     /// or failures). A scratch carrying only a `prior_summary_id` is empty.
     pub fn is_empty(&self) -> bool {
@@ -180,15 +242,76 @@ impl Scratch {
         summary_id: Option<&str>,
         clear: bool,
     ) -> bool {
-        let prior = self.read();
-        if prior.fold_generation != expected_generation {
-            return false;
-        }
+        self.settle_fold_after(
+            expected_generation,
+            next_generation,
+            summary_id,
+            clear,
+            u64::MAX,
+        )
+    }
+
+    /// [`Self::settle_fold`] for a fold that linked its summary to the read
+    /// set of a snapshot whose `read_clock` was `folded_read_clock`.
+    ///
+    /// Hook processes of one session overlap, and the fold talks to the
+    /// daemon between taking its snapshot and settling, so a lookup can be
+    /// recorded in between without the generation moving. With `clear`, such
+    /// a read is KEPT: it was not
+    /// linked, and dropping it would leave the summary with no link to a
+    /// memory the session read. It is linked by the session's next fold.
+    ///
+    /// Files, commands and failures observed in the same window are dropped
+    /// with the rest of the buffer. That is accepted: they are summary text,
+    /// the session is ending, and losing one does not hide a dependency from
+    /// review the way a lost read does.
+    pub fn settle_fold_after(
+        &self,
+        expected_generation: u64,
+        next_generation: u64,
+        summary_id: Option<&str>,
+        clear: bool,
+        folded_read_clock: u64,
+    ) -> bool {
+        self.update(|prior| {
+            if prior.fold_generation != expected_generation {
+                return None;
+            }
+            Some(Self::settled(
+                prior,
+                next_generation,
+                summary_id,
+                clear,
+                folded_read_clock,
+            ))
+        })
+    }
+
+    fn settled(
+        prior: ScratchData,
+        next_generation: u64,
+        summary_id: Option<&str>,
+        clear: bool,
+        folded_read_clock: u64,
+    ) -> ScratchData {
         let prior_summary_id = summary_id
             .map(str::to_string)
             .or_else(|| prior.prior_summary_id.clone());
-        let data = if clear {
+        if clear {
+            let read_set: Vec<ReadEntry> = prior
+                .read_set
+                .into_iter()
+                .filter(|entry| entry.at >= folded_read_clock)
+                .collect();
             ScratchData {
+                // The clock restarts only when nothing is carried over, so
+                // a kept entry stays older than every later read.
+                read_clock: if read_set.is_empty() {
+                    0
+                } else {
+                    prior.read_clock
+                },
+                read_set,
                 prior_summary_id,
                 fold_generation: next_generation,
                 facts: prior.facts,
@@ -203,9 +326,49 @@ impl Scratch {
                 fold_generation: next_generation,
                 ..prior
             }
-        };
-        self.write(&data);
-        true
+        }
+    }
+
+    /// One read-modify-write round under the cross-process scratch lock:
+    /// read the latest state, apply `change`, and write what it returns
+    /// (`None` writes nothing). Returns whether a write was made.
+    ///
+    /// Hook processes of one session overlap, and every writer replaces the
+    /// whole file. Without the lock a writer could put back a copy it read
+    /// before another writer's update, losing that update: a lookup recorded
+    /// while a fold settles, or a settled generation undone by a stale write.
+    /// Every writer goes through here, so none can.
+    ///
+    /// The lock is an advisory lock on one file shared by the scratch
+    /// directory, held only for local file I/O (never across a daemon call)
+    /// and released when the process exits. Best-effort like the scratch
+    /// itself: if the lock cannot be taken the round still runs.
+    fn update(&self, change: impl FnOnce(ScratchData) -> Option<ScratchData>) -> bool {
+        let _lock = self.lock();
+        match change(self.read()) {
+            Some(data) => {
+                self.write(&data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the scratch directory's lock, blocking until it is free. `None`
+    /// when the lock file cannot be opened or locked.
+    fn lock(&self) -> Option<std::fs::File> {
+        let directory = self.path.parent()?;
+        create_private_dir(directory).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(directory.join(LOCK_FILE)).ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -218,34 +381,31 @@ impl Scratch {
     /// Append a batch of observations in ONE read-modify-write round. A
     /// multi-file `apply_patch` event would otherwise pay a full
     /// read-redact-serialize-write-rename per path, multiplying disk I/O and
-    /// widening the lost-update window across overlapping hook processes (the
-    /// same accepted last-writer-wins posture as [`Scratch::append`], just a
-    /// single window per event instead of one per path). Per-entry semantics
+    /// lock rounds. Per-entry semantics
     /// match repeated `append` calls exactly: trim, blank-skip, head-truncate,
     /// coalesce, per-category cap, first-seen order, fail-open. A batch with no
     /// effective entries performs no write.
     pub fn append_many(&self, entries: impl IntoIterator<Item = (Kind, String)>) {
-        let mut data = self.read();
-        let mut changed = false;
-        for (kind, value) in entries {
-            let value = truncate(value.trim());
-            if value.is_empty() {
-                continue;
+        self.update(|mut data| {
+            let mut changed = false;
+            for (kind, value) in entries {
+                let value = truncate(value.trim());
+                if value.is_empty() {
+                    continue;
+                }
+                let (list, cap) = match kind {
+                    Kind::File => (&mut data.files, MAX_FILES),
+                    Kind::Command => (&mut data.commands, MAX_COMMANDS),
+                    Kind::Failure => (&mut data.failures, MAX_FAILURES),
+                    Kind::Outcome => (&mut data.outcomes, MAX_COMMANDS),
+                };
+                if list.len() < cap && !list.iter().any(|e| e == &value) {
+                    list.push(value);
+                    changed = true;
+                }
             }
-            let (list, cap) = match kind {
-                Kind::File => (&mut data.files, MAX_FILES),
-                Kind::Command => (&mut data.commands, MAX_COMMANDS),
-                Kind::Failure => (&mut data.failures, MAX_FAILURES),
-                Kind::Outcome => (&mut data.outcomes, MAX_COMMANDS),
-            };
-            if list.len() < cap && !list.iter().any(|e| e == &value) {
-                list.push(value);
-                changed = true;
-            }
-        }
-        if changed {
-            self.write(&data);
-        }
+            changed.then_some(data)
+        });
     }
 
     /// Read the scratch (empty on any error — fail-open).
@@ -274,18 +434,19 @@ impl Scratch {
     /// observations but RETAIN `summary_id` as the new `prior_summary_id`, so a
     /// resumed session supersedes this summary instead of duplicating it. A
     /// `None` summary id (the fold produced no memory) still clears the buffer.
+    #[cfg(test)]
     pub fn mark_folded(&self, summary_id: Option<&str>) {
-        let prior = self.read();
-        let data = ScratchData {
-            prior_summary_id: summary_id.map(str::to_string),
-            fold_generation: prior.fold_generation.saturating_add(1),
-            facts: prior.facts,
-            context_delivery: prior.context_delivery,
-            context_known: prior.context_known,
-            context_currentness_unknown: prior.context_currentness_unknown,
-            ..Default::default()
-        };
-        self.write(&data);
+        self.update(|prior| {
+            Some(ScratchData {
+                prior_summary_id: summary_id.map(str::to_string),
+                fold_generation: prior.fold_generation.saturating_add(1),
+                facts: prior.facts,
+                context_delivery: prior.context_delivery,
+                context_known: prior.context_known,
+                context_currentness_unknown: prior.context_currentness_unknown,
+                ..Default::default()
+            })
+        });
     }
 
     /// Record the latest checkpoint summary id while retaining observations.
@@ -293,59 +454,94 @@ impl Scratch {
     /// available: later checkpoints supersede the live summary without losing
     /// early-session scratch entries.
     ///
-    /// Like [`Scratch::append`], this is a best-effort, non-atomic
-    /// read-modify-write (last writer wins): the per-event hook binary is
-    /// single-process, so the only race is two overlapping hook processes for the
-    /// same session. A checkpoint racing a concurrent `append` could drop the
-    /// just-appended entry — an accepted file-level posture for coarse-grained,
-    /// best-effort capture, not a correctness guarantee.
     #[cfg(test)]
     pub fn mark_checkpointed(&self, summary_id: &str) {
-        let mut data = self.read();
-        data.prior_summary_id = Some(summary_id.to_string());
-        data.fold_generation = data.fold_generation.saturating_add(1);
-        self.write(&data);
+        self.update(|mut data| {
+            data.prior_summary_id = Some(summary_id.to_string());
+            data.fold_generation = data.fold_generation.saturating_add(1);
+            Some(data)
+        });
     }
 
     /// Record only after a successful durable write. Stop at the cap rather than
     /// evicting identities and duplicating old facts on every lifecycle fold.
     pub fn record_fact(&self, fact: CapturedFact) {
-        let mut data = self.read();
-        if data.facts.len() < 128 {
-            data.facts.push(fact);
-            self.write(&data);
-        }
+        self.update(|mut data| {
+            (data.facts.len() < 128).then(|| {
+                data.facts.push(fact);
+                data
+            })
+        });
     }
 
     /// Keep source identities, and retry retirement until its durable archive succeeds.
     pub fn mark_fact_retired(&self, memory_id: &str) {
-        let mut data = self.read();
-        if let Some(fact) = data
-            .facts
-            .iter_mut()
-            .find(|fact| fact.memory_id == memory_id)
-        {
+        self.update(|mut data| {
+            let fact = data
+                .facts
+                .iter_mut()
+                .find(|fact| fact.memory_id == memory_id)?;
             fact.retired = true;
-            self.write(&data);
+            Some(data)
+        });
+    }
+
+    /// Add `ids` to the session read set as surfaced through `channel`, in
+    /// ONE read-modify-write round. A memory is held once: surfacing it
+    /// again refreshes its position, and a recalled memory stays recalled
+    /// even if it is later injected. Ids only; nothing about the memory's
+    /// content is written. Best-effort like every scratch write: an
+    /// unwritable scratch loses the record and nothing else.
+    pub fn record_reads(&self, channel: ReadChannel, ids: impl IntoIterator<Item = String>) {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return;
         }
+        self.update(|mut data| {
+            for id in ids {
+                // An id is a UUID; anything else is not a memory id and is not
+                // worth a slot (and keeps arbitrary text out of the file).
+                if id.parse::<rb_types::MemoryId>().is_err() {
+                    continue;
+                }
+                let at = data.read_clock;
+                data.read_clock = data.read_clock.saturating_add(1);
+                match data.read_set.iter().position(|entry| entry.id == id) {
+                    Some(index) => {
+                        let entry = &mut data.read_set[index];
+                        entry.at = at;
+                        if channel == ReadChannel::Recalled {
+                            entry.channel = ReadChannel::Recalled;
+                        }
+                    }
+                    None if data.read_set.len() < MAX_READ_SET => {
+                        data.read_set.push(ReadEntry { id, channel, at });
+                    }
+                    None => {}
+                }
+            }
+            Some(data)
+        });
     }
 
     /// Preserve capture data while updating the bounded context preparation ledger.
     pub fn record_context(&self, delivery: rb_tokens::context::ContextDelivery) {
-        let mut data = self.read();
-        data.context_delivery = delivery;
-        data.context_known = true;
-        data.context_currentness_unknown = false;
-        self.write(&data);
+        self.update(|mut data| {
+            data.context_delivery = delivery;
+            data.context_known = true;
+            data.context_currentness_unknown = false;
+            Some(data)
+        });
     }
 
     /// Missing/expired scratch cannot prove the currentness of retained host text.
     pub fn mark_resumed(&self) {
-        let mut data = self.read();
-        if !data.context_known && data.context_delivery.entries.is_empty() {
-            data.context_currentness_unknown = true;
-            self.write(&data);
-        }
+        self.update(|mut data| {
+            (!data.context_known && data.context_delivery.entries.is_empty()).then(|| {
+                data.context_currentness_unknown = true;
+                data
+            })
+        });
     }
 
     /// Atomically write (temp file 0600 + rename), creating the parent 0700.
@@ -468,6 +664,66 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Scratch::at(dir.path().join("scratch.json"));
         (dir, s)
+    }
+
+    /// PR #121 review: writers in separate hook processes must not lose each
+    /// other's updates. Each thread opens the lock file itself, as a separate
+    /// process would, so the lock (not a shared handle) is what serialises
+    /// them. Without it this loses entries.
+    #[test]
+    fn overlapping_writers_do_not_lose_each_others_updates() {
+        let (_dir, s) = scratch();
+        let path = s.path.clone();
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = Scratch::at(path);
+                    for n in 0..10 {
+                        s.append(Kind::File, &format!("src/w{writer}_{n}.rs"));
+                        s.record_reads(
+                            ReadChannel::Recalled,
+                            [format!("00000000-0000-4000-8000-0000000{writer}00{n:02}")],
+                        );
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let data = s.read();
+        assert_eq!(data.files.len(), 80);
+        assert_eq!(data.read_set.len(), 80);
+        assert_eq!(data.read_clock, 80);
+    }
+
+    /// PR #121 review: a session end with nothing to summarise settles like
+    /// any other fold, so a read recorded after its snapshot is kept.
+    #[test]
+    fn an_empty_fold_keeps_a_read_recorded_after_its_snapshot() {
+        let (_dir, s) = scratch();
+        let before = "00000000-0000-4000-8000-000000000001".to_string();
+        let late = "00000000-0000-4000-8000-000000000002".to_string();
+        s.record_reads(ReadChannel::Injected, [before]);
+        let snapshot = s.read();
+        s.record_reads(ReadChannel::Recalled, [late.clone()]);
+        assert!(s.settle_fold_after(
+            snapshot.fold_generation,
+            snapshot.fold_generation + 1,
+            None,
+            true,
+            snapshot.read_clock,
+        ));
+        let data = s.read();
+        assert_eq!(
+            data.read_set
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            [late.as_str()]
+        );
+        assert_eq!(data.fold_generation, snapshot.fold_generation + 1);
     }
 
     #[test]
@@ -815,5 +1071,171 @@ mod tests {
         assert!(cleared.is_empty());
         assert_eq!(cleared.prior_summary_id.as_deref(), Some("end"));
         assert_eq!(cleared.fold_generation, 3);
+    }
+
+    // --- session read set ------------------------------------------------------
+
+    fn id() -> String {
+        rb_types::MemoryId::new().to_string()
+    }
+
+    #[test]
+    fn a_memory_is_held_once_and_a_recalled_one_stays_recalled() {
+        let (_d, s) = scratch();
+        let (a, b) = (id(), id());
+        s.record_reads(ReadChannel::Injected, [a.clone(), b.clone()]);
+        s.record_reads(ReadChannel::Injected, [a.clone()]);
+        s.record_reads(ReadChannel::Recalled, [b.clone()]);
+        // Injected again later: still recalled, but its position is refreshed.
+        s.record_reads(ReadChannel::Injected, [b.clone()]);
+        let data = s.read();
+        assert_eq!(data.read_set.len(), 2);
+        let entry = |wanted: &str| data.read_set.iter().find(|e| e.id == wanted).unwrap();
+        assert_eq!(entry(&a).channel, ReadChannel::Injected);
+        assert_eq!(entry(&b).channel, ReadChannel::Recalled);
+        assert!(entry(&b).at > entry(&a).at, "b surfaced last");
+        // Not a memory id: not recorded, so no arbitrary text reaches the file.
+        s.record_reads(
+            ReadChannel::Recalled,
+            ["the pool is opened lazily".to_string(), String::new()],
+        );
+        assert_eq!(s.read().read_set.len(), 2);
+        // Nothing to record: no write at all.
+        let (_d2, untouched) = scratch();
+        untouched.record_reads(ReadChannel::Injected, Vec::<String>::new());
+        assert!(!untouched.path.exists());
+    }
+
+    #[test]
+    fn link_targets_put_recalled_first_then_the_most_recent_up_to_the_cap() {
+        let (_d, s) = scratch();
+        let injected: Vec<String> = (0..MAX_READ_LINKS + 10).map(|_| id()).collect();
+        let recalled: Vec<String> = (0..5).map(|_| id()).collect();
+        s.record_reads(ReadChannel::Injected, injected.clone());
+        s.record_reads(ReadChannel::Recalled, recalled.clone());
+        let targets = s.read().link_targets();
+        assert_eq!(targets.len(), MAX_READ_LINKS);
+        // Recalled first, most recent first...
+        let mut expected: Vec<String> = recalled.iter().rev().cloned().collect();
+        // ...then the most recently injected.
+        expected.extend(injected.iter().rev().take(MAX_READ_LINKS - 5).cloned());
+        assert_eq!(targets, expected);
+        assert!(ScratchData::default().link_targets().is_empty());
+    }
+
+    #[test]
+    fn the_read_set_is_bounded() {
+        let (_d, s) = scratch();
+        s.record_reads(ReadChannel::Injected, (0..MAX_READ_SET + 25).map(|_| id()));
+        let data = s.read();
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        // A member already present is still refreshed when the set is full.
+        let first = data.read_set[0].id.clone();
+        s.record_reads(ReadChannel::Recalled, [first.clone()]);
+        let data = s.read();
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        assert_eq!(data.link_targets()[0], first);
+    }
+
+    /// PR #121 review: a read recorded by another hook process after the
+    /// fold took its snapshot was not linked, so a session end keeps it.
+    #[test]
+    fn a_read_recorded_after_the_folded_snapshot_survives_the_session_end() {
+        let (_d, s) = scratch();
+        let (folded, late) = (id(), id());
+        s.append(Kind::File, "src/lib.rs");
+        s.record_reads(ReadChannel::Injected, [folded.clone()]);
+        let snapshot = s.read();
+        // Another process records a lookup, and re-reads the folded memory.
+        s.record_reads(ReadChannel::Recalled, [late.clone()]);
+        assert!(s.settle_fold_after(0, 1, Some("summary"), true, snapshot.read_clock));
+        let after = s.read();
+        assert_eq!(
+            after
+                .read_set
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![late.as_str()]
+        );
+        assert!(after.files.is_empty(), "the rest of the buffer is cleared");
+        // The clock keeps counting, so the kept read stays the oldest.
+        s.record_reads(ReadChannel::Recalled, [id()]);
+        let later = s.read();
+        assert!(later.read_set[0].at < later.read_set[1].at);
+        // The next end, with nothing recorded after its snapshot, clears it.
+        assert!(s.settle_fold_after(1, 2, None, true, later.read_clock));
+        let done = s.read();
+        assert!(done.read_set.is_empty() && done.read_clock == 0);
+    }
+
+    #[test]
+    fn the_read_set_goes_with_a_settled_session_end_and_stays_through_a_checkpoint() {
+        let (_d, s) = scratch();
+        s.append(Kind::File, "src/lib.rs");
+        s.record_reads(ReadChannel::Injected, [id(), id()]);
+        // A checkpoint keeps the buffer and the read set.
+        assert!(s.settle_fold(0, 1, Some("summary-1"), false));
+        assert_eq!(s.read().read_set.len(), 2);
+        // A session end clears both.
+        assert!(s.settle_fold(1, 2, Some("summary-2"), true));
+        let data = s.read();
+        assert!(data.read_set.is_empty() && data.read_clock == 0);
+        assert_eq!(data.prior_summary_id.as_deref(), Some("summary-2"));
+        // So does folding a session that had nothing to summarize.
+        s.record_reads(ReadChannel::Recalled, [id()]);
+        s.mark_folded(None);
+        assert!(s.read().read_set.is_empty());
+    }
+
+    /// Task 5.5: the documentation shows the scratch's read-set format. The
+    /// example in `docs/AGENTS.md` must be exactly what this code writes.
+    #[test]
+    fn the_documented_read_set_format_is_the_one_on_disk() {
+        let doc = include_str!("../../../docs/AGENTS.md");
+        let marker = "<!-- read-set-example -->";
+        let after = doc
+            .split_once(marker)
+            .expect("docs/AGENTS.md carries the read-set example marker")
+            .1;
+        let example = after
+            .split_once("```json\n")
+            .expect("a json block follows the marker")
+            .1
+            .split_once("\n```")
+            .expect("the json block is closed")
+            .0;
+        // The documented example parses as scratch data...
+        let documented: ScratchData = serde_json::from_str(example).unwrap();
+        assert_eq!(documented.read_set.len(), 2);
+        // ...and writing the same read set produces the same JSON.
+        let (dir, s) = scratch();
+        s.record_reads(
+            ReadChannel::Injected,
+            documented
+                .read_set
+                .iter()
+                .filter(|e| e.channel == ReadChannel::Injected)
+                .map(|e| e.id.clone()),
+        );
+        s.record_reads(
+            ReadChannel::Recalled,
+            documented
+                .read_set
+                .iter()
+                .filter(|e| e.channel == ReadChannel::Recalled)
+                .map(|e| e.id.clone()),
+        );
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("scratch.json")).unwrap(),
+        )
+        .unwrap();
+        let documented_json: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(written["read_set"], documented_json["read_set"]);
+        assert_eq!(written["read_clock"], documented_json["read_clock"]);
+        // Ids, channel and order of surfacing: nothing else is kept.
+        for entry in written["read_set"].as_array().unwrap() {
+            assert_eq!(entry.as_object().unwrap().len(), 3);
+        }
     }
 }

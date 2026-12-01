@@ -345,6 +345,10 @@ again. Only direct dependents are flagged: a memory that depends on a flagged
 one is listed only if the flagged one is itself retired or marked wrong.
 `--policy` passes never touch these items.
 
+The hooks create `derived_from` links themselves: a session's summary is
+linked to the memories that session was shown or looked up (ids only are
+tracked; see [Session read set](docs/AGENTS.md#session-read-set)).
+
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
 `remember` with the same id and identical arguments prints the original memory

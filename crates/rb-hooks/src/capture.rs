@@ -417,6 +417,15 @@ pub async fn post_tool_use(
     let Some(scratch) = scratch else {
         return continue_only();
     };
+    // Read set (openspec `session-read-set`): the memories a rusty-brain
+    // lookup returned to the agent. Ids only. A harness that does not report
+    // tool results to hooks simply contributes nothing here.
+    if memory_read_tool(tool_name).is_some() {
+        scratch.record_reads(
+            scratch::ReadChannel::Recalled,
+            tool_result_memory_ids(tool_response),
+        );
+    }
     // Redact BEFORE persisting so no secret ever reaches the scratch file, and
     // batch the whole event into ONE scratch write round — a multi-file
     // apply_patch would otherwise pay one read-modify-write per path.
@@ -444,6 +453,207 @@ pub async fn post_tool_use(
         scratch.append(scratch::Kind::Failure, &redact(&failure));
     }
     continue_only()
+}
+
+/// Record the memories an injection actually delivered. The rendered text is
+/// the source of truth: rendering is budget-bounded, so what was fetched and
+/// what the agent was shown can differ. Every delivered memory is one list
+/// line that starts with its full id.
+fn record_injected(scratch: &Scratch, message: Option<&str>) {
+    let Some(message) = message else {
+        return;
+    };
+    scratch.record_reads(scratch::ReadChannel::Injected, injected_ids(message));
+}
+
+/// The memory ids on the list lines of an injected block (`- <uuid> [...`).
+fn injected_ids(message: &str) -> Vec<String> {
+    message
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter_map(|rest| rest.get(..36))
+        .filter(|id| id.parse::<MemoryId>().is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A rusty-brain lookup tool whose result is memories the agent then reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryReadTool {
+    Recall,
+    Get,
+    Context,
+}
+
+/// Recognise a rusty-brain recall, get or context tool under any harness's
+/// naming (`mcp__rusty-brain__recall`, `rusty_brain.get`, a plugin-prefixed
+/// variant). Anything else, including rusty-brain's write tools, is `None`.
+fn memory_read_tool(tool_name: &str) -> Option<MemoryReadTool> {
+    let name = tool_name.to_lowercase();
+    let compact: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    if !compact.contains("rustybrain") {
+        return None;
+    }
+    let last = name
+        .rsplit(|c: char| !c.is_ascii_alphanumeric())
+        .find(|part| !part.is_empty())?;
+    match last {
+        "recall" => Some(MemoryReadTool::Recall),
+        "get" => Some(MemoryReadTool::Get),
+        "context" => Some(MemoryReadTool::Context),
+        _ => None,
+    }
+}
+
+/// The ids of the memories a lookup returned.
+///
+/// Two steps, kept apart so that a memory's own text is never read as part
+/// of the result's structure:
+///
+/// 1. [`decode_result`] unwraps what the HARNESS added. Claude Code hands a
+///    hook an MCP result as one string of JSON (recorded, see the fixtures
+///    README); other harnesses may give the object itself, a list of text
+///    blocks, or an MCP `content` wrapper. Text that is not JSON is the
+///    rendered listing.
+/// 2. [`record_ids`] reads the decoded result: an object's own `id` (or
+///    `memory_id`) when it is a memory id. It descends only through nested
+///    objects and lists, never into `links` or `anchors` (which name OTHER
+///    memories and files), never into a record once its id is taken, and
+///    never into a string. So a memory whose `content`, `summary` or
+///    `context` holds JSON or an id-shaped line contributes its own id only.
+///
+/// A failed call returns nothing, whether the harness flags the failure or
+/// the decoded result does. A `get` that found nothing (`{"memory":null}`)
+/// returns nothing: the id that was asked for is not a memory that was read.
+fn tool_result_memory_ids(tool_response: &serde_json::Value) -> Vec<String> {
+    if tool_failure(tool_response).is_some() || tool_response.is_null() {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    if !decode_result(tool_response, &mut ids, 0) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids
+}
+
+/// Unwrap the harness's wrapping around a lookup result and collect the ids
+/// of what it holds. Returns `false` when a decoded part reports a failure.
+fn decode_result(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) -> bool {
+    // Wrappers nest two or three deep at most; the bound only guards
+    // against a hostile result.
+    if depth > 6 {
+        return true;
+    }
+    match value {
+        serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(parsed @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                decode_result(&parsed, out, depth + 1)
+            }
+            _ => {
+                out.extend(listed_memory_ids(text));
+                true
+            }
+        },
+        serde_json::Value::Array(items) if items.iter().all(|item| text_block(item).is_some()) => {
+            items
+                .iter()
+                .filter_map(text_block)
+                .all(|text| decode_result(text, out, depth + 1))
+        }
+        serde_json::Value::Object(map) => {
+            if tool_failure(value).is_some() {
+                return false;
+            }
+            if let Some(text) = text_block(value) {
+                return decode_result(text, out, depth + 1);
+            }
+            // The MCP tool-result wrapper: `content` is a list of blocks. A
+            // memory record's `content` is a string and is not this.
+            match map.get("content") {
+                Some(blocks @ serde_json::Value::Array(_)) => decode_result(blocks, out, depth + 1),
+                _ => {
+                    record_ids(value, out, 0);
+                    true
+                }
+            }
+        }
+        other => {
+            record_ids(other, out, 0);
+            true
+        }
+    }
+}
+
+/// The text of a `{"type":"text","text":...}` block, as a JSON value.
+fn text_block(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    let map = value.as_object()?;
+    (map.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .then(|| map.get("text"))
+        .flatten()
+        .filter(|text| text.is_string())
+}
+
+/// The memory ids in a decoded lookup result. See
+/// [`tool_result_memory_ids`] for what is and is not descended into.
+fn record_ids(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let own = ["id", "memory_id"].iter().find_map(|key| {
+                map.get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| id.parse::<MemoryId>().is_ok())
+            });
+            if let Some(id) = own {
+                // A memory record: its id, and nothing inside it.
+                out.push(id.to_string());
+                return;
+            }
+            for (key, child) in map {
+                if !matches!(key.as_str(), "links" | "anchors") {
+                    record_ids(child, out, depth + 1);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                record_ids(item, out, depth + 1);
+            }
+        }
+        // A string here is a field's value, never more structure.
+        _ => {}
+    }
+}
+
+/// Memory ids in rendered text, one per list line:
+///
+/// - `- <uuid> [...` at the head of a line, as the hooks render;
+/// - `N. ... (id <uuid>; ...)`, as the MCP tools render a result line. The
+///   LAST `(id ` on the line is taken: the tool appends it after the
+///   memory's own text, so an id-shaped string inside that text is not it.
+///
+/// An id that merely appears in prose is not a returned memory.
+fn listed_memory_ids(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            if let Some(rest) = line.strip_prefix("- ") {
+                return rest.get(..36);
+            }
+            let digits = line.chars().take_while(char::is_ascii_digit).count();
+            if digits == 0 || !line[digits..].starts_with(". ") {
+                return None;
+            }
+            let after = &line[line.rfind("(id ")? + 4..];
+            after.get(..36)
+        })
+        .filter(|id| id.parse::<MemoryId>().is_ok())
+        .map(str::to_string)
+        .collect()
 }
 
 fn format_session_start(context: &rb_types::ProjectContext, mode: InjectionMode) -> Option<String> {
@@ -529,6 +739,7 @@ async fn session_start_checked(
         }
         forget_overridden(&mut delivery, &overridden);
         scratch.record_context(delivery);
+        record_injected(scratch, message.as_deref());
     }
     HookResult {
         system_message: message,
@@ -801,6 +1012,7 @@ async fn prepare_prompt(
         if startup_prepared {
             scratch.record_context(delivery);
         }
+        record_injected(scratch, result.system_message.as_deref());
     }
     result
 }
@@ -1095,8 +1307,17 @@ async fn fold_session_summary(
     let Some(content) = build_session_summary(&data, &git_files, &transcript) else {
         // Nothing worth folding: a true SessionEnd clears the empty buffer; a
         // checkpoint leaves it as-is because it is not a lifecycle terminus.
+        // Settled like a stored fold: refused if another hook process already
+        // settled this generation, and a read recorded after this snapshot
+        // is kept for the session's next fold.
         if mode == FoldMode::End {
-            scratch.mark_folded(data.prior_summary_id.as_deref());
+            scratch.settle_fold_after(
+                data.fold_generation,
+                data.fold_generation.saturating_add(1),
+                None,
+                true,
+                data.read_clock,
+            );
         }
         return continue_only();
     };
@@ -1144,11 +1365,21 @@ async fn fold_session_summary(
             // still include early turns. Settling is refused when another
             // hook process already settled this fold.
             KeyedCapture::Stored(new_id) => {
-                scratch.settle_fold(
+                // Link the summary to what the session read (openspec
+                // `session-read-set`), from the same scratch snapshot that
+                // was folded. Best-effort and bounded: the summary is
+                // already stored, and a member that cannot be linked
+                // (archived since, for one) is skipped. Done before the
+                // scratch is settled, which drops the read set (except
+                // reads another hook process recorded after this snapshot
+                // was taken: those were not linked and are kept).
+                link_read_set(client, &new_id, &data).await;
+                scratch.settle_fold_after(
                     folded_generation,
                     generation + 1,
                     Some(&new_id.to_string()),
                     mode == FoldMode::End,
+                    data.read_clock,
                 );
                 break;
             }
@@ -1178,6 +1409,35 @@ async fn fold_session_summary(
         }
     }
     continue_only()
+}
+
+/// Time allowed for linking a summary to its read set. The summary is
+/// already stored when this starts; it only bounds how long the hook lingers.
+const READ_SET_LINK_BUDGET: Duration = Duration::from_secs(2);
+
+/// Link `summary` to the session's read set with `derived_from`. Returns how
+/// many links were created. Never fails the capture.
+async fn link_read_set(client: &mut DaemonClient, summary: &MemoryId, data: &ScratchData) -> usize {
+    let targets: Vec<MemoryId> = data
+        .link_targets()
+        .iter()
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    if targets.is_empty() {
+        return 0;
+    }
+    let wanted = targets.len();
+    let linked = client
+        .link_derived_from(summary, targets, READ_SET_LINK_BUDGET)
+        .await;
+    if linked < wanted {
+        tracing::debug!(
+            linked,
+            wanted,
+            "session summary stored; some read-set members were not linked"
+        );
+    }
+    linked
 }
 
 /// The touched-file union the summary reports AND the auto-anchors mirror:
@@ -1423,6 +1683,12 @@ mod tests {
         refused_archives: Vec<MemoryId>,
         /// Answer a reused request id without naming the first memory.
         reused_hides_memory: bool,
+        /// Every link the daemon accepted, as `(from, to, type)`.
+        links: Vec<(MemoryId, MemoryId, rb_types::LinkType)>,
+        /// Link targets the daemon refuses (an archived memory, for one).
+        refused_links: Vec<MemoryId>,
+        /// Refuse every link.
+        refuse_all_links: bool,
         /// The request id on each Remember that arrived, in order.
         request_ids: Vec<Option<String>>,
         /// request id -> (content it was first used with, memory id issued).
@@ -1493,6 +1759,23 @@ mod tests {
                             s.issued.push(id.clone());
                             Response::Remembered { replay: false, id }
                         }
+                    }
+                }
+                Request::Link {
+                    from,
+                    to,
+                    link_type,
+                    ..
+                } => {
+                    let mut s = state.lock().await;
+                    if s.refuse_all_links || s.refused_links.contains(&to) {
+                        Response::Error {
+                            kind: "invalid_argument".into(),
+                            message: "invalid argument: cannot link to an archived memory".into(),
+                        }
+                    } else {
+                        s.links.push((from, to, link_type));
+                        Response::Linked
                     }
                 }
                 Request::Delete { id } => {
@@ -4102,6 +4385,566 @@ mod tests {
             session_file_anchors(&many, &[]).len(),
             SUMMARY_SECTION_LIMIT,
             "anchors are bounded like the listed section"
+        );
+    }
+
+    // --- session read set (openspec `session-read-set`) -----------------------
+
+    fn read_ids(scratch: &Scratch, channel: scratch::ReadChannel) -> Vec<String> {
+        scratch
+            .read()
+            .read_set
+            .into_iter()
+            .filter(|entry| entry.channel == channel)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// Task 5.1: what the hooks inject at session start and prompt
+    /// submission joins the read set as injected, once each, ids only.
+    #[tokio::test]
+    async fn injected_memories_join_the_read_set_once_and_without_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        let stable = sample_note("the daemon owns exactly one writer thread", 9);
+        let hit = search_hit("recall fuses keyword vector and graph channels", 7);
+        let (mut client, server) = prompt_client(
+            &tmp.path().join("reads.sock"),
+            vec![
+                Response::ContextResult {
+                    context: project_context(std::slice::from_ref(&stable)),
+                },
+                // A prompt after a delivered context refreshes it first.
+                Response::ContextResult {
+                    context: project_context(std::slice::from_ref(&stable)),
+                },
+                recalled(vec![hit.clone()], None),
+            ],
+            None,
+        )
+        .await;
+        let started = session_start(Some(&mut client), Some(&scratch), Some("startup")).await;
+        assert!(started
+            .system_message
+            .unwrap()
+            .contains(&stable.id.to_string()));
+        assert_eq!(
+            read_ids(&scratch, scratch::ReadChannel::Injected),
+            vec![stable.id.to_string()]
+        );
+
+        let prompted =
+            user_prompt_submit(Some(&mut client), Some(&scratch), Some("recall channels")).await;
+        let message = prompted.system_message.unwrap();
+        assert!(message.contains(&hit.memory.id.to_string()), "{message}");
+        // The same memory injected on five prompts is held once.
+        for _ in 0..4 {
+            record_injected(&scratch, Some(&message));
+        }
+        server.await.unwrap();
+        assert_eq!(
+            read_ids(&scratch, scratch::ReadChannel::Injected),
+            vec![stable.id.to_string(), hit.memory.id.to_string()]
+        );
+        assert!(read_ids(&scratch, scratch::ReadChannel::Recalled).is_empty());
+
+        // On disk: ids and channels, never what the memories say.
+        let on_disk = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+        for entry in json["read_set"].as_array().unwrap() {
+            let mut keys: Vec<&str> = entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["at", "channel", "id"]);
+            assert_eq!(entry["channel"], "injected");
+        }
+        assert!(!on_disk.contains("writer thread") && !on_disk.contains("fuses keyword"));
+    }
+
+    #[test]
+    fn injected_ids_are_read_from_the_rendered_list_lines_only() {
+        let stable = sample_note("a stable decision", 9);
+        let hit = search_hit("a relevant memory", 6);
+        let context = project_context(std::slice::from_ref(&stable));
+        let message = rb_tokens::context::render_preparation(
+            Some(&context),
+            false,
+            std::slice::from_ref(&hit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            injected_ids(&message),
+            vec![stable.id.to_string(), hit.memory.id.to_string()]
+        );
+        // An id mentioned in prose, or a list line that does not start with
+        // one, is not an injected memory.
+        let other = MemoryId::new();
+        let prose = format!("see {other} for details\n- not-an-id at all\n-{other}\n");
+        assert!(injected_ids(&prose).is_empty());
+        assert!(injected_ids("").is_empty());
+    }
+
+    #[test]
+    fn only_rusty_brain_lookup_tools_are_recognised() {
+        for (name, tool) in [
+            ("mcp__rusty-brain__recall", MemoryReadTool::Recall),
+            ("mcp__rusty-brain__get", MemoryReadTool::Get),
+            ("mcp__rusty-brain__context", MemoryReadTool::Context),
+            (
+                "mcp__plugin_tools_rusty-brain__recall",
+                MemoryReadTool::Recall,
+            ),
+            ("rusty_brain.recall", MemoryReadTool::Recall),
+            ("rusty-brain_get", MemoryReadTool::Get),
+            ("RustyBrain:Context", MemoryReadTool::Context),
+        ] {
+            assert_eq!(memory_read_tool(name), Some(tool), "{name}");
+        }
+        for name in [
+            "mcp__rusty-brain__remember",
+            "mcp__rusty-brain__update",
+            "mcp__rusty-brain__memory_feedback",
+            "mcp__other-server__recall",
+            "recall",
+            "Read",
+            "Bash",
+            "",
+        ] {
+            assert_eq!(memory_read_tool(name), None, "{name}");
+        }
+    }
+
+    /// Task 5.2: the lookup result as Claude Code reports it to the hook.
+    /// The fixture is a recorded PostToolUse payload: `tool_response` is ONE
+    /// STRING holding the tool's JSON, not an object and not a list of text
+    /// blocks (see the fixture README for the recording and what was
+    /// replaced in it).
+    #[tokio::test]
+    async fn a_recall_tool_result_joins_the_read_set_as_recalled() {
+        let raw = include_str!("../tests/fixtures/claude_code/post_tool_use_mcp_recall.json");
+        let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            payload["tool_response"].is_string(),
+            "the recorded shape is a JSON string"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        let out = post_tool_use(
+            Some(&scratch),
+            payload["tool_name"].as_str().unwrap(),
+            &payload["tool_input"],
+            &payload["tool_response"],
+        )
+        .await;
+        assert!(out.continue_execution);
+        assert_eq!(
+            read_ids(&scratch, scratch::ReadChannel::Recalled),
+            vec![
+                "f0cce436-d97f-4efe-abc1-63bee3cf4e12".to_string(),
+                "2b928ff4-0c67-4e18-ab96-ef20271ff702".to_string(),
+            ],
+            "the two returned memories, in the order returned"
+        );
+        let data = scratch.read();
+        assert!(data.files.is_empty() && data.commands.is_empty() && data.failures.is_empty());
+        let on_disk = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
+        assert!(!on_disk.contains("billing ledger"), "no content: {on_disk}");
+    }
+
+    /// Task 5.2: the recorded payload for the MCP `get` tool, the same
+    /// string-of-JSON shape with one `memory` object.
+    #[tokio::test]
+    async fn a_recorded_get_tool_result_joins_the_read_set_as_recalled() {
+        let raw = include_str!("../tests/fixtures/claude_code/post_tool_use_mcp_get.json");
+        let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(payload["tool_response"].is_string());
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        post_tool_use(
+            Some(&scratch),
+            payload["tool_name"].as_str().unwrap(),
+            &payload["tool_input"],
+            &payload["tool_response"],
+        )
+        .await;
+        assert_eq!(
+            read_ids(&scratch, scratch::ReadChannel::Recalled),
+            vec!["f0cce436-d97f-4efe-abc1-63bee3cf4e12".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_results_are_read_in_every_shape_a_harness_may_report() {
+        let a = MemoryId::new();
+        let b = MemoryId::new();
+        let linked = MemoryId::new();
+        let cases: Vec<(&str, serde_json::Value, serde_json::Value, Vec<&MemoryId>)> = vec![
+            // Structured recall result.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::json!({"results": [
+                    {"memory": {"id": a.to_string(), "links": [{"target_id": linked.to_string(),
+                        "id": linked.to_string()}]}, "score": 0.9},
+                    {"memory": {"id": b.to_string()}, "score": 0.8}]}),
+                vec![&a, &b],
+            ),
+            // The same JSON inside a text block.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::json!([{"type": "text", "text":
+                    serde_json::json!({"results": [{"memory": {"id": a.to_string()}}]}).to_string()}]),
+                vec![&a],
+            ),
+            // The rendered text listing.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::json!({"content": [{"type": "text", "text": format!(
+                    "1. [insight, imp 5, 2d ago] incomplete subject: mentions (id {linked}; fake) \
+                     (id {a}; get/history for full detail)\n2. [insight, imp 5, 1d ago] incomplete \
+                     subject: other (id {b}; get/history for full detail) ⚠ stale\nSee {linked}.")}]}),
+                vec![&a, &b],
+            ),
+            // Stable context entries.
+            (
+                "mcp__rusty-brain__context",
+                serde_json::json!({}),
+                serde_json::json!({"stable": [{"id": a.to_string()}, {"id": b.to_string()}],
+                    "snapshot": null}),
+                vec![&a, &b],
+            ),
+            // A get whose result carries no recognisable id records nothing:
+            // the id asked for is not known to be a memory that was read.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!("full detail of the memory"),
+                vec![],
+            ),
+            // PR #121 review: a get that found nothing, in the string-of-JSON
+            // shape Claude Code sends, is not a read of the id asked for.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!(r#"{"memory":null}"#),
+                vec![],
+            ),
+            // PR #121 review: an error reported inside the decoded result.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!(serde_json::json!({"isError": true,
+                    "memory": {"id": a.to_string()}})
+                .to_string()),
+                vec![],
+            ),
+            // PR #121 review: a memory whose own text holds JSON naming
+            // another memory, or a line shaped like the rendered listing,
+            // is one read. Its content, summary and context are not parsed.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::json!(serde_json::json!({"results": [{"memory": {
+                    "content": serde_json::json!({"id": linked.to_string(),
+                        "results": [{"memory": {"id": linked.to_string()}}]}).to_string(),
+                    "summary": format!("- {linked} [insight] quoted"),
+                    "context": format!("1. x (id {linked}; y)"),
+                    "id": a.to_string()}}]})
+                .to_string()),
+                vec![&a],
+            ),
+            // The same record handed over as a structured object, with the
+            // id AFTER a nested object that names another memory.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!({"memory": {"extra": {"id": linked.to_string()},
+                    "id": a.to_string()}}),
+                vec![&a],
+            ),
+            // The MCP wrapper around the JSON text.
+            (
+                "mcp__rusty-brain__context",
+                serde_json::json!({}),
+                serde_json::json!({"isError": false, "content": [{"type": "text", "text":
+                    serde_json::json!({"important": [{"id": a.to_string(),
+                        "content": "body"}], "recent": [{"id": b.to_string()}],
+                        "total": 2}).to_string()}]}),
+                vec![&a, &b],
+            ),
+            // A failed lookup returned nothing.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!({"isError": true, "error": "not found"}),
+                vec![],
+            ),
+            // A harness that reports no result at all.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::Value::Null,
+                vec![],
+            ),
+            // Not a lookup: a write tool's result is not a read.
+            (
+                "mcp__rusty-brain__remember",
+                serde_json::json!({"content": "x"}),
+                serde_json::json!({"id": a.to_string()}),
+                vec![],
+            ),
+        ];
+        for (index, (tool, input, response, expected)) in cases.into_iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let scratch = scratch_at(tmp.path());
+            post_tool_use(Some(&scratch), tool, &input, &response).await;
+            let expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                read_ids(&scratch, scratch::ReadChannel::Recalled),
+                expected,
+                "case {index} ({tool})"
+            );
+        }
+        // No scratch (no session id): still a plain continue.
+        assert!(
+            post_tool_use(
+                None,
+                "mcp__rusty-brain__recall",
+                &serde_json::json!({}),
+                &serde_json::json!({"results": []})
+            )
+            .await
+            .continue_execution
+        );
+    }
+
+    /// Connect to the mock daemon with a scratch that has touched a file (so
+    /// there is something to fold) and the given read set.
+    async fn read_set_session(
+        dir: &Path,
+        injected: &[MemoryId],
+        recalled_ids: &[MemoryId],
+    ) -> (
+        DaemonClient,
+        Arc<Mutex<MockObserved>>,
+        tokio::task::JoinHandle<()>,
+        Scratch,
+    ) {
+        let (client, state, server) = keyed_mock(dir).await;
+        let scratch = scratch_at(dir);
+        scratch.append(scratch::Kind::File, "src/lib.rs");
+        scratch.record_reads(
+            scratch::ReadChannel::Injected,
+            injected.iter().map(ToString::to_string),
+        );
+        scratch.record_reads(
+            scratch::ReadChannel::Recalled,
+            recalled_ids.iter().map(ToString::to_string),
+        );
+        (client, state, server, scratch)
+    }
+
+    /// Task 5.3: the stored summary is linked to what the session read.
+    #[tokio::test]
+    async fn session_end_links_the_summary_to_its_read_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (m1, m2, m3) = (MemoryId::new(), MemoryId::new(), MemoryId::new());
+        let (mut client, state, server, scratch) = read_set_session(
+            tmp.path(),
+            &[m1.clone(), m2.clone()],
+            std::slice::from_ref(&m3),
+        )
+        .await;
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1);
+        let summary = observed.issued[0].clone();
+        let mut targets: Vec<MemoryId> = Vec::new();
+        for (from, to, link_type) in &observed.links {
+            assert_eq!(from, &summary);
+            assert_eq!(*link_type, rb_types::LinkType::DerivedFrom);
+            targets.push(to.clone());
+        }
+        // Recalled first, then the most recently injected.
+        assert_eq!(targets, vec![m3, m2, m1]);
+        // The summary's text says nothing about the read set.
+        let content = &observed.remembers[0].0;
+        for target in &targets {
+            assert!(!content.contains(&target.to_string()));
+        }
+        // A clean capture leaves no read-set data behind.
+        let after = scratch.read();
+        assert!(after.read_set.is_empty() && after.read_clock == 0);
+        assert!(after.prior_summary_id.is_some());
+        let on_disk = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
+        assert!(!on_disk.contains("read_set"), "{on_disk}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn at_most_fifty_links_recalled_members_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let injected: Vec<MemoryId> = (0..60).map(|_| MemoryId::new()).collect();
+        let recalled_ids: Vec<MemoryId> = (0..20).map(|_| MemoryId::new()).collect();
+        let (mut client, state, server, scratch) =
+            read_set_session(tmp.path(), &injected, &recalled_ids).await;
+        assert_eq!(scratch.read().read_set.len(), 80);
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+
+        let observed = state.lock().await;
+        let targets: Vec<&MemoryId> = observed.links.iter().map(|(_, to, _)| to).collect();
+        assert_eq!(targets.len(), scratch::MAX_READ_LINKS);
+        for recalled_id in &recalled_ids {
+            assert!(
+                targets.contains(&recalled_id),
+                "every recalled member is linked"
+            );
+        }
+        // The rest are the most recently injected.
+        for recent in &injected[30..] {
+            assert!(targets.contains(&recent));
+        }
+        for old in &injected[..30] {
+            assert!(!targets.contains(&old));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unlinkable_member_is_skipped_and_the_capture_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kept, archived, also_kept) = (MemoryId::new(), MemoryId::new(), MemoryId::new());
+        let (mut client, state, server, scratch) = read_set_session(
+            tmp.path(),
+            &[kept.clone(), archived.clone(), also_kept.clone()],
+            &[],
+        )
+        .await;
+        state.lock().await.refused_links.push(archived.clone());
+        let out = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        assert!(out.continue_execution);
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1, "the summary is stored");
+        let targets: Vec<&MemoryId> = observed.links.iter().map(|(_, to, _)| to).collect();
+        assert_eq!(
+            targets,
+            vec![&also_kept, &kept],
+            "the refused one is skipped"
+        );
+        assert!(scratch.read().is_empty(), "the fold is settled");
+        server.abort();
+    }
+
+    /// Task 5.4: a link failure never costs the summary.
+    #[tokio::test]
+    async fn link_failure_keeps_the_stored_summary_and_settles_the_fold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server, scratch) =
+            read_set_session(tmp.path(), &[MemoryId::new(), MemoryId::new()], &[]).await;
+        state.lock().await.refuse_all_links = true;
+        let out = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        assert!(out.continue_execution);
+
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1);
+        assert!(observed.links.is_empty());
+        let after = scratch.read();
+        assert!(after.is_empty() && after.read_set.is_empty());
+        assert_eq!(
+            after.prior_summary_id,
+            Some(observed.issued[0].to_string()),
+            "the summary is recorded as stored"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_degraded_write_keeps_the_read_set_and_the_retry_links_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (m1, m2) = (MemoryId::new(), MemoryId::new());
+        let (mut client, state, server, scratch) = read_set_session(
+            tmp.path(),
+            std::slice::from_ref(&m1),
+            std::slice::from_ref(&m2),
+        )
+        .await;
+        let before = scratch.read();
+
+        // No daemon: nothing is stored and the scratch is left for a retry.
+        session_end(None, Some(&scratch), tmp.path(), None).await;
+        assert_eq!(
+            scratch.read(),
+            before,
+            "read set preserved with the scratch"
+        );
+        assert!(state.lock().await.remembers.is_empty());
+
+        // The retry stores the summary and links it to the ORIGINAL read set.
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 1);
+        let targets: Vec<&MemoryId> = observed.links.iter().map(|(_, to, _)| to).collect();
+        assert_eq!(targets, vec![&m2, &m1]);
+        assert!(scratch.read().read_set.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_with_nothing_to_fold_stores_no_links_and_discards_the_read_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
+        let scratch = scratch_at(tmp.path());
+        scratch.record_reads(
+            scratch::ReadChannel::Injected,
+            [MemoryId::new().to_string()],
+        );
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let observed = state.lock().await;
+        assert!(observed.remembers.is_empty() && observed.links.is_empty());
+        assert!(scratch.read().read_set.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_scratch_does_not_break_the_injection() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The scratch path's parent is a FILE, so nothing can be written.
+        std::fs::write(tmp.path().join("blocked"), "not a directory").unwrap();
+        let scratch = Scratch::at(tmp.path().join("blocked").join("scratch.json"));
+        let hit = search_hit("recall fuses keyword vector and graph channels", 7);
+        let (mut client, server) = prompt_client(
+            &tmp.path().join("blocked.sock"),
+            vec![recalled(vec![hit.clone()], None)],
+            None,
+        )
+        .await;
+        let out = user_prompt_submit(Some(&mut client), Some(&scratch), Some("recall")).await;
+        server.await.unwrap();
+        assert!(out.continue_execution);
+        assert!(out
+            .system_message
+            .unwrap()
+            .contains(&hit.memory.id.to_string()));
+        assert!(scratch.read().read_set.is_empty());
+        // The lookup path fails open the same way.
+        assert!(
+            post_tool_use(
+                Some(&scratch),
+                "mcp__rusty-brain__recall",
+                &serde_json::json!({}),
+                &serde_json::json!({"results": [{"memory": {"id": hit.memory.id.to_string()}}]})
+            )
+            .await
+            .continue_execution
         );
     }
 }

@@ -261,6 +261,65 @@ impl DaemonClient {
         }
     }
 
+    /// Link `from` to each of `targets` with `derived_from` (openspec
+    /// `session-read-set`): the summary `from` was produced by a session
+    /// that read those memories. Best-effort and bounded by `budget` as a
+    /// whole. A target the daemon refuses (archived, missing, already
+    /// linked) is skipped and the rest continue. A timeout or a transport
+    /// failure stops the run, because the connection may still carry a late
+    /// reply. Returns how many links were created.
+    pub async fn link_derived_from(
+        &mut self,
+        from: &MemoryId,
+        targets: Vec<MemoryId>,
+        budget: Duration,
+    ) -> usize {
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut linked = 0;
+        for target in targets {
+            if &target == from {
+                continue;
+            }
+            let wait = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(self.timeout);
+            if wait.is_zero() {
+                break;
+            }
+            let fut = self.client.link(
+                from.clone(),
+                target,
+                rb_types::LinkType::DerivedFrom,
+                Some("session read set".to_string()),
+            );
+            match tokio::time::timeout(wait, fut).await {
+                Ok(Ok(())) => linked += 1,
+                // A transport failure leaves the connection in an unknown
+                // state: stop.
+                Ok(Err(
+                    e @ (rb_types::Error::Io(_)
+                    | rb_types::Error::IoKind { .. }
+                    | rb_types::Error::Serialization(_)),
+                )) => {
+                    tracing::debug!(error = %e, "read-set linking stopped");
+                    break;
+                }
+                // Any other error is the daemon's answer for this one target
+                // (archived, missing, already linked): skip it. A missing
+                // memory arrives as a storage-kind error on this side of the
+                // wire, so the kind cannot be narrowed further.
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, "read-set member not linked");
+                }
+                Err(_) => {
+                    tracing::debug!("read-set linking ran out of time");
+                    break;
+                }
+            }
+        }
+        linked
+    }
+
     /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
     /// injection-time check, waiting at most `wait` (and never longer than
     /// the client's own timeout). `None` means "no answer": a failure, a
@@ -603,6 +662,108 @@ mod tests {
         // Give the accept loop a moment to be ready.
         tokio::time::sleep(Duration::from_millis(50)).await;
         (dir, socket, tx, handle)
+    }
+
+    /// openspec `session-read-set` against a real daemon: the summary is
+    /// linked to what the session read, an archived member is skipped, and
+    /// the links are what later puts the summary up for dependency review.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_summary_is_linked_to_its_read_set_and_flagged_when_a_source_is_retired() {
+        let (_dir, socket, shutdown, handle) = start_daemon().await;
+        let mut client = DaemonClient::connect(
+            &socket,
+            Namespace::Project("rb-agents-read-set".to_string()),
+            Duration::from_secs(5),
+            None,
+            Some(ClientIdentity {
+                source: Some("hook".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("connect must succeed against a live daemon");
+        let mut remember = async |text: &str| {
+            client
+                .remember(
+                    text.to_string(),
+                    None,
+                    MemoryType::Insight,
+                    5,
+                    vec![],
+                    Some(0.9),
+                )
+                .await
+                .expect("remember must return an id")
+        };
+        let source = remember("the ledger stores integer cents").await;
+        let other = remember("exports run nightly at two").await;
+        let gone = remember("an idea that was dropped").await;
+        let summary = remember("Session summary: reworked the ledger export").await;
+        client.client.delete(gone.clone()).await.unwrap();
+
+        let linked = client
+            .link_derived_from(
+                &summary,
+                vec![
+                    source.clone(),
+                    gone.clone(),
+                    summary.clone(),
+                    other.clone(),
+                    MemoryId::new(),
+                ],
+                Duration::from_secs(5),
+            )
+            .await;
+        assert_eq!(
+            linked, 2,
+            "the archived, self and unknown targets are skipped"
+        );
+        let stored = client.client.get(summary.clone()).await.unwrap().unwrap();
+        let mut targets: Vec<MemoryId> = stored
+            .links
+            .iter()
+            .filter(|l| l.link_type == rb_types::LinkType::DerivedFrom)
+            .map(|l| l.target_id.clone())
+            .collect();
+        targets.sort_by_key(ToString::to_string);
+        let mut expected = vec![source.clone(), other.clone()];
+        expected.sort_by_key(ToString::to_string);
+        assert_eq!(targets, expected);
+        // Linking again (a replayed fold) adds nothing and breaks nothing.
+        assert_eq!(
+            client
+                .link_derived_from(&summary, vec![source.clone()], Duration::from_secs(5))
+                .await,
+            0
+        );
+        // No time left: nothing is sent.
+        assert_eq!(
+            client
+                .link_derived_from(&summary, vec![MemoryId::new()], Duration::ZERO)
+                .await,
+            0
+        );
+
+        // The source is marked wrong: the summary comes up for review.
+        client
+            .client
+            .feedback(source.clone(), rb_types::FeedbackKind::Wrong)
+            .await
+            .unwrap();
+        let plan = client
+            .client
+            .review_plan(None, None, None, None)
+            .await
+            .unwrap();
+        let item = plan
+            .items
+            .iter()
+            .find(|item| item.reason == rb_types::ReviewReason::DependencyChanged)
+            .expect("the summary is listed");
+        assert_eq!(item.members[0].id, summary);
+        assert_eq!(item.dependencies[0].id, source);
+        let _ = shutdown.send(());
+        let _ = handle.await;
     }
 
     /// The injection-time anchor fetch: nothing to ask for is an empty

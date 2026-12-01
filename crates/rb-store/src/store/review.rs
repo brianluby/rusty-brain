@@ -3145,10 +3145,14 @@ mod review_tests {
     fn link_and_event_order_is_decided_by_sequence_within_one_second() {
         use rb_types::{DependencyEventKind, LinkType};
         let store = SqliteStore::open_in_memory(8).unwrap();
-        // Retired first, linked after, same second: written knowing it.
-        let old = plain(&store, "a decision retired a moment ago");
+        // Marked wrong first, linked after, same second: written knowing
+        // it. (Not archived first: the store refuses a `derived_from` edge
+        // to an archived memory.)
+        let old = plain(&store, "a decision marked wrong a moment ago");
         let knowing = plain(&store, "written knowingly building on it");
-        store.archive_memory(&old).unwrap();
+        store
+            .record_feedback(&old, rb_types::FeedbackKind::Wrong, None)
+            .unwrap();
         link(&store, &knowing, &old, LinkType::DerivedFrom);
         // Linked first, retired after, same second: a real event.
         let current = plain(&store, "a decision still in force");
@@ -3174,15 +3178,13 @@ mod review_tests {
             .unwrap()
             .is_empty());
 
-        // Marked wrong after the link: flags, even though the retirement
-        // before the link did not.
-        store
-            .record_feedback(&old, rb_types::FeedbackKind::Wrong, None)
-            .unwrap();
+        // Archived after the link: flags, even though the mark before the
+        // link did not, and only the later event is listed.
+        store.archive_memory(&old).unwrap();
         assert!(flagged(&store)
             .iter()
             .any(|(dependent, events)| *dependent == knowing
-                && events == &vec![(old.clone(), DependencyEventKind::MarkedWrong)]));
+                && events == &vec![(old.clone(), DependencyEventKind::Archived)]));
     }
 
     /// An edge with no `link` oplog row (as on a merged memory, whose edges
