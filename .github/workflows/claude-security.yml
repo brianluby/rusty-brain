@@ -9,6 +9,7 @@ on:
 permissions:
   actions: read
   contents: read
+  id-token: write
   pull-requests: write
 
 concurrency:
@@ -35,7 +36,10 @@ jobs:
       - id: claude-security
         uses: anthropics/claude-plugins-official/plugins/claude-security@d9e78ca5fbf5333a08959c6a0f0ae8cdda83c938
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           # Draft fixes in the second job. "false" leaves them out.
           suggest_patches: later
           # Empty in the first job. The second job passes the first job's report.
