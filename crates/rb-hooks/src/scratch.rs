@@ -238,6 +238,36 @@ impl Scratch {
         summary_id: Option<&str>,
         clear: bool,
     ) -> bool {
+        self.settle_fold_after(
+            expected_generation,
+            next_generation,
+            summary_id,
+            clear,
+            u64::MAX,
+        )
+    }
+
+    /// [`Self::settle_fold`] for a fold that linked its summary to the read
+    /// set of a snapshot whose `read_clock` was `folded_read_clock`.
+    ///
+    /// The scratch has no lock and hook processes of one session overlap, so
+    /// a lookup can be recorded between that snapshot and this call without
+    /// the generation moving. With `clear`, such a read is KEPT: it was not
+    /// linked, and dropping it would leave the summary with no link to a
+    /// memory the session read. It is linked by the session's next fold.
+    ///
+    /// Files, commands and failures observed in the same window are dropped
+    /// with the rest of the buffer. That is accepted: they are summary text,
+    /// the session is ending, and losing one does not hide a dependency from
+    /// review the way a lost read does.
+    pub fn settle_fold_after(
+        &self,
+        expected_generation: u64,
+        next_generation: u64,
+        summary_id: Option<&str>,
+        clear: bool,
+        folded_read_clock: u64,
+    ) -> bool {
         let prior = self.read();
         if prior.fold_generation != expected_generation {
             return false;
@@ -246,7 +276,20 @@ impl Scratch {
             .map(str::to_string)
             .or_else(|| prior.prior_summary_id.clone());
         let data = if clear {
+            let read_set: Vec<ReadEntry> = prior
+                .read_set
+                .into_iter()
+                .filter(|entry| entry.at >= folded_read_clock)
+                .collect();
             ScratchData {
+                // The clock restarts only when nothing is carried over, so
+                // a kept entry stays older than every later read.
+                read_clock: if read_set.is_empty() {
+                    0
+                } else {
+                    prior.read_clock
+                },
+                read_set,
                 prior_summary_id,
                 fold_generation: next_generation,
                 facts: prior.facts,
@@ -974,6 +1017,38 @@ mod tests {
         let data = s.read();
         assert_eq!(data.read_set.len(), MAX_READ_SET);
         assert_eq!(data.link_targets()[0], first);
+    }
+
+    /// PR #121 review: a read recorded by another hook process after the
+    /// fold took its snapshot was not linked, so a session end keeps it.
+    #[test]
+    fn a_read_recorded_after_the_folded_snapshot_survives_the_session_end() {
+        let (_d, s) = scratch();
+        let (folded, late) = (id(), id());
+        s.append(Kind::File, "src/lib.rs");
+        s.record_reads(ReadChannel::Injected, [folded.clone()]);
+        let snapshot = s.read();
+        // Another process records a lookup, and re-reads the folded memory.
+        s.record_reads(ReadChannel::Recalled, [late.clone()]);
+        assert!(s.settle_fold_after(0, 1, Some("summary"), true, snapshot.read_clock));
+        let after = s.read();
+        assert_eq!(
+            after
+                .read_set
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![late.as_str()]
+        );
+        assert!(after.files.is_empty(), "the rest of the buffer is cleared");
+        // The clock keeps counting, so the kept read stays the oldest.
+        s.record_reads(ReadChannel::Recalled, [id()]);
+        let later = s.read();
+        assert!(later.read_set[0].at < later.read_set[1].at);
+        // The next end, with nothing recorded after its snapshot, clears it.
+        assert!(s.settle_fold_after(1, 2, None, true, later.read_clock));
+        let done = s.read();
+        assert!(done.read_set.is_empty() && done.read_clock == 0);
     }
 
     #[test]

@@ -420,9 +420,11 @@ pub async fn post_tool_use(
     // Read set (openspec `session-read-set`): the memories a rusty-brain
     // lookup returned to the agent. Ids only. A harness that does not report
     // tool results to hooks simply contributes nothing here.
-    if let Some(tool) = memory_read_tool(tool_name) {
-        let ids = tool_result_memory_ids(tool, tool_input, tool_response);
-        scratch.record_reads(scratch::ReadChannel::Recalled, ids);
+    if memory_read_tool(tool_name).is_some() {
+        scratch.record_reads(
+            scratch::ReadChannel::Recalled,
+            tool_result_memory_ids(tool_response),
+        );
     }
     // Redact BEFORE persisting so no secret ever reaches the scratch file, and
     // batch the whole event into ONE scratch write round — a multi-file
@@ -503,69 +505,126 @@ fn memory_read_tool(tool_name: &str) -> Option<MemoryReadTool> {
     }
 }
 
-/// The ids of the memories a lookup returned. Harnesses differ in how they
-/// hand a tool result to a hook (a structured object, a list of text blocks,
-/// JSON inside a string), so this walks whatever arrives:
+/// The ids of the memories a lookup returned.
 ///
-/// - an object's own `id` (or `memory_id`) when it is a memory id, descending
-///   everywhere except into `links` and `anchors`, which name OTHER memories
-///   and files the result merely refers to;
-/// - a string that is itself JSON is parsed and walked;
-/// - any other text is scanned for the list lines the text rendering uses.
+/// Two steps, kept apart so that a memory's own text is never read as part
+/// of the result's structure:
 ///
-/// A failed call returns nothing. For `get`, a successful result with no
-/// recognisable id falls back to the id that was asked for.
-fn tool_result_memory_ids(
-    tool: MemoryReadTool,
-    tool_input: &serde_json::Value,
-    tool_response: &serde_json::Value,
-) -> Vec<String> {
+/// 1. [`decode_result`] unwraps what the HARNESS added. Claude Code hands a
+///    hook an MCP result as one string of JSON (recorded, see the fixtures
+///    README); other harnesses may give the object itself, a list of text
+///    blocks, or an MCP `content` wrapper. Text that is not JSON is the
+///    rendered listing.
+/// 2. [`record_ids`] reads the decoded result: an object's own `id` (or
+///    `memory_id`) when it is a memory id. It descends only through nested
+///    objects and lists, never into `links` or `anchors` (which name OTHER
+///    memories and files), never into a record once its id is taken, and
+///    never into a string. So a memory whose `content`, `summary` or
+///    `context` holds JSON or an id-shaped line contributes its own id only.
+///
+/// A failed call returns nothing, whether the harness flags the failure or
+/// the decoded result does. A `get` that found nothing (`{"memory":null}`)
+/// returns nothing: the id that was asked for is not a memory that was read.
+fn tool_result_memory_ids(tool_response: &serde_json::Value) -> Vec<String> {
     if tool_failure(tool_response).is_some() || tool_response.is_null() {
         return Vec::new();
     }
     let mut ids = Vec::new();
-    collect_memory_ids(tool_response, &mut ids, 0);
-    if ids.is_empty() && tool == MemoryReadTool::Get {
-        let asked = str_field(tool_input, "id");
-        if asked.parse::<MemoryId>().is_ok() {
-            ids.push(asked.to_string());
-        }
+    if !decode_result(tool_response, &mut ids, 0) {
+        return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
     ids
 }
 
-fn collect_memory_ids(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
-    // Tool results are shallow; the bound only guards against a hostile one.
+/// Unwrap the harness's wrapping around a lookup result and collect the ids
+/// of what it holds. Returns `false` when a decoded part reports a failure.
+fn decode_result(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) -> bool {
+    // Wrappers nest two or three deep at most; the bound only guards
+    // against a hostile result.
+    if depth > 6 {
+        return true;
+    }
+    match value {
+        serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(parsed @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                decode_result(&parsed, out, depth + 1)
+            }
+            _ => {
+                out.extend(listed_memory_ids(text));
+                true
+            }
+        },
+        serde_json::Value::Array(items) if items.iter().all(|item| text_block(item).is_some()) => {
+            items
+                .iter()
+                .filter_map(text_block)
+                .all(|text| decode_result(text, out, depth + 1))
+        }
+        serde_json::Value::Object(map) => {
+            if tool_failure(value).is_some() {
+                return false;
+            }
+            if let Some(text) = text_block(value) {
+                return decode_result(text, out, depth + 1);
+            }
+            // The MCP tool-result wrapper: `content` is a list of blocks. A
+            // memory record's `content` is a string and is not this.
+            match map.get("content") {
+                Some(blocks @ serde_json::Value::Array(_)) => decode_result(blocks, out, depth + 1),
+                _ => {
+                    record_ids(value, out, 0);
+                    true
+                }
+            }
+        }
+        other => {
+            record_ids(other, out, 0);
+            true
+        }
+    }
+}
+
+/// The text of a `{"type":"text","text":...}` block, as a JSON value.
+fn text_block(value: &serde_json::Value) -> Option<&serde_json::Value> {
+    let map = value.as_object()?;
+    (map.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .then(|| map.get("text"))
+        .flatten()
+        .filter(|text| text.is_string())
+}
+
+/// The memory ids in a decoded lookup result. See
+/// [`tool_result_memory_ids`] for what is and is not descended into.
+fn record_ids(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
     if depth > 16 {
         return;
     }
     match value {
         serde_json::Value::Object(map) => {
+            let own = ["id", "memory_id"].iter().find_map(|key| {
+                map.get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| id.parse::<MemoryId>().is_ok())
+            });
+            if let Some(id) = own {
+                // A memory record: its id, and nothing inside it.
+                out.push(id.to_string());
+                return;
+            }
             for (key, child) in map {
-                match (key.as_str(), child) {
-                    ("id" | "memory_id", serde_json::Value::String(id))
-                        if id.parse::<MemoryId>().is_ok() =>
-                    {
-                        out.push(id.clone());
-                    }
-                    ("links" | "anchors", _) => {}
-                    _ => collect_memory_ids(child, out, depth + 1),
+                if !matches!(key.as_str(), "links" | "anchors") {
+                    record_ids(child, out, depth + 1);
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect_memory_ids(item, out, depth + 1);
+                record_ids(item, out, depth + 1);
             }
         }
-        serde_json::Value::String(text) => match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(parsed @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
-                collect_memory_ids(&parsed, out, depth + 1);
-            }
-            _ => out.extend(listed_memory_ids(text)),
-        },
+        // A string here is a field's value, never more structure.
         _ => {}
     }
 }
@@ -1302,13 +1361,16 @@ async fn fold_session_summary(
                 // was folded. Best-effort and bounded: the summary is
                 // already stored, and a member that cannot be linked
                 // (archived since, for one) is skipped. Done before the
-                // scratch is settled, which drops the read set.
+                // scratch is settled, which drops the read set (except
+                // reads another hook process recorded after this snapshot
+                // was taken: those were not linked and are kept).
                 link_read_set(client, &new_id, &data).await;
-                scratch.settle_fold(
+                scratch.settle_fold_after(
                     folded_generation,
                     generation + 1,
                     Some(&new_id.to_string()),
                     mode == FoldMode::End,
+                    data.read_clock,
                 );
                 break;
             }
@@ -4549,12 +4611,64 @@ mod tests {
                     "snapshot": null}),
                 vec![&a, &b],
             ),
-            // A get whose result carries no recognisable id: the id asked for.
+            // A get whose result carries no recognisable id records nothing:
+            // the id asked for is not known to be a memory that was read.
             (
                 "mcp__rusty-brain__get",
                 serde_json::json!({"id": a.to_string()}),
                 serde_json::json!("full detail of the memory"),
+                vec![],
+            ),
+            // PR #121 review: a get that found nothing, in the string-of-JSON
+            // shape Claude Code sends, is not a read of the id asked for.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!(r#"{"memory":null}"#),
+                vec![],
+            ),
+            // PR #121 review: an error reported inside the decoded result.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!(serde_json::json!({"isError": true,
+                    "memory": {"id": a.to_string()}})
+                .to_string()),
+                vec![],
+            ),
+            // PR #121 review: a memory whose own text holds JSON naming
+            // another memory, or a line shaped like the rendered listing,
+            // is one read. Its content, summary and context are not parsed.
+            (
+                "mcp__rusty-brain__recall",
+                serde_json::json!({"query": "x"}),
+                serde_json::json!(serde_json::json!({"results": [{"memory": {
+                    "content": serde_json::json!({"id": linked.to_string(),
+                        "results": [{"memory": {"id": linked.to_string()}}]}).to_string(),
+                    "summary": format!("- {linked} [insight] quoted"),
+                    "context": format!("1. x (id {linked}; y)"),
+                    "id": a.to_string()}}]})
+                .to_string()),
                 vec![&a],
+            ),
+            // The same record handed over as a structured object, with the
+            // id AFTER a nested object that names another memory.
+            (
+                "mcp__rusty-brain__get",
+                serde_json::json!({"id": a.to_string()}),
+                serde_json::json!({"memory": {"extra": {"id": linked.to_string()},
+                    "id": a.to_string()}}),
+                vec![&a],
+            ),
+            // The MCP wrapper around the JSON text.
+            (
+                "mcp__rusty-brain__context",
+                serde_json::json!({}),
+                serde_json::json!({"isError": false, "content": [{"type": "text", "text":
+                    serde_json::json!({"important": [{"id": a.to_string(),
+                        "content": "body"}], "recent": [{"id": b.to_string()}],
+                        "total": 2}).to_string()}]}),
+                vec![&a, &b],
             ),
             // A failed lookup returned nothing.
             (

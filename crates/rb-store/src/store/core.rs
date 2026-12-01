@@ -1942,6 +1942,30 @@ impl Store for SqliteStore {
         // without that namespace filter would inherit a cross-namespace
         // leak from this insert.
         immediate_tx(&self.conn, || {
+            // A `derived_from` edge to an archived memory is refused HERE,
+            // in the transaction that inserts it. The engine checks too, for
+            // the early error, but its read can be followed by a concurrent
+            // archive before this write; that edge would be stored after the
+            // retirement it depends on and dependency review would never
+            // list it.
+            if link.link_type == rb_types::LinkType::DerivedFrom {
+                use rusqlite::OptionalExtension as _;
+                let archived_at: Option<Option<i64>> = self
+                    .conn
+                    .query_row(
+                        "SELECT archived_at FROM memories WHERE memory_id = ?1",
+                        [link.target_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| Error::Storage(e.to_string()))?;
+                if matches!(archived_at, Some(Some(_))) {
+                    return Err(Error::InvalidArgument(format!(
+                        "cannot record derived_from to {}: it is archived",
+                        link.target_id
+                    )));
+                }
+            }
             self.conn
                 .execute(
                     "INSERT INTO memory_links
@@ -4711,6 +4735,33 @@ mod add_link_tests {
         // foreign_keys=ON => FK violation surfaces as a storage error.
         let err = store.add_link(&link).unwrap_err();
         assert!(matches!(err, Error::Storage(_)));
+    }
+
+    /// PR #121 review: the archived-target rule for `derived_from` holds at
+    /// the store, inside the insert's transaction, so an archive that lands
+    /// between the engine's check and the write still refuses the edge.
+    #[test]
+    fn add_link_refuses_derived_from_to_an_archived_target() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = node(&store, "a");
+        let b = node(&store, "b");
+        store.archive_memory(&b.id).unwrap();
+        let link = |link_type| MemoryLink {
+            source_id: a.id.clone(),
+            target_id: b.id.clone(),
+            link_type,
+            strength: 1.0,
+            reason: String::new(),
+            created_at: a.created_at,
+        };
+        let err = store.add_link(&link(LinkType::DerivedFrom)).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(ref s) if s.contains("archived")),
+            "{err:?}"
+        );
+        assert!(store.get_memory(&a.id).unwrap().unwrap().links.is_empty());
+        // Other link types keep their behaviour.
+        store.add_link(&link(LinkType::References)).unwrap();
     }
 
     #[test]
