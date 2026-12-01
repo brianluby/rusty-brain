@@ -1307,8 +1307,17 @@ async fn fold_session_summary(
     let Some(content) = build_session_summary(&data, &git_files, &transcript) else {
         // Nothing worth folding: a true SessionEnd clears the empty buffer; a
         // checkpoint leaves it as-is because it is not a lifecycle terminus.
+        // Settled like a stored fold: refused if another hook process already
+        // settled this generation, and a read recorded after this snapshot
+        // is kept for the session's next fold.
         if mode == FoldMode::End {
-            scratch.mark_folded(data.prior_summary_id.as_deref());
+            scratch.settle_fold_after(
+                data.fold_generation,
+                data.fold_generation.saturating_add(1),
+                None,
+                true,
+                data.read_clock,
+            );
         }
         return continue_only();
     };

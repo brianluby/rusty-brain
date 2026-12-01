@@ -44,6 +44,10 @@ pub const MAX_READ_LINKS: usize = 50;
 /// abandoned/crashed session whose SessionEnd never fired; pruned opportunistically.
 const STALE_TTL_SECONDS: u64 = 24 * 60 * 60;
 
+/// The one lock file every scratch in a directory shares (see
+/// [`Scratch::update`]). Its name keeps it out of the stale-scratch prune.
+const LOCK_FILE: &str = "scratch.lock";
+
 /// Per-session exact source dedup; never inferred from embedding similarity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedFact {
@@ -250,9 +254,10 @@ impl Scratch {
     /// [`Self::settle_fold`] for a fold that linked its summary to the read
     /// set of a snapshot whose `read_clock` was `folded_read_clock`.
     ///
-    /// The scratch has no lock and hook processes of one session overlap, so
-    /// a lookup can be recorded between that snapshot and this call without
-    /// the generation moving. With `clear`, such a read is KEPT: it was not
+    /// Hook processes of one session overlap, and the fold talks to the
+    /// daemon between taking its snapshot and settling, so a lookup can be
+    /// recorded in between without the generation moving. With `clear`, such
+    /// a read is KEPT: it was not
     /// linked, and dropping it would leave the summary with no link to a
     /// memory the session read. It is linked by the session's next fold.
     ///
@@ -268,14 +273,31 @@ impl Scratch {
         clear: bool,
         folded_read_clock: u64,
     ) -> bool {
-        let prior = self.read();
-        if prior.fold_generation != expected_generation {
-            return false;
-        }
+        self.update(|prior| {
+            if prior.fold_generation != expected_generation {
+                return None;
+            }
+            Some(Self::settled(
+                prior,
+                next_generation,
+                summary_id,
+                clear,
+                folded_read_clock,
+            ))
+        })
+    }
+
+    fn settled(
+        prior: ScratchData,
+        next_generation: u64,
+        summary_id: Option<&str>,
+        clear: bool,
+        folded_read_clock: u64,
+    ) -> ScratchData {
         let prior_summary_id = summary_id
             .map(str::to_string)
             .or_else(|| prior.prior_summary_id.clone());
-        let data = if clear {
+        if clear {
             let read_set: Vec<ReadEntry> = prior
                 .read_set
                 .into_iter()
@@ -304,9 +326,49 @@ impl Scratch {
                 fold_generation: next_generation,
                 ..prior
             }
-        };
-        self.write(&data);
-        true
+        }
+    }
+
+    /// One read-modify-write round under the cross-process scratch lock:
+    /// read the latest state, apply `change`, and write what it returns
+    /// (`None` writes nothing). Returns whether a write was made.
+    ///
+    /// Hook processes of one session overlap, and every writer replaces the
+    /// whole file. Without the lock a writer could put back a copy it read
+    /// before another writer's update, losing that update: a lookup recorded
+    /// while a fold settles, or a settled generation undone by a stale write.
+    /// Every writer goes through here, so none can.
+    ///
+    /// The lock is an advisory lock on one file shared by the scratch
+    /// directory, held only for local file I/O (never across a daemon call)
+    /// and released when the process exits. Best-effort like the scratch
+    /// itself: if the lock cannot be taken the round still runs.
+    fn update(&self, change: impl FnOnce(ScratchData) -> Option<ScratchData>) -> bool {
+        let _lock = self.lock();
+        match change(self.read()) {
+            Some(data) => {
+                self.write(&data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the scratch directory's lock, blocking until it is free. `None`
+    /// when the lock file cannot be opened or locked.
+    fn lock(&self) -> Option<std::fs::File> {
+        let directory = self.path.parent()?;
+        create_private_dir(directory).ok()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(directory.join(LOCK_FILE)).ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -319,34 +381,31 @@ impl Scratch {
     /// Append a batch of observations in ONE read-modify-write round. A
     /// multi-file `apply_patch` event would otherwise pay a full
     /// read-redact-serialize-write-rename per path, multiplying disk I/O and
-    /// widening the lost-update window across overlapping hook processes (the
-    /// same accepted last-writer-wins posture as [`Scratch::append`], just a
-    /// single window per event instead of one per path). Per-entry semantics
+    /// lock rounds. Per-entry semantics
     /// match repeated `append` calls exactly: trim, blank-skip, head-truncate,
     /// coalesce, per-category cap, first-seen order, fail-open. A batch with no
     /// effective entries performs no write.
     pub fn append_many(&self, entries: impl IntoIterator<Item = (Kind, String)>) {
-        let mut data = self.read();
-        let mut changed = false;
-        for (kind, value) in entries {
-            let value = truncate(value.trim());
-            if value.is_empty() {
-                continue;
+        self.update(|mut data| {
+            let mut changed = false;
+            for (kind, value) in entries {
+                let value = truncate(value.trim());
+                if value.is_empty() {
+                    continue;
+                }
+                let (list, cap) = match kind {
+                    Kind::File => (&mut data.files, MAX_FILES),
+                    Kind::Command => (&mut data.commands, MAX_COMMANDS),
+                    Kind::Failure => (&mut data.failures, MAX_FAILURES),
+                    Kind::Outcome => (&mut data.outcomes, MAX_COMMANDS),
+                };
+                if list.len() < cap && !list.iter().any(|e| e == &value) {
+                    list.push(value);
+                    changed = true;
+                }
             }
-            let (list, cap) = match kind {
-                Kind::File => (&mut data.files, MAX_FILES),
-                Kind::Command => (&mut data.commands, MAX_COMMANDS),
-                Kind::Failure => (&mut data.failures, MAX_FAILURES),
-                Kind::Outcome => (&mut data.outcomes, MAX_COMMANDS),
-            };
-            if list.len() < cap && !list.iter().any(|e| e == &value) {
-                list.push(value);
-                changed = true;
-            }
-        }
-        if changed {
-            self.write(&data);
-        }
+            changed.then_some(data)
+        });
     }
 
     /// Read the scratch (empty on any error — fail-open).
@@ -375,18 +434,19 @@ impl Scratch {
     /// observations but RETAIN `summary_id` as the new `prior_summary_id`, so a
     /// resumed session supersedes this summary instead of duplicating it. A
     /// `None` summary id (the fold produced no memory) still clears the buffer.
+    #[cfg(test)]
     pub fn mark_folded(&self, summary_id: Option<&str>) {
-        let prior = self.read();
-        let data = ScratchData {
-            prior_summary_id: summary_id.map(str::to_string),
-            fold_generation: prior.fold_generation.saturating_add(1),
-            facts: prior.facts,
-            context_delivery: prior.context_delivery,
-            context_known: prior.context_known,
-            context_currentness_unknown: prior.context_currentness_unknown,
-            ..Default::default()
-        };
-        self.write(&data);
+        self.update(|prior| {
+            Some(ScratchData {
+                prior_summary_id: summary_id.map(str::to_string),
+                fold_generation: prior.fold_generation.saturating_add(1),
+                facts: prior.facts,
+                context_delivery: prior.context_delivery,
+                context_known: prior.context_known,
+                context_currentness_unknown: prior.context_currentness_unknown,
+                ..Default::default()
+            })
+        });
     }
 
     /// Record the latest checkpoint summary id while retaining observations.
@@ -394,41 +454,36 @@ impl Scratch {
     /// available: later checkpoints supersede the live summary without losing
     /// early-session scratch entries.
     ///
-    /// Like [`Scratch::append`], this is a best-effort, non-atomic
-    /// read-modify-write (last writer wins): the per-event hook binary is
-    /// single-process, so the only race is two overlapping hook processes for the
-    /// same session. A checkpoint racing a concurrent `append` could drop the
-    /// just-appended entry — an accepted file-level posture for coarse-grained,
-    /// best-effort capture, not a correctness guarantee.
     #[cfg(test)]
     pub fn mark_checkpointed(&self, summary_id: &str) {
-        let mut data = self.read();
-        data.prior_summary_id = Some(summary_id.to_string());
-        data.fold_generation = data.fold_generation.saturating_add(1);
-        self.write(&data);
+        self.update(|mut data| {
+            data.prior_summary_id = Some(summary_id.to_string());
+            data.fold_generation = data.fold_generation.saturating_add(1);
+            Some(data)
+        });
     }
 
     /// Record only after a successful durable write. Stop at the cap rather than
     /// evicting identities and duplicating old facts on every lifecycle fold.
     pub fn record_fact(&self, fact: CapturedFact) {
-        let mut data = self.read();
-        if data.facts.len() < 128 {
-            data.facts.push(fact);
-            self.write(&data);
-        }
+        self.update(|mut data| {
+            (data.facts.len() < 128).then(|| {
+                data.facts.push(fact);
+                data
+            })
+        });
     }
 
     /// Keep source identities, and retry retirement until its durable archive succeeds.
     pub fn mark_fact_retired(&self, memory_id: &str) {
-        let mut data = self.read();
-        if let Some(fact) = data
-            .facts
-            .iter_mut()
-            .find(|fact| fact.memory_id == memory_id)
-        {
+        self.update(|mut data| {
+            let fact = data
+                .facts
+                .iter_mut()
+                .find(|fact| fact.memory_id == memory_id)?;
             fact.retired = true;
-            self.write(&data);
-        }
+            Some(data)
+        });
     }
 
     /// Add `ids` to the session read set as surfaced through `channel`, in
@@ -442,48 +497,51 @@ impl Scratch {
         if ids.peek().is_none() {
             return;
         }
-        let mut data = self.read();
-        for id in ids {
-            // An id is a UUID; anything else is not a memory id and is not
-            // worth a slot (and keeps arbitrary text out of the file).
-            if id.parse::<rb_types::MemoryId>().is_err() {
-                continue;
-            }
-            let at = data.read_clock;
-            data.read_clock = data.read_clock.saturating_add(1);
-            match data.read_set.iter().position(|entry| entry.id == id) {
-                Some(index) => {
-                    let entry = &mut data.read_set[index];
-                    entry.at = at;
-                    if channel == ReadChannel::Recalled {
-                        entry.channel = ReadChannel::Recalled;
+        self.update(|mut data| {
+            for id in ids {
+                // An id is a UUID; anything else is not a memory id and is not
+                // worth a slot (and keeps arbitrary text out of the file).
+                if id.parse::<rb_types::MemoryId>().is_err() {
+                    continue;
+                }
+                let at = data.read_clock;
+                data.read_clock = data.read_clock.saturating_add(1);
+                match data.read_set.iter().position(|entry| entry.id == id) {
+                    Some(index) => {
+                        let entry = &mut data.read_set[index];
+                        entry.at = at;
+                        if channel == ReadChannel::Recalled {
+                            entry.channel = ReadChannel::Recalled;
+                        }
                     }
+                    None if data.read_set.len() < MAX_READ_SET => {
+                        data.read_set.push(ReadEntry { id, channel, at });
+                    }
+                    None => {}
                 }
-                None if data.read_set.len() < MAX_READ_SET => {
-                    data.read_set.push(ReadEntry { id, channel, at });
-                }
-                None => {}
             }
-        }
-        self.write(&data);
+            Some(data)
+        });
     }
 
     /// Preserve capture data while updating the bounded context preparation ledger.
     pub fn record_context(&self, delivery: rb_tokens::context::ContextDelivery) {
-        let mut data = self.read();
-        data.context_delivery = delivery;
-        data.context_known = true;
-        data.context_currentness_unknown = false;
-        self.write(&data);
+        self.update(|mut data| {
+            data.context_delivery = delivery;
+            data.context_known = true;
+            data.context_currentness_unknown = false;
+            Some(data)
+        });
     }
 
     /// Missing/expired scratch cannot prove the currentness of retained host text.
     pub fn mark_resumed(&self) {
-        let mut data = self.read();
-        if !data.context_known && data.context_delivery.entries.is_empty() {
-            data.context_currentness_unknown = true;
-            self.write(&data);
-        }
+        self.update(|mut data| {
+            (!data.context_known && data.context_delivery.entries.is_empty()).then(|| {
+                data.context_currentness_unknown = true;
+                data
+            })
+        });
     }
 
     /// Atomically write (temp file 0600 + rename), creating the parent 0700.
@@ -606,6 +664,66 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Scratch::at(dir.path().join("scratch.json"));
         (dir, s)
+    }
+
+    /// PR #121 review: writers in separate hook processes must not lose each
+    /// other's updates. Each thread opens the lock file itself, as a separate
+    /// process would, so the lock (not a shared handle) is what serialises
+    /// them. Without it this loses entries.
+    #[test]
+    fn overlapping_writers_do_not_lose_each_others_updates() {
+        let (_dir, s) = scratch();
+        let path = s.path.clone();
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = Scratch::at(path);
+                    for n in 0..10 {
+                        s.append(Kind::File, &format!("src/w{writer}_{n}.rs"));
+                        s.record_reads(
+                            ReadChannel::Recalled,
+                            [format!("00000000-0000-4000-8000-0000000{writer}00{n:02}")],
+                        );
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let data = s.read();
+        assert_eq!(data.files.len(), 80);
+        assert_eq!(data.read_set.len(), 80);
+        assert_eq!(data.read_clock, 80);
+    }
+
+    /// PR #121 review: a session end with nothing to summarise settles like
+    /// any other fold, so a read recorded after its snapshot is kept.
+    #[test]
+    fn an_empty_fold_keeps_a_read_recorded_after_its_snapshot() {
+        let (_dir, s) = scratch();
+        let before = "00000000-0000-4000-8000-000000000001".to_string();
+        let late = "00000000-0000-4000-8000-000000000002".to_string();
+        s.record_reads(ReadChannel::Injected, [before]);
+        let snapshot = s.read();
+        s.record_reads(ReadChannel::Recalled, [late.clone()]);
+        assert!(s.settle_fold_after(
+            snapshot.fold_generation,
+            snapshot.fold_generation + 1,
+            None,
+            true,
+            snapshot.read_clock,
+        ));
+        let data = s.read();
+        assert_eq!(
+            data.read_set
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            [late.as_str()]
+        );
+        assert_eq!(data.fold_generation, snapshot.fold_generation + 1);
     }
 
     #[test]
