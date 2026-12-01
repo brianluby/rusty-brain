@@ -42,6 +42,7 @@ byte-faithful to what Claude Code emitted.
 | `session_start.json` | `SessionStart` | `source: "startup"`; no `permission_mode` field on this event |
 | `user_prompt_submit.json` | `UserPromptSubmit` | carries `prompt`; unmodeled today (parses as `HookEvent::Other`) — W3.2 consumes it |
 | `post_tool_use_write.json` | `PostToolUse` (Write) | `tool_response` is an OBJECT (`{"type":"create","filePath":...}`), not a string; also carries `tool_use_id`, `duration_ms` |
+| `post_tool_use_mcp_recall.json`, `post_tool_use_mcp_get.json` | `PostToolUse` (MCP tool) | `tool_response` is a STRING of JSON; see the section below for the recording and the edits |
 | `stop.json` | `Stop` | carries `stop_hook_active`, `last_assistant_message`, `background_tasks`, `session_crons` |
 | `session_end.json` | `SessionEnd` | `reason: "other"` in `-p` (print) mode; unmodeled today (parses as `HookEvent::Other`) — W3.1 consumes it |
 
@@ -59,25 +60,44 @@ byte-faithful to what Claude Code emitted.
 `HookContext`/`HookEvent`. `transcript_path` (every event) and
 `stop_hook_active` (Stop) ARE parsed since W0.7-carryover landed, for W3.1.
 
-## `post_tool_use_mcp_recall.json` is NOT a recorded payload
+## `post_tool_use_mcp_recall.json` and `post_tool_use_mcp_get.json`
 
-Every other file here is a verbatim capture. This one is assembled, and is
-kept apart for that reason:
+Recorded separately from the files above, and edited more than they are.
 
-- **Envelope:** the recorded `post_tool_use_write.json` payload (same session
-  id, paths and field set), with `tool_name` and `tool_input` changed to a
-  `mcp__rusty-brain__recall` call.
-- **`tool_response`:** one text block holding the JSON that this repository's
-  MCP `recall` tool returned in a real Claude Code session on 2026-11-30,
-  cut down to two results. That is how the tool's result was presented to the
-  model in that session. Whether Claude Code hands a hook exactly this shape
-  for an MCP tool has not been recorded.
+- **Claude Code version:** `2.1.332`, the desktop app's session, 2026-11-30.
+- **Recipe:** a temporary `PostToolUse` hook (matcher
+  `mcp__rusty-brain__.*`) in `.claude/settings.local.json` appending its
+  stdin to a file, added while a session was running in this repository; the
+  session then called the rusty-brain MCP `recall`, `get` and `context`
+  tools. The hook took effect without a restart and was removed afterwards.
+  A headless `claude -p` run against a throwaway daemon, as in the recipe
+  above, would give the same payloads from seeded data.
+- **What they show:** for an MCP tool, `tool_response` is ONE STRING holding
+  the tool's JSON text. It is not an object (as for `Write`) and not a list
+  of `{"type":"text"}` blocks. The envelope also carries `mcp_server`,
+  `prompt_id`, `effort` and `scratchpad_dir`, which the Write capture from
+  2.1.175 does not have.
 
-So the test that uses it shows the hook reads this shape, not that this is the
-shape Claude Code sends. The id extraction is written to accept several shapes
-for that reason (a structured object, JSON inside a text block, the rendered
-text listing); `lookup_results_are_read_in_every_shape_a_harness_may_report`
-covers each. To replace this file with a real capture, repeat the recording
-recipe above with the rusty-brain MCP server enabled and a prompt that makes
-the model call `recall`.
+The session ran against a real store, so these are NOT byte-faithful. Edits:
 
+| What | Committed value |
+|---|---|
+| Each memory's `content` and `summary` | one of two placeholder sentences |
+| Each memory's `anchors` (7 to 10 real paths) | one entry, `src/ledger.rs` |
+| Each memory's `keywords`, `origin_host`, `origin_user`, `namespace` | placeholders |
+| `tool_input.query` of the recall | `billing ledger` |
+| User name and repository name in `transcript_path`, `cwd`, `scratchpad_dir` | `user`, `example` |
+
+Field names, key order, ids, timestamps, scores and every other value are as
+recorded. Both payloads re-serialize byte-for-byte from their parsed form, so
+the edits changed values only.
+
+**`context` was not captured in a usable form.** Its result in that session
+was 264,142 characters, over Claude Code's limit for a tool result, and the
+hook received what the model received: a string starting `Error: result
+(264,142 characters) exceeds maximum allowed tokens. Output has been saved
+to ...`, with no memory ids in it. So an oversized result records no reads.
+A `context` result under the limit has not been recorded; it is expected to
+be the same string-of-JSON shape, and
+`lookup_results_are_read_in_every_shape_a_harness_may_report` covers that
+shape with an assembled value.

@@ -197,7 +197,7 @@ There is one user on one machine, and the daemon and every client are built from
 - Linking runs after the summary is stored and before the scratch is settled, from the same scratch snapshot that was folded. It is bounded at two seconds in total. A target the daemon refuses is skipped; a transport failure or timeout stops the run. Either way the fold is settled: the summary is stored, and a missing provenance link is not worth re-folding the session for.
 - A replayed fold links again; existing links are refused as duplicates and skipped.
 - The daemon refuses a `derived_from` link to an archived memory. Other link types to an archived memory are still accepted, as before. This is what makes "an archived member is skipped" true without the hook fetching each member first, and such a link could never lead to a review item anyway, because the retirement predates it.
-- Not verified against a recording: the exact shape Claude Code gives a hook for an MCP tool result. The fixture for it is assembled from a recorded envelope and a real tool result, and says so. Task 5.2 stays open until a real capture replaces it.
+- Recorded on 2026-11-30 (Claude Code 2.1.332): a hook receives an MCP tool result as one string holding the tool's JSON. The `recall` and `get` fixtures are those recordings with memory text and identifying paths replaced. Not recorded: a `context` result under the size limit. The one captured was 264,142 characters, and Claude Code handed the hook its over-limit error text instead of the result, so an oversized lookup result records no reads.
 
 ## Risks / Trade-offs
 

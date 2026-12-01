@@ -43,7 +43,7 @@
 ## 5. Session read set
 
 - [x] 5.1 Record injected memory ids in session scratch from the session-start and prompt-submission hooks, ids and channel only, deduplicated; verify tests for injection recording, repeat surfacing recorded once and no content on disk
-- [ ] 5.2 Record ids from rusty-brain recall, get and context tool results in the post-tool-use hook when the harness supplies them; verify with a recorded Claude Code fixture and a harness fixture that supplies no results
+- [x] 5.2 Record ids from rusty-brain recall, get and context tool results in the post-tool-use hook when the harness supplies them; verify with a recorded Claude Code fixture and a harness fixture that supplies no results
 - [x] 5.3 Link the SessionEnd summary to the read set with `derived_from`, capped at 50 with recalled-first ordering, skipping unlinkable members; verify tests for the link set, the cap, an archived member and a session with no summary
 - [x] 5.4 Make recording and linking fail open and carry the read set through a degraded write and its retry; verify tests for unwritable scratch, link failure after a stored summary, and retry using the original read set
 - [x] 5.5 Document read-set tracking, including that only ids are kept, and verify the documentation matches the scratch file format in a test

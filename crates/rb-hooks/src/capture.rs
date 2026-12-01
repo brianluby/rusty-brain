@@ -4449,13 +4449,18 @@ mod tests {
     }
 
     /// Task 5.2: the lookup result as Claude Code reports it to the hook.
-    /// The fixture's envelope is the recorded PostToolUse payload; its
-    /// `tool_response` is the result this repository's MCP `recall` tool
-    /// returns (see the fixture README for what is and is not recorded).
+    /// The fixture is a recorded PostToolUse payload: `tool_response` is ONE
+    /// STRING holding the tool's JSON, not an object and not a list of text
+    /// blocks (see the fixture README for the recording and what was
+    /// replaced in it).
     #[tokio::test]
     async fn a_recall_tool_result_joins_the_read_set_as_recalled() {
         let raw = include_str!("../tests/fixtures/claude_code/post_tool_use_mcp_recall.json");
         let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            payload["tool_response"].is_string(),
+            "the recorded shape is a JSON string"
+        );
         let tmp = tempfile::tempdir().unwrap();
         let scratch = scratch_at(tmp.path());
         let out = post_tool_use(
@@ -4469,17 +4474,36 @@ mod tests {
         assert_eq!(
             read_ids(&scratch, scratch::ReadChannel::Recalled),
             vec![
-                "b37c6bdd-3cd3-4ed4-b455-c3def0057dce".to_string(),
-                "39c0012d-2c26-40e7-8bb0-339cbac52abf".to_string(),
+                "f0cce436-d97f-4efe-abc1-63bee3cf4e12".to_string(),
+                "2b928ff4-0c67-4e18-ab96-ef20271ff702".to_string(),
             ],
-            "the two returned memories, not the memory one of them links to"
+            "the two returned memories, in the order returned"
         );
         let data = scratch.read();
         assert!(data.files.is_empty() && data.commands.is_empty() && data.failures.is_empty());
         let on_disk = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
-        assert!(
-            !on_disk.contains("adversarial review"),
-            "no content: {on_disk}"
+        assert!(!on_disk.contains("billing ledger"), "no content: {on_disk}");
+    }
+
+    /// Task 5.2: the recorded payload for the MCP `get` tool, the same
+    /// string-of-JSON shape with one `memory` object.
+    #[tokio::test]
+    async fn a_recorded_get_tool_result_joins_the_read_set_as_recalled() {
+        let raw = include_str!("../tests/fixtures/claude_code/post_tool_use_mcp_get.json");
+        let payload: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(payload["tool_response"].is_string());
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        post_tool_use(
+            Some(&scratch),
+            payload["tool_name"].as_str().unwrap(),
+            &payload["tool_input"],
+            &payload["tool_response"],
+        )
+        .await;
+        assert_eq!(
+            read_ids(&scratch, scratch::ReadChannel::Recalled),
+            vec!["f0cce436-d97f-4efe-abc1-63bee3cf4e12".to_string()]
         );
     }
 
