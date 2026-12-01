@@ -47,6 +47,8 @@ jobs:
           # Which findings fail the job. If it is a required check, they block the merge.
           #   confident-high | high (default) | medium | any | never
           fail_on: high
+          # Opus, to test whether the Fable 400 was a model-access issue.
+          model: opus
 
       # Without this step, "Re-run all jobs" posts the comments again.
       - name: Receipt ${{ steps.claude-security.outputs.receipt }}
