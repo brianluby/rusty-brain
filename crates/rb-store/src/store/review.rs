@@ -360,7 +360,7 @@ impl SqliteStore {
         };
         let anchors_sql = format!(
             "SELECT m.memory_id FROM memories m
-             WHERE m.namespace = ?1 AND m.archived_at IS NULL{anchor_since}
+             WHERE m.namespace = ?1 AND m.archived_at IS NULL AND m.choice_key IS NULL{anchor_since}
              ORDER BY m.created_at ASC, m.memory_id ASC LIMIT {NEAR_DUP_SCAN_BUDGET}"
         );
         let mut anchor_params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(ns_str.clone())];
@@ -385,7 +385,13 @@ impl SqliteStore {
             if consumed.contains(&anchor.to_string()) {
                 continue;
             }
-            let dups = self.near_duplicates(ns, anchor, params.threshold, NEAR_DUP_PER_ANCHOR)?;
+            let dups = self.near_duplicates_inner(
+                ns,
+                anchor,
+                params.threshold,
+                NEAR_DUP_PER_ANCHOR,
+                true,
+            )?;
             for (dup, similarity) in dups {
                 if consumed.contains(&dup.to_string()) {
                     continue;
@@ -986,7 +992,7 @@ impl SqliteStore {
         note: &MemoryNote,
         embedding: Option<&[f32]>,
         details: &str,
-        allow_curated_supersede: bool,
+        explicit: bool,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
         if a == b || note.id == *a || note.id == *b {
@@ -1028,7 +1034,7 @@ impl SqliteStore {
                          concurrent review; re-run review for a fresh queue"
                     )));
                 }
-                if human_curated && !allow_curated_supersede {
+                if human_curated && !explicit {
                     return Err(Error::StalePlan(format!(
                         "{id} is human-curated; automatic review cannot supersede it"
                     )));
@@ -1098,7 +1104,7 @@ impl SqliteStore {
             //    pointer is taken only if still unset on an active row, so a
             //    raced resolution fails HERE and rolls everything back.
             for old in [a, b] {
-                self.supersede_unclaimed_in_tx(old, &note.id, now, &key)?;
+                self.supersede_unclaimed_in_tx(old, &note.id, now, &key, explicit)?;
             }
 
             // 6. The audit trail (REV-4), inside the same transaction.
@@ -1191,9 +1197,16 @@ impl SqliteStore {
         new: &MemoryId,
         now: chrono::DateTime<chrono::Utc>,
         key: &str,
+        explicit: bool,
     ) -> Result<()> {
         use super::core::SupersedeGuard;
-        match self.supersede_guarded_in_tx(old, new, now.timestamp())? {
+        match self.supersede_guarded_in_tx(old, new, now.timestamp(), None)? {
+            SupersedeGuard::ChoiceHolder if explicit => Err(Error::InvalidArgument(format!(
+                "{old} holds a choice key; use an explicit superseding write instead of merging"
+            ))),
+            SupersedeGuard::ChoiceHolder => Err(Error::StalePlan(format!(
+                "{old} acquired a choice key after planning; re-run review"
+            ))),
             SupersedeGuard::Applied => Ok(()),
             // A static caller bug, not a raced plan: review_merge rejects
             // `a == b` and `note.id == a/b` before the transaction opens.

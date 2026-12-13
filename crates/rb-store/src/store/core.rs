@@ -3,6 +3,8 @@
 use super::internal::*;
 use super::*;
 use crate::error::storage_err;
+use rb_types::normalize_choice_key;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 impl SqliteStore {
@@ -145,6 +147,17 @@ impl SqliteStore {
         threshold: f32,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
+        self.near_duplicates_inner(ns, id, threshold, limit, false)
+    }
+
+    pub(super) fn near_duplicates_inner(
+        &self,
+        ns: &Namespace,
+        id: &MemoryId,
+        threshold: f32,
+        limit: usize,
+        for_merge: bool,
+    ) -> Result<Vec<(MemoryId, f32)>> {
         // Load the anchor's stored embedding blob. No row => nothing to compare.
         let blob: Option<Vec<u8>> = match self.conn.query_row(
             "SELECT embedding FROM memory_vectors WHERE memory_id = ?1",
@@ -214,8 +227,9 @@ impl SqliteStore {
 
             // Namespace + active filter, fail closed on any non-"no rows" error.
             let active: bool = match self.conn.query_row(
-                "SELECT 1 FROM memories WHERE memory_id = ?1 AND namespace = ?2 AND archived_at IS NULL",
-                rusqlite::params![cand_str, ns_str],
+                "SELECT 1 FROM memories WHERE memory_id = ?1 AND namespace = ?2
+                 AND archived_at IS NULL AND (NOT ?3 OR choice_key IS NULL)",
+                rusqlite::params![cand_str, ns_str, for_merge],
                 |_| Ok(true),
             ) {
                 Ok(found) => found,
@@ -271,7 +285,7 @@ impl SqliteStore {
     }
 
     /// Semantic neighbors proven equivalent by the conservative automatic rule.
-    /// Human review still receives all neighbors via `near_duplicates`.
+    /// Review merges additionally require both originals to be unkeyed.
     pub fn equivalent_duplicates(
         &self,
         ns: &Namespace,
@@ -312,6 +326,27 @@ impl SqliteStore {
         old: &MemoryId,
         new: &MemoryId,
     ) -> Result<Option<DuplicateSupersede>> {
+        self.supersede_duplicate_inner(ns, old, new, false)
+    }
+
+    /// Apply a consolidation plan. A newly keyed loser invalidates this
+    /// pair, rather than reversing a survivor choice made for the cluster.
+    pub fn supersede_duplicate_planned(
+        &self,
+        ns: &Namespace,
+        old: &MemoryId,
+        new: &MemoryId,
+    ) -> Result<Option<DuplicateSupersede>> {
+        self.supersede_duplicate_inner(ns, old, new, true)
+    }
+
+    fn supersede_duplicate_inner(
+        &self,
+        ns: &Namespace,
+        old: &MemoryId,
+        new: &MemoryId,
+        planned: bool,
+    ) -> Result<Option<DuplicateSupersede>> {
         immediate_tx(&self.conn, || {
             let old_note = self
                 .get_memory(old)?
@@ -325,12 +360,15 @@ impl SqliteStore {
             if new_note.namespace != *ns {
                 return Err(Error::NotFound(new.clone()));
             }
-            if !self.automatically_equivalent(&old_note, &new_note)?
-                || (old_note.human_curated && new_note.human_curated)
-            {
+            if planned && old_note.choice_key.is_some() {
+                return Err(Error::StalePlan(format!(
+                    "{old} acquired a choice key after consolidation planning"
+                )));
+            }
+            if !self.automatically_equivalent(&old_note, &new_note)? {
                 return Ok(None);
             }
-            let (archived, survivor) = if old_note.human_curated {
+            let (archived, survivor) = if must_survive_duplicate(&old_note) {
                 (new, old)
             } else {
                 (old, new)
@@ -351,6 +389,7 @@ impl SqliteStore {
         // Exact authored fields only: even punctuation/whitespace may matter in
         // code. Similarity, importance and recency cannot establish equivalence.
         if a.namespace != b.namespace
+            || (must_survive_duplicate(a) && must_survive_duplicate(b))
             || a.content != b.content
             || a.summary != b.summary
             || a.context != b.context
@@ -386,7 +425,8 @@ impl SqliteStore {
     }
     /// Insert a replacement and retire an active target atomically. A curation
     /// refusal rolls back the replacement; missing or already-resolved targets
-    /// retain the new memory without changing existing lineage.
+    /// retain the new memory without changing existing lineage. An active
+    /// holder transfers its key; a different key requires a separate edit.
     pub fn insert_superseding_memory(
         &self,
         note: &MemoryNote,
@@ -475,49 +515,72 @@ impl SqliteStore {
         allow_curated_supersede: bool,
         recorded_now: bool,
     ) -> Result<(u64, Option<u64>)> {
-        {
-            let now = chrono::Utc::now();
-            let stamped;
-            let note = if recorded_now {
-                stamped = recorded_at(note, now);
-                &stamped
-            } else {
-                note
-            };
-            let old_note = self.get_memory(old)?;
-            if let Some(old_note) = &old_note {
-                if old_note.namespace != note.namespace {
-                    return Err(Error::NotFound(old.clone()));
-                }
-                if old_note.human_curated && !allow_curated_supersede {
-                    return Err(Error::StalePlan(format!(
-                        "{old} is human-curated; an explicit user supersede is required"
-                    )));
-                }
+        let now = chrono::Utc::now();
+        let old_note = self.get_memory(old)?;
+        if let Some(old_note) = &old_note {
+            if old_note.namespace != note.namespace {
+                return Err(Error::NotFound(old.clone()));
             }
-            self.insert_memory_tx_body(note, embedding)?;
-            let created_seq = self
-                .latest_oplog_seq_for(&note.id)?
-                .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
-            if old_note.is_none_or(|old| old.archived_at.is_some() || old.superseded_by.is_some()) {
-                return Ok((created_seq, None));
+            if old_note.human_curated && !allow_curated_supersede {
+                return Err(Error::StalePlan(format!(
+                    "{old} is human-curated; an explicit user supersede is required"
+                )));
             }
-            self.supersede_in_tx_at(old, &note.id, now.timestamp())?;
-            let archived_seq = self
-                .latest_oplog_seq_for(old)?
-                .ok_or_else(|| Error::Storage("supersede oplog row is missing".to_string()))?;
-            Ok((created_seq, Some(archived_seq)))
         }
+        let current = old_note.filter(|n| n.archived_at.is_none() && n.superseded_by.is_none());
+        let transfer = current.as_ref().and_then(|n| n.choice_key.as_deref());
+        let mut replacement = if recorded_now {
+            Cow::Owned(recorded_at(note, now))
+        } else {
+            Cow::Borrowed(note)
+        };
+        if let (Some(key), Some(requested)) = (transfer, &note.choice_key) {
+            let requested = normalize_choice_key(requested)?;
+            if requested != key {
+                return Err(self.choice_key_error(
+                    &note.id,
+                    Some(&note.namespace),
+                    &requested,
+                    Error::InvalidArgument(
+                        "supersede without a key to inherit, then update the key".into(),
+                    ),
+                ));
+            }
+            // The FK requires inserting first. Claim the key only after the
+            // guarded archive releases it, still inside this transaction.
+            replacement.to_mut().choice_key = None;
+        }
+        self.insert_memory_tx_body(&replacement, embedding)?;
+        let created_seq = self
+            .latest_oplog_seq_for(&note.id)?
+            .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
+        if current.is_none() {
+            return Ok((created_seq, None));
+        }
+        self.supersede_in_tx_at(old, &note.id, now.timestamp(), transfer)?;
+        let archived_seq = self
+            .latest_oplog_seq_for(old)?
+            .ok_or_else(|| Error::Storage("supersede oplog row is missing".to_string()))?;
+        Ok((created_seq, Some(archived_seq)))
     }
 
     /// General supersede error mapping shared by explicit and automatic writes.
     /// The caller owns the transaction; the structural guard stays unchanged.
     fn supersede_in_tx(&self, old: &MemoryId, new: &MemoryId) -> Result<()> {
-        self.supersede_in_tx_at(old, new, chrono::Utc::now().timestamp())
+        self.supersede_in_tx_at(old, new, chrono::Utc::now().timestamp(), None)
     }
 
-    fn supersede_in_tx_at(&self, old: &MemoryId, new: &MemoryId, now_ts: i64) -> Result<()> {
-        match self.supersede_guarded_in_tx(old, new, now_ts)? {
+    fn supersede_in_tx_at(
+        &self,
+        old: &MemoryId,
+        new: &MemoryId,
+        now_ts: i64,
+        transfer: Option<&str>,
+    ) -> Result<()> {
+        match self.supersede_guarded_in_tx(old, new, now_ts, transfer)? {
+            SupersedeGuard::ChoiceHolder => Err(Error::InvalidArgument(format!(
+                "{old} holds a choice key; use an explicit superseding write"
+            ))),
             SupersedeGuard::Applied => Ok(()),
             SupersedeGuard::SelfSupersede => Err(Error::InvalidArgument(format!(
                 "a memory cannot supersede itself: {old}"
@@ -550,7 +613,7 @@ impl SqliteStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT memory_id, namespace, importance, created_at, human_curated
+                "SELECT memory_id, namespace, importance, created_at, human_curated, choice_key
                  FROM memories
                  WHERE archived_at IS NULL AND superseded_by IS NULL
                  ORDER BY created_at ASC, memory_id ASC
@@ -568,6 +631,7 @@ impl SqliteStore {
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, bool>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
@@ -575,7 +639,7 @@ impl SqliteStore {
 
         let mut out = Vec::new();
         for r in rows {
-            let (id_str, ns_str, importance, created, human_curated) =
+            let (id_str, ns_str, importance, created, human_curated, choice_key) =
                 r.map_err(|e| Error::Storage(e.to_string()))?;
             out.push(ConsolidationCandidate {
                 id: parse_id(&id_str)?,
@@ -585,6 +649,7 @@ impl SqliteStore {
                 })?,
                 created_at: from_ts(created)?,
                 human_curated,
+                choice_key,
             });
         }
         Ok(out)
@@ -645,6 +710,51 @@ impl SqliteStore {
         Ok(out)
     }
 
+    // Resolve only an actual, different active holder under the writer lock.
+    // On UPDATE the namespace comes from the target row, never from the caller.
+    fn choice_key_error(
+        &self,
+        id: &MemoryId,
+        ns: Option<&Namespace>,
+        key: &str,
+        fallback: Error,
+    ) -> Error {
+        let row = self.conn.query_row(
+            "SELECT memory_id FROM memories
+             WHERE namespace = COALESCE(?1, (SELECT namespace FROM memories WHERE memory_id = ?2))
+               AND memory_id <> ?2 AND choice_key = ?3
+               AND archived_at IS NULL AND superseded_by IS NULL",
+            rusqlite::params![ns.map(Namespace::as_db_string), id.to_string(), key],
+            |row| row.get::<_, String>(0),
+        );
+        match row {
+            Ok(raw) => match parse_id(&raw) {
+                Ok(holder) => Error::ChoiceKeyConflict {
+                    key: key.to_owned(),
+                    holder,
+                },
+                Err(e) => e,
+            },
+            Err(rusqlite::Error::QueryReturnedNoRows) => fallback,
+            Err(e) => storage_err(e),
+        }
+    }
+
+    fn map_choice_constraint(
+        &self,
+        e: rusqlite::Error,
+        id: &MemoryId,
+        ns: Option<&Namespace>,
+        key: Option<&str>,
+    ) -> Error {
+        if let (Some(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE), Some(key)) =
+            (e.sqlite_extended_error_code(), key)
+        {
+            return self.choice_key_error(id, ns, key, storage_err(e));
+        }
+        storage_err(e)
+    }
+
     /// The insert transaction body (memories row + oplog + anchors + vector +
     /// links), shared by [`Store::insert_memory`] (which wraps it in its own
     /// `immediate_tx`) and the atomic review merge (which runs it INSIDE the
@@ -655,6 +765,11 @@ impl SqliteStore {
         note: &MemoryNote,
         embedding: Option<&[f32]>,
     ) -> Result<()> {
+        let choice_key = note
+            .choice_key
+            .as_deref()
+            .map(normalize_choice_key)
+            .transpose()?;
         self.conn
             .execute(
                 "INSERT INTO memories (
@@ -664,11 +779,11 @@ impl SqliteStore {
                         superseded_by, embedding_model, embedding_input_version,
                         origin_user, origin_host, origin_agent, origin_source, origin_channel,
                         session_id,
-                        base_importance, trust_class, human_curated, legacy_unknown
+                        base_importance, trust_class, human_curated, legacy_unknown, choice_key
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-                        ?26, ?27, ?28, ?29
+                        ?26, ?27, ?28, ?29, ?30
                      )",
                 rusqlite::params![
                     note.id.to_string(),
@@ -708,9 +823,17 @@ impl SqliteStore {
                     note.trust_class.as_str(),
                     i64::from(u8::from(note.human_curated)),
                     note.legacy_unknown,
+                    choice_key,
                 ],
             )
-            .map_err(|e| Error::Storage(e.to_string()))?;
+            .map_err(|e| {
+                self.map_choice_constraint(
+                    e,
+                    &note.id,
+                    Some(&note.namespace),
+                    choice_key.as_deref(),
+                )
+            })?;
 
         append_oplog(&self.conn, &self.site_id, "insert", &note.id, "")?;
 
@@ -828,6 +951,11 @@ pub struct RecalRow {
     pub access_count: i64,
     pub last_accessed_at: Option<i64>,
 }
+
+fn must_survive_duplicate(note: &MemoryNote) -> bool {
+    note.human_curated || note.choice_key.is_some()
+}
+
 /// Map a `memory_links` INSERT error: a PRIMARY-KEY/UNIQUE violation means the
 /// `(source, target, type)` edge already exists, so return the same
 /// validation-class "already exists" error `MemoryEngine::link`'s pre-check
@@ -1251,10 +1379,26 @@ fn build_filter_predicate(
         }
     } else {
         match filter.state {
-            rb_types::MemoryState::Active => sql.push_str(" AND m.archived_at IS NULL"),
+            rb_types::MemoryState::Active => {
+                sql.push_str(" AND m.archived_at IS NULL");
+                // Match the active-holder index even for imported lineage.
+                if filter.choices_only || filter.choice_key.is_some() {
+                    sql.push_str(" AND m.superseded_by IS NULL");
+                }
+            }
             rb_types::MemoryState::Archived => sql.push_str(" AND m.archived_at IS NOT NULL"),
             rb_types::MemoryState::All => {}
         }
+    }
+    if let Some(key) = &filter.choice_key {
+        push(
+            &mut sql,
+            &mut params,
+            "m.choice_key = ",
+            Box::new(normalize_choice_key(key)?),
+        );
+    } else if filter.choices_only {
+        sql.push_str(" AND m.choice_key IS NOT NULL");
     }
     if let Some(min) = filter.min_importance {
         push(
@@ -1948,6 +2092,16 @@ impl Store for SqliteStore {
         let mut sets: Vec<String> = Vec::new();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
+        let choice_key = updates
+            .choice_key
+            .as_ref()
+            .and_then(Option::as_deref)
+            .map(normalize_choice_key)
+            .transpose()?;
+        if updates.choice_key.is_some() {
+            sets.push(format!("choice_key = ?{}", params.len() + 1));
+            params.push(Box::new(choice_key.clone()));
+        }
         if let Some(content) = &updates.content {
             sets.push(format!("content = ?{}", params.len() + 1));
             params.push(Box::new(content.clone()));
@@ -2023,7 +2177,7 @@ impl Store for SqliteStore {
             let affected = self
                 .conn
                 .execute(&sql, refs.as_slice())
-                .map_err(|e| Error::Storage(e.to_string()))?;
+                .map_err(|e| self.map_choice_constraint(e, id, None, choice_key.as_deref()))?;
             // Oplog only on a real change: 0 rows means the id does not exist
             // (a missing-id update stays an Ok no-op and logs nothing).
             if affected > 0 {
@@ -2527,6 +2681,8 @@ pub(crate) enum SupersedeGuard {
     /// The old row was already resolved (archived and/or superseded): the
     /// guarded UPDATE refused and nothing was written.
     OldResolved { archived: bool, superseded: bool },
+    /// Only an explicit replacement may retire an active choice holder.
+    ChoiceHolder,
     /// The new target does not exist.
     MissingNew,
     /// The new target is not current truth (archived and/or superseded):
@@ -2546,7 +2702,9 @@ impl SqliteStore {
     /// 3. the pointer UPDATE (pointer + archive + `updated_at` in ONE
     ///    statement, `WHERE superseded_by IS NULL AND archived_at IS NULL`)
     ///    with a rows-affected check makes `superseded_by` set-once, so
-    ///    lineage can never be silently rewritten.
+    ///    lineage can never be silently rewritten;
+    /// 4. `transfer` must match the old key (NULL for generic supersession
+    ///    and merge). Only an explicit replacement can take a choice.
     ///
     /// On `Applied` the vector is pruned (W1.7) and the `supersede` oplog row
     /// appended in the same transaction. MUST run inside an open transaction;
@@ -2558,6 +2716,7 @@ impl SqliteStore {
         old: &MemoryId,
         new: &MemoryId,
         now_ts: i64,
+        transfer: Option<&str>,
     ) -> Result<SupersedeGuard> {
         if old == new {
             return Ok(SupersedeGuard::SelfSupersede);
@@ -2587,13 +2746,13 @@ impl SqliteStore {
             .execute(
                 "UPDATE memories
                  SET superseded_by = ?1, archived_at = ?2, updated_at = ?2
-                 WHERE memory_id = ?3 AND superseded_by IS NULL AND archived_at IS NULL",
-                rusqlite::params![new.to_string(), now_ts, old.to_string()],
+                 WHERE memory_id = ?3 AND superseded_by IS NULL AND archived_at IS NULL
+                   AND choice_key IS ?4",
+                rusqlite::params![new.to_string(), now_ts, old.to_string(), transfer],
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
         if affected == 0 {
-            // Disambiguate the guard miss: a missing row vs one already
-            // resolved by a concurrent/prior action.
+            // A still-active row was refused by the choice-key guard.
             let row: Option<(bool, bool)> = match self.conn.query_row(
                 "SELECT archived_at IS NOT NULL, superseded_by IS NOT NULL
                  FROM memories WHERE memory_id = ?1",
@@ -2606,11 +2765,27 @@ impl SqliteStore {
             };
             return Ok(match row {
                 None => SupersedeGuard::MissingOld,
+                Some((false, false)) => SupersedeGuard::ChoiceHolder,
                 Some((archived, superseded)) => SupersedeGuard::OldResolved {
                     archived,
                     superseded,
                 },
             });
+        }
+        if let Some(key) = transfer {
+            let claimed = self
+                .conn
+                .execute(
+                    "UPDATE memories SET choice_key = ?1 WHERE memory_id = ?2
+                     AND choice_key IS NULL AND archived_at IS NULL AND superseded_by IS NULL",
+                    rusqlite::params![key, new.to_string()],
+                )
+                .map_err(|e| self.map_choice_constraint(e, new, None, Some(key)))?;
+            if claimed != 1 {
+                return Err(Error::Storage(
+                    "supersede failed to transfer choice key".into(),
+                ));
+            }
         }
         // Vector hygiene (W1.7): the superseded (now archived) memory's
         // vector leaves the KNN index in the same transaction. Idempotent:
@@ -5236,14 +5411,16 @@ mod access_tests {
         // Guard 1 lives in the primitive: self-supersede.
         let a = node(&store, "self");
         assert!(matches!(
-            store.supersede_guarded_in_tx(&a.id, &a.id, now).unwrap(),
+            store
+                .supersede_guarded_in_tx(&a.id, &a.id, now, None)
+                .unwrap(),
             SupersedeGuard::SelfSupersede
         ));
 
         // Guard 3 lives in the primitive: missing new target.
         assert!(matches!(
             store
-                .supersede_guarded_in_tx(&a.id, &MemoryId::new(), now)
+                .supersede_guarded_in_tx(&a.id, &MemoryId::new(), now, None)
                 .unwrap(),
             SupersedeGuard::MissingNew
         ));
@@ -5254,7 +5431,7 @@ mod access_tests {
         store.archive_memory(&dead.id).unwrap();
         assert!(matches!(
             store
-                .supersede_guarded_in_tx(&live.id, &dead.id, now)
+                .supersede_guarded_in_tx(&live.id, &dead.id, now, None)
                 .unwrap(),
             SupersedeGuard::NewNotCurrent {
                 archived: true,
@@ -5272,7 +5449,9 @@ mod access_tests {
         let y = node(&store, "y");
         store.supersede(&x.id, &y.id).unwrap();
         assert!(matches!(
-            store.supersede_guarded_in_tx(&y.id, &x.id, now).unwrap(),
+            store
+                .supersede_guarded_in_tx(&y.id, &x.id, now, None)
+                .unwrap(),
             SupersedeGuard::NewNotCurrent {
                 archived: true,
                 superseded: true
@@ -5284,12 +5463,14 @@ mod access_tests {
         // Guard 2 arms are unchanged: missing old / already-resolved old.
         assert!(matches!(
             store
-                .supersede_guarded_in_tx(&MemoryId::new(), &a.id, now)
+                .supersede_guarded_in_tx(&MemoryId::new(), &a.id, now, None)
                 .unwrap(),
             SupersedeGuard::MissingOld
         ));
         assert!(matches!(
-            store.supersede_guarded_in_tx(&x.id, &a.id, now).unwrap(),
+            store
+                .supersede_guarded_in_tx(&x.id, &a.id, now, None)
+                .unwrap(),
             SupersedeGuard::OldResolved {
                 archived: true,
                 superseded: true
@@ -5299,7 +5480,9 @@ mod access_tests {
         // The happy path through the bare primitive still applies.
         let b = node(&store, "fresh new");
         assert!(matches!(
-            store.supersede_guarded_in_tx(&a.id, &b.id, now).unwrap(),
+            store
+                .supersede_guarded_in_tx(&a.id, &b.id, now, None)
+                .unwrap(),
             SupersedeGuard::Applied
         ));
         let got_a = store.get_memory(&a.id).unwrap().unwrap();
