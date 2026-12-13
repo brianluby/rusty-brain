@@ -8,6 +8,7 @@
 mod abstention;
 mod anchor;
 mod anchor_observation;
+mod as_of;
 mod change;
 mod embedding;
 mod error;
@@ -39,6 +40,9 @@ pub use anchor_observation::{
     content_hash, range_text_hash, range_text_survives, AnchorObservation, AnchorStatus,
     HashedAnchor, ObservedRepoState, RecordedObservation, ANCHOR_HASH_MAX_BYTES,
     ANCHOR_OBSERVATION_BATCH_MAX, RANGE_SCAN_MAX_BYTES,
+};
+pub use as_of::{
+    member_as_of, AsOfCursor, AsOfPage, MetadataBasis, TemporalBasis, TimePrecision, AS_OF_NOTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
 pub use embedding::EmbeddingInputFingerprint;
