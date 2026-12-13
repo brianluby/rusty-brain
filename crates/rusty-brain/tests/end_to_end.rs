@@ -2061,6 +2061,45 @@ fn choice_keys_filter_update_and_show_supersedes_oldest_first() {
 }
 
 #[test]
+fn choices_crosses_both_the_list_and_frame_limits() {
+    use rb_store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    {
+        let store = rb_store::SqliteStore::open(&db, 512).unwrap();
+        for i in 0..1001 {
+            let mut note = rb_types::MemoryNote::new(
+                rb_types::Namespace::Project("many".into()),
+                "x".repeat(1200),
+                rb_types::MemoryType::Insight,
+                7,
+            );
+            note.choice_key = Some(format!("key-{i:04}"));
+            note.embedding_model = "deterministic".into();
+            store.insert_memory(&note, None).unwrap();
+        }
+    }
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let out = cli(&exe, &socket, &db, dir.path(), "many")
+        .args(["choices", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 1001);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["choice_key"], format!("key-{i:04}"));
+    }
+}
+
+#[test]
 fn choices_conflicts_compare_only_this_project_and_global() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime/rb.sock");

@@ -1996,6 +1996,22 @@ fn history_frame_fits(response: &Response) -> Result<bool> {
     }
 }
 
+fn bounded_choice_page(memories: Vec<rb_types::MemoryNote>) -> Result<Response> {
+    let mut response = Response::Listed { memories };
+    while !history_frame_fits(&response)? {
+        let Response::Listed { memories } = &mut response else {
+            unreachable!()
+        };
+        if memories.len() <= 1 {
+            return Err(Error::InvalidArgument(
+                "a single choice exceeds the 1 MiB wire limit".into(),
+            ));
+        }
+        memories.truncate(memories.len() / 2);
+    }
+    Ok(response)
+}
+
 fn bounded_hashed_anchor_response(
     anchors: Vec<rb_types::HashedAnchor>,
     limit: usize,
@@ -2349,18 +2365,16 @@ where
             min_importance,
             limit,
             filter,
-        } => match engine
-            .list(
-                // The legacy min_importance slot folds into the unified filter
-                // (stricter bound wins), mirroring the Recall dispatch above.
-                &filter.fold_list_legacy(min_importance),
-                limit.min(MAX_LIMIT),
-            )
-            .await
-        {
-            Ok(memories) => Response::Listed { memories },
-            Err(e) => error_to_response(e),
-        },
+        } => {
+            let filter = filter.fold_list_legacy(min_importance);
+            match engine.list(&filter, limit.min(MAX_LIMIT)).await {
+                Ok(memories) if filter.choices_only => {
+                    bounded_choice_page(memories).unwrap_or_else(error_to_response)
+                }
+                Ok(memories) => Response::Listed { memories },
+                Err(e) => error_to_response(e),
+            }
+        }
         Request::Graph { id, depth } => match engine.graph(id, depth.min(MAX_DEPTH)).await {
             Ok(memories) => Response::GraphResult { memories },
             Err(e) => error_to_response(e),

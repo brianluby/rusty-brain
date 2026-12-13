@@ -1400,6 +1400,14 @@ fn build_filter_predicate(
     } else if filter.choices_only {
         sql.push_str(" AND m.choice_key IS NOT NULL");
     }
+    if let Some(after) = &filter.choices_after {
+        push(
+            &mut sql,
+            &mut params,
+            "m.memory_id > ",
+            Box::new(after.to_string()),
+        );
+    }
     if let Some(min) = filter.min_importance {
         push(
             &mut sql,
@@ -1627,6 +1635,8 @@ fn build_list_filtered_query(
     let order = if filter.as_of.is_some() {
         // The keyset order `as_of_after` continues (Vikunja #102).
         "m.created_at ASC, m.memory_id ASC"
+    } else if filter.choices_only {
+        "m.memory_id ASC"
     } else if filter.recall_eligible {
         "m.importance DESC, m.created_at DESC, m.memory_id ASC"
     } else {

@@ -413,6 +413,9 @@ pub struct RecallFilter {
     /// Require a choice key, regardless of which choice it names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choices_only: bool,
+    /// Exclusive continuation of a choices-only list, in ascending memory ID order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices_after: Option<crate::MemoryId>,
     /// Archived-state scope (default: active-only, the pre-filter behavior).
     #[serde(default, skip_serializing_if = "MemoryState::is_active")]
     pub state: MemoryState,
@@ -494,6 +497,11 @@ impl RecallFilter {
         }
         for anchor in &self.anchors {
             anchor.validate()?;
+        }
+        if self.choices_after.is_some() && (!self.choices_only || self.as_of.is_some()) {
+            return Err(crate::Error::InvalidArgument(
+                "choices_after requires choices_only without as_of".into(),
+            ));
         }
         if let Some(key) = &self.choice_key {
             normalize_choice_key(key)?;
@@ -588,6 +596,13 @@ impl RecallFilter {
         }
         // Any-of, like types/sources: an empty list constrains nothing.
         if !self.trust_classes.is_empty() && !self.trust_classes.contains(&note.trust_class) {
+            return false;
+        }
+        if self
+            .choices_after
+            .as_ref()
+            .is_some_and(|id| note.id.as_uuid() <= id.as_uuid())
+        {
             return false;
         }
         if self.choices_only && note.choice_key.is_none() {
@@ -1144,6 +1159,7 @@ mod tests {
             contested: Some(true),
             choice_key: Some("http-client".into()),
             choices_only: true,
+            choices_after: None,
             state: MemoryState::All,
             trust_classes: vec![TrustClass::MeasuredCi, TrustClass::AgentAttested],
             anchors: vec![AnchorFilter {

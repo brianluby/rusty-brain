@@ -53,6 +53,7 @@ fn build_recall_filter(
     rb_types::RecallFilter {
         choice_key,
         choices_only: false,
+        choices_after: None,
         trust_classes: Vec::new(),
         types: memory_type.into_iter().collect(),
         tags,
@@ -1154,19 +1155,26 @@ async fn run_client(
 
 async fn list_choices(
     client: &mut rb_proto::Client,
-    filter: rb_types::RecallFilter,
+    mut filter: rb_types::RecallFilter,
 ) -> anyhow::Result<Vec<rb_types::MemoryNote>> {
-    // The daemon clamps List to 1000 rows without returning a truncation flag.
-    const LIMIT: usize = 1000;
     let history = filter.state == rb_types::MemoryState::All;
-    let mut notes = client
-        .list_filtered(filter, LIMIT)
-        .await
-        .context("listing choices")?;
-    if notes.len() == LIMIT {
-        anyhow::bail!(
-            "choice listing may be truncated at {LIMIT} holders; narrow it with --choice-key"
-        );
+    let mut notes = Vec::new();
+    loop {
+        let page = client
+            .list_filtered(filter.clone(), 1000)
+            .await
+            .context("listing choices")?;
+        // A short page may just mean the response reached the wire byte budget.
+        let Some(last) = page.last() else { break };
+        if filter
+            .choices_after
+            .as_ref()
+            .is_some_and(|id| last.id.as_uuid() <= id.as_uuid())
+        {
+            anyhow::bail!("choice listing did not advance");
+        }
+        filter.choices_after = Some(last.id.clone());
+        notes.extend(page);
     }
     if history {
         order_choice_history(&mut notes);

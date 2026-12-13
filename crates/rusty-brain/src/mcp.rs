@@ -563,6 +563,7 @@ mod tests {
         }
         for req in [
             Request::Remember {
+                choice_key: None,
                 request_id: None,
                 legacy_unknown: None,
                 anchors: vec![],
