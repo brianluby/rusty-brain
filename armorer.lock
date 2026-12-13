@@ -1,5 +1,5 @@
 schema_version = 1
-config_sha256 = "3949297d55173a6cde530b6a1ab4a53b214bacac52ef94ef6e09bac256114944"
+config_sha256 = "b82d2c20a3fc7d5611dfe46a7825814f4d79d7387f2b4f99c4539733e6c8e7d2"
 runtime_version = "0.1.0"
 
 [workflows]

@@ -1,6 +1,6 @@
 # Owner-approved pilot adoption 2026-11-21 (Veans #13). ci-policy-v1 for brianluby/rusty-brain,
 # reconciled from the repo's existing deny.toml (read in full 2026-11-12).
-# Owner must approve every section; nothing here is applied.
+# R4: keep deny.toml enforcement alongside Armorer.
 #
 # Mapping from deny.toml -> ci-policy-v1:
 #   [licenses].allow            -> licenses.allow (all 12 tokens carried over)
@@ -41,11 +41,10 @@ allow = [
 # deny.toml ignores RUSTSEC-2024-0436 (paste unmaintained; build-time proc-macro,
 # only via optional local feature: tokenizers/rav1e -> fastembed; no safe upgrade).
 # ci-policy-v1 requires owner + reason + expiry within 90 days.
-# PROPOSED expiry = today (2026-11-12) + 90 days; owner decision R5: approve
-# this time-boxed exception or upgrade fastembed off paste first.
+# R5: time-boxed exception from the 2026-11-21 pilot decision.
 [[advisories.exceptions]]
 id = "RUSTSEC-2024-0436"
-owner = "PROPOSED: rusty-brain owner (brianluby) — unapproved"
+owner = "brianluby"
 reason = "paste unmaintained; build-time proc-macro only via optional local feature (fastembed closure); no safe upgrade; default closure unaffected (carried from deny.toml)"
 expires = "2027-02-10"
 
