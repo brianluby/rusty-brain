@@ -68,34 +68,35 @@ pub fn observed_repo_state(cwd: &Path, timeout: Duration) -> ObservedRepoState {
 /// as unknown, never read in part.
 const TRACKED_LIST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The paths git tracks under the worktree `root`, relative to it. `None`
-/// when git cannot say (no repository, a failed or timed-out call, a listing
-/// over the size limit).
+/// The non-symlink paths git tracks under the worktree `root`, relative to it.
+/// `None` when git cannot say (no repository, a failed or timed-out call, a
+/// listing over the size limit).
 ///
 /// A repository state (HEAD plus a clean worktree) says nothing about files
-/// git does not track: an untracked or ignored file can change without the
-/// state changing. An observation may therefore be labelled with a state
+/// git does not track. For symlinks (index mode 120000), git tracks the link
+/// text, not the target bytes we hash. An observation may be labelled with a state
 /// only when its file is in this set; see [`split_state_bound`].
 #[must_use]
 pub fn tracked_files(root: &Path, timeout: Duration) -> Option<std::collections::HashSet<String>> {
     let listing = crate::git_proc::run_git_bounded_with_output_limit(
         root,
-        &["ls-files", "-z"],
+        &["ls-files", "--stage", "-z"],
         timeout,
         Some(TRACKED_LIST_MAX_BYTES),
     )?;
     Some(
         listing
             .split(|&byte| byte == 0)
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| std::str::from_utf8(path).ok())
-            .map(str::to_string)
+            .filter(|entry| !entry.starts_with(b"120000 "))
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .filter_map(|entry| entry.split_once('\t'))
+            .map(|(_, path)| path.to_string())
             .collect(),
     )
 }
 
-/// Split `observations` into those a repository state covers (their file is
-/// tracked) and the rest, which must be reported with no state. With no
+/// Split `observations` into those a repository state covers (see
+/// [`tracked_files`]) and the rest, which must be reported with no state. With no
 /// tracked set (`None`) nothing is covered.
 #[must_use]
 pub fn split_state_bound(
@@ -485,6 +486,42 @@ mod tests {
         let (bound, unbound) = split_state_bound(observations, None);
         assert!(bound.is_empty());
         assert_eq!(unbound.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_symlink_drift_is_reported_without_repository_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("ignored.txt");
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("with\ttab"), "tracked\n").unwrap();
+        std::fs::write(&target, "before\n").unwrap();
+        std::os::unix::fs::symlink("ignored.txt", root.join("link")).unwrap();
+        git(root, &["init"]);
+        git(root, &["add", ".gitignore", "with\ttab", "link"]);
+        git(root, &["commit", "-m", "initial"]);
+        let timeout = Duration::from_secs(10);
+        let before = repo_snapshot(root, timeout).unwrap();
+        assert!(before.clean_worktree);
+        let anchor = hash_anchor(root, file_anchor("link"));
+        assert_eq!(anchor.file_hash, Some(content_hash(b"before\n")));
+
+        std::fs::write(&target, "after\n").unwrap();
+        assert_eq!(repo_snapshot(root, timeout).unwrap(), before);
+        let tracked = tracked_files(root, timeout).unwrap();
+        assert!(tracked.contains("with\ttab"));
+        assert!(!tracked.contains("link"));
+
+        let id = MemoryId::new();
+        let changed = verify_anchor(root, &id, &anchor).unwrap();
+        assert_eq!(changed.status, AnchorStatus::Changed);
+        std::fs::remove_file(target).unwrap();
+        let missing = verify_anchor(root, &id, &anchor).unwrap();
+        assert_eq!(missing.status, AnchorStatus::Missing);
+        let (bound, unbound) = split_state_bound(vec![changed, missing], Some(&tracked));
+        assert!(bound.is_empty());
+        assert_eq!(unbound.len(), 2);
     }
 
     #[test]
