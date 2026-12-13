@@ -287,7 +287,11 @@ echo "$JSON" | rusty-brain restore -
 rusty-brain recall "sqlite" --json
 ```
 
-**Choice keys.** Give a decision a name so a namespace can have only one
+**Choice keys** require protocol v5. Upgrade the CLI, hooks, and daemon together
+and restart the daemon and any long-running MCP clients. Version 4 peers are
+rejected at the handshake so a key cannot be silently dropped.
+
+Give a decision a name so a namespace can have only one
 active answer. Keys are trimmed, lowercased, and spaces and underscores become
 hyphens. The result must be 1–64 characters from `a-z`, `0-9`, `-`, `.` or `/`.
 

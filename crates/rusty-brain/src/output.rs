@@ -270,10 +270,10 @@ pub fn render_choice_conflicts(
             c.choice_key,
             c.project.id,
             c.project.label,
-            c.project.content,
+            terminal_text(c.project.content),
             c.global.id,
             c.global.label,
-            c.global.content
+            terminal_text(c.global.content)
         ));
     }
     Ok(out.trim_end().to_string())
@@ -1586,6 +1586,30 @@ mod tests {
         n.contested = true;
         let out = render_notes(std::slice::from_ref(&n), false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
+    }
+
+    #[test]
+    fn choice_conflicts_escape_controls_only_for_the_terminal() {
+        let mut project = note("project\x1b[2J", 5);
+        project.choice_key = Some("transport".into());
+        let mut global = note("global\rhidden", 5);
+        global.namespace = Namespace::Global;
+        global.choice_key = project.choice_key.clone();
+        let render = |json| {
+            render_choice_conflicts(
+                std::slice::from_ref(&project),
+                std::slice::from_ref(&global),
+                json,
+            )
+            .unwrap()
+        };
+        let human = render(false);
+        assert!(human.contains(r"project\u{1b}[2J"));
+        assert!(human.contains(r"global\rhidden"));
+        assert!(!human.contains(['\x1b', '\r']));
+        let rows: serde_json::Value = serde_json::from_str(&render(true)).unwrap();
+        assert_eq!(rows[0]["project"]["content"], project.content);
+        assert_eq!(rows[0]["global"]["content"], global.content);
     }
 
     #[test]

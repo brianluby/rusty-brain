@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Wire contract version carried in the handshake. Clients and the daemon must
 /// agree on this exact value; mismatch is rejected at connect time.
 ///
-/// v3 replaces the recent/important/total context payload with stable navigation
-/// entries and their corpus/repository snapshot.
-pub const CONTRACT_VERSION: u32 = 4;
+/// v5 requires choice-key support: a v4 daemon would silently ignore the key
+/// and acknowledge a write without reserving it.
+pub const CONTRACT_VERSION: u32 = 5;
 
 /// First frame the client sends after connecting.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -799,8 +799,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_three() {
-        assert_eq!(CONTRACT_VERSION, 4);
+    fn choice_keys_require_contract_five() {
+        assert_eq!(CONTRACT_VERSION, 5);
     }
 
     #[test]
@@ -1581,7 +1581,7 @@ mod tests {
     fn pong_without_recall_channels_field_decodes_to_none() {
         // Wire compat: a pre-W1.0 Pong (no recall_channels key) must decode.
         let back: Response =
-            serde_json::from_str(r#"{"result":"Pong","contract_version":4}"#).unwrap();
+            serde_json::from_str(r#"{"result":"Pong","contract_version":5}"#).unwrap();
         match back {
             Response::Pong {
                 contract_version,

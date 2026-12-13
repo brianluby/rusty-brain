@@ -17,7 +17,7 @@ See proposal.md for motivation. The current state that shapes the approach:
 **Goals:**
 
 - Each of the five capabilities can be built, shipped and reverted on its own.
-- No `CONTRACT_VERSION` bump and no backfill of existing rows.
+- Reject incompatible peers at handshake (D16); no backfill of existing rows.
 - The daemon stays unable to read project files; namespace isolation in the daemon is unchanged.
 - Recall ranking on the golden and held-out eval sets does not move.
 
@@ -186,8 +186,8 @@ There is one user on one machine, and the daemon and every client are built from
 - Not built: a capability flag for choice keys (task 6.2) and the cross-version check (task 7.3, dropped).
 - Kept: fields that are omitted from the wire when empty. They cost nothing and keep frames small.
 - Kept: capability flags that predate this change (`anchors`, `human_curation`, `legacy_quarantine`). They were out of scope here.
-- `CONTRACT_VERSION` is bumped to 4 for this change. The new link type and review reasons are enum variants an older peer cannot decode, so the change is recorded as breaking, and a client and daemon from different builds now fail at the handshake with a version message instead of failing later on a reply.
-- The one version skew that can still happen is a long-running client from an older build talking to a rebuilt daemon. It is refused at the handshake; restarting it fixes that.
+- `CONTRACT_VERSION` was bumped to 4 for dependency review. The new link type and review reasons are enum variants an older peer cannot decode, so the change is recorded as breaking, and a client and daemon from different builds now fail at the handshake with a version message instead of failing later on a reply.
+- Choice keys bump `CONTRACT_VERSION` to 5. A v4 daemon would ignore an unknown key and acknowledge an unkeyed write. Reject mismatched clients and daemons at handshake rather than adding a capability flag. Upgrade and restart both together.
 
 ### D17. Implementation notes for the session read set (2026-11-30)
 

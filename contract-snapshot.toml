@@ -3,10 +3,10 @@
 #   cargo run -p rb-contract-guard -- update --intent additive --note "..."   # serde-default addition, no bump
 #   cargo run -p rb-contract-guard -- update --intent breaking --note "..."   # after bumping CONTRACT_VERSION
 
-contract_version = 4
+contract_version = 5
 
 [wire]
-"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "592c61a6047b0a737b6137556dd867f31af2e9de7c91539bb212ffb02db52e10"
+"crates/rb-proto/src/messages.rs::CONTRACT_VERSION" = "af3137dc7fcb05db5f4725f5709da8dfe4909745ec81b70d9e8151fc626be914"
 "crates/rb-proto/src/messages.rs::ClientIdentity" = "df5f6b27a044d45c548a0e3429088261fe240f7cb4277e5b03d73d52427b936d"
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
@@ -262,6 +262,6 @@ intent = "additive"
 note = "Recording-time list and history: optional as_of cursor and archived_at, capability-gated ListedAsOf response"
 
 [[log]]
-contract_version = 4
-intent = "additive"
-note = "Optional choice keys, scoped filters and choice pagination, choice_key_conflict, and active-holder uniqueness in migration 019"
+contract_version = 5
+intent = "breaking"
+note = "CONTRACT_VERSION 4 -> 5: reject peers that silently drop choice keys or filters. Adds choice_key_conflict, paged choices and migration 019 for active-holder uniqueness."
