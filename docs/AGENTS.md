@@ -474,9 +474,10 @@ superseded, archived or marked wrong, the summary comes up in
 {"read_set":[{"id":"0b6f3a52-7c1d-4e8a-9f20-3d5c8e1a7b94","channel":"injected","at":0},{"id":"c41e9d07-2a6b-4f35-8b1c-6e0d9a2f5c83","channel":"recalled","at":1}],"read_clock":2}
 ```
 
-- **It never blocks the session.** Recording and linking fail open: an
-  unwritable scratch loses the record and nothing else, and a link that fails
-  leaves the stored summary in place.
+- **Recording and linking are best-effort.** Writers retry a busy lock for
+  100 ms, extending only while this session's scratch changes, up to 500 ms
+  total. A timeout or failed write skips that update, never writes unlocked,
+  and does not fail the hook. A failed link leaves the stored summary in place.
 - **Lifetime.** The read set is removed when the session end is stored. If
   that write fails and the scratch is kept for a retry, the read set is kept
   with it and the retry links to it. A checkpoint (harnesses without a true

@@ -347,13 +347,7 @@ impl Scratch {
         let Some(_lock) = self.lock() else {
             return false;
         };
-        match change(self.read()) {
-            Some(data) => {
-                self.write(&data);
-                true
-            }
-            None => false,
-        }
+        change(self.read()).is_some_and(|data| self.write(&data))
     }
 
     /// Allow overlapping writers a short turn without waiting on a stalled hook.
@@ -400,8 +394,9 @@ impl Scratch {
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
     /// bounds growth; an over-long entry is head-truncated. Best-effort: any
     /// error is swallowed (fail-open). The caller is responsible for redaction.
-    pub fn append(&self, kind: Kind, value: &str) {
-        self.append_many([(kind, value.to_string())]);
+    /// Returns true only if the scratch file was replaced.
+    pub fn append(&self, kind: Kind, value: &str) -> bool {
+        self.append_many([(kind, value.to_string())])
     }
 
     /// Append a batch of observations in ONE read-modify-write round. A
@@ -411,7 +406,7 @@ impl Scratch {
     /// match repeated `append` calls exactly: trim, blank-skip, head-truncate,
     /// coalesce, per-category cap, first-seen order, fail-open. A batch with no
     /// effective entries performs no write.
-    pub fn append_many(&self, entries: impl IntoIterator<Item = (Kind, String)>) {
+    pub fn append_many(&self, entries: impl IntoIterator<Item = (Kind, String)>) -> bool {
         self.update(|mut data| {
             let mut changed = false;
             for (kind, value) in entries {
@@ -431,7 +426,7 @@ impl Scratch {
                 }
             }
             changed.then_some(data)
-        });
+        })
     }
 
     /// Read the scratch (empty on any error — fail-open).
@@ -518,10 +513,15 @@ impl Scratch {
     /// even if it is later injected. Ids only; nothing about the memory's
     /// content is written. Best-effort like every scratch write: an
     /// unwritable scratch loses the record and nothing else.
-    pub fn record_reads(&self, channel: ReadChannel, ids: impl IntoIterator<Item = String>) {
+    /// Returns whether the file was replaced, not whether every ID was retained.
+    pub fn record_reads(
+        &self,
+        channel: ReadChannel,
+        ids: impl IntoIterator<Item = String>,
+    ) -> bool {
         let mut ids = ids.into_iter().peekable();
         if ids.peek().is_none() {
-            return;
+            return false;
         }
         self.update(|mut data| {
             for id in ids {
@@ -556,7 +556,7 @@ impl Scratch {
                 }
             }
             Some(data)
-        });
+        })
     }
 
     /// Preserve capture data while updating the bounded context preparation ledger.
@@ -584,24 +584,26 @@ impl Scratch {
     /// the same at-rest posture as the DB and socket: `docs/THREAT_MODEL.md`
     /// names file permissions (0600) as THE backstop for secrets that slip
     /// redaction, and the rename preserves the temp file's 0600 mode.
-    pub(crate) fn write(&self, data: &ScratchData) {
+    pub(crate) fn write(&self, data: &ScratchData) -> bool {
         if let Some(parent) = self.path.parent() {
             if create_private_dir(parent).is_err() {
-                return;
+                return false;
             }
         }
         let Ok(json) = serde_json::to_string(data) else {
-            return;
+            return false;
         };
         let tmp = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
         if write_private_file(&tmp, json.as_bytes()).is_err() {
-            return;
+            return false;
         }
         if std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 }
 
@@ -745,19 +747,25 @@ mod tests {
     }
 
     #[test]
+    fn failed_rename_does_not_report_a_successful_update() {
+        let (_dir, s) = scratch();
+        std::fs::create_dir(&s.path).unwrap();
+        assert!(!s.settle_fold(0, 1, None, true));
+    }
+
+    #[test]
     fn an_unopenable_lock_file_skips_the_update() {
         let (dir, s) = scratch();
         std::fs::create_dir(dir.path().join(LOCK_FILE)).unwrap();
-        s.append(Kind::File, "unlocked.rs");
+        assert!(!s.append(Kind::File, "unlocked.rs"));
+        assert!(!s.record_reads(ReadChannel::Recalled, [id()]));
         assert!(!s.path.exists());
     }
 
-    /// PR #121 review: writers in separate hook processes must not lose each
-    /// other's updates. Each thread opens the lock file itself, as a separate
-    /// process would, so the lock (not a shared handle) is what serialises
-    /// them. Without it this loses entries.
+    /// Each writer opens its own handle. Contention can skip a write, but a
+    /// later writer must never overwrite an acknowledged update.
     #[test]
-    fn overlapping_writers_do_not_lose_each_others_updates() {
+    fn overlapping_writers_preserve_every_successful_update() {
         let (_dir, s) = scratch();
         let path = s.path.clone();
         let writers: Vec<_> = (0..8)
@@ -765,23 +773,38 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     let s = Scratch::at(path);
+                    let mut files = Vec::new();
+                    let mut reads = Vec::new();
                     for n in 0..10 {
-                        s.append(Kind::File, &format!("src/w{writer}_{n}.rs"));
-                        s.record_reads(
-                            ReadChannel::Recalled,
-                            [format!("00000000-0000-4000-8000-0000000{writer}00{n:02}")],
-                        );
+                        let file = format!("src/w{writer}_{n}.rs");
+                        let id = format!("00000000-0000-4000-8000-0000000{writer}00{n:02}");
+                        if s.append(Kind::File, &file) {
+                            files.push(file);
+                        }
+                        if s.record_reads(ReadChannel::Recalled, [id.clone()]) {
+                            reads.push(id);
+                        }
                     }
+                    (files, reads)
                 })
             })
             .collect();
+        let (mut files, mut reads) = (Vec::new(), Vec::new());
         for writer in writers {
-            writer.join().unwrap();
+            let (written, recorded) = writer.join().unwrap();
+            files.extend(written);
+            reads.extend(recorded);
         }
-        let data = s.read();
-        assert_eq!(data.files.len(), 80);
-        assert_eq!(data.read_set.len(), 80);
-        assert_eq!(data.read_clock, 80);
+        assert!(!files.is_empty() && !reads.is_empty());
+        let mut data = s.read();
+        assert_eq!(data.read_clock, reads.len() as u64);
+        let mut ids: Vec<_> = data.read_set.into_iter().map(|entry| entry.id).collect();
+        files.sort();
+        reads.sort();
+        data.files.sort();
+        ids.sort();
+        assert_eq!(data.files, files);
+        assert_eq!(ids, reads);
     }
 
     /// PR #121 review: a session end with nothing to summarise settles like
