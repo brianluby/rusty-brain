@@ -383,6 +383,9 @@ pub enum Command {
         /// is the UUID of the memory being replaced.
         #[arg(long)]
         supersedes: Option<String>,
+        /// Name the choice this memory settles (e.g. http-client).
+        #[arg(long, conflicts_with = "batch", value_parser = rb_types::normalize_choice_key)]
+        choice_key: Option<String>,
         /// Make this write safe to retry: 1 to 64 characters from A-Z, a-z,
         /// 0-9, `-`, `_`, `.` and `:`. Repeating the command with the same id
         /// and the same arguments returns the first memory and stores nothing;
@@ -435,6 +438,9 @@ pub enum Command {
         /// Maximum number of results.
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Restrict to holders of this choice key.
+        #[arg(long, value_parser = rb_types::normalize_choice_key)]
+        choice_key: Option<String>,
         /// Restrict to a memory type (db string).
         #[arg(long = "type", value_parser = parse_memory_type)]
         memory_type: Option<MemoryType>,
@@ -496,6 +502,9 @@ pub enum Command {
         /// Maximum number of results.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Restrict to holders of this choice key.
+        #[arg(long, value_parser = rb_types::normalize_choice_key)]
+        choice_key: Option<String>,
         /// Restrict to a memory type (db string).
         #[arg(long = "type", value_parser = parse_memory_type)]
         memory_type: Option<MemoryType>,
@@ -555,6 +564,19 @@ pub enum Command {
         after: Option<rb_types::AsOfCursor>,
     },
 
+    /// List choices and their active holders in this namespace.
+    Choices {
+        /// Restrict to this choice key.
+        #[arg(long, value_parser = rb_types::normalize_choice_key)]
+        choice_key: Option<String>,
+        /// Include archived holders, oldest first for each choice.
+        #[arg(long, conflicts_with = "conflicts")]
+        history: bool,
+        /// Compare this project's active holders with global and show disagreements.
+        #[arg(long)]
+        conflicts: bool,
+    },
+
     /// Show memories connected to an id by graph links.
     Graph {
         /// Memory id (UUID).
@@ -583,6 +605,12 @@ pub enum Command {
     Update {
         /// Memory id (UUID).
         id: String,
+        /// Set or change the choice this memory settles.
+        #[arg(long, value_parser = rb_types::normalize_choice_key)]
+        choice_key: Option<String>,
+        /// Release the choice key without archiving this memory.
+        #[arg(long, conflicts_with = "choice_key")]
+        clear_choice_key: bool,
         /// Replacement summary.
         #[arg(long)]
         summary: Option<String>,
@@ -831,6 +859,21 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn choice_key_flags_reject_ambiguous_requests() {
+        for args in [
+            &["remember", "--batch", "--choice-key", "db"][..],
+            &["update", "id", "--choice-key", "db", "--clear-choice-key"],
+            &["choices", "--conflicts", "--history"],
+            &["list", "--choice-key", "bad!"],
+        ] {
+            assert!(Cli::try_parse_from(
+                std::iter::once("rusty-brain").chain(args.iter().copied())
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn remember_request_id_is_validated_and_incompatible_with_batch() {
@@ -1778,6 +1821,7 @@ mod tests {
                 confidence,
                 curated,
                 uncurate,
+                ..
             } => {
                 assert_eq!(id, "0c8e7f76-3a4f-4f7e-9d3a-111111111111");
                 assert_eq!(summary, None);

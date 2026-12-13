@@ -42,6 +42,8 @@ pub struct ImportItem {
     /// Per-item tags merged with the batch tag at store time. Empty for file
     /// imports; populated by restore from the original memory's tags.
     pub tags: Vec<String>,
+    /// Restored choice ownership; file and project imports are unkeyed.
+    pub choice_key: Option<String>,
     /// Typed code anchors (PRD 2026-07-02). Empty for file imports; populated
     /// by restore from the original memory's anchors so they survive the
     /// export/restore round-trip (ANC-4).
@@ -52,12 +54,21 @@ pub struct ImportItem {
     pub legacy_unknown: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChoiceKeyRejection {
+    pub source: String,
+    pub code: &'static str,
+    pub key: String,
+    pub holder: MemoryId,
+}
+
 /// Counts for an import run.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ImportCounts {
     pub new: u64,
     pub skipped_duplicate: u64,
     pub failed: u64,
+    pub rejected: Vec<ChoiceKeyRejection>,
 }
 
 /// Counts for an undo run.
@@ -183,6 +194,7 @@ pub fn extract_text(
 ) -> ImportItem {
     let summary = derive_summary(text, label);
     ImportItem {
+        choice_key: None,
         legacy_unknown: false,
         summary,
         content: text.to_string(),
@@ -393,6 +405,7 @@ fn recent_decision_commits(root: &Path, limit: usize) -> Vec<ImportItem> {
             content.push_str(body);
         }
         items.push(ImportItem {
+            choice_key: None,
             legacy_unknown: false,
             summary: truncate_summary(subject),
             content,
@@ -438,7 +451,17 @@ pub async fn store_items(
             continue;
         }
 
-        let duplicate = if item.legacy_unknown {
+        // A content match need not own this key. Let the store decide ownership
+        // even when the restored content is identical to the current holder.
+        let duplicate = if let Some(key) = &item.choice_key {
+            if let Err(e) = client.set_next_choice_key(key.clone()) {
+                tracing::warn!(error = %e, source = %item.source, "restore: invalid choice key");
+                counts.failed += 1;
+                ids.push(None);
+                continue;
+            }
+            false
+        } else if item.legacy_unknown {
             client.has_historical_duplicate(content.clone()).await?
         } else {
             is_duplicate(client, &content).await?
@@ -477,7 +500,16 @@ pub async fn store_items(
                 ids.push(Some(id));
             }
             Err(e) => {
-                tracing::warn!(error = %e, source = %item.source, "import: remember failed");
+                if let rb_types::Error::ChoiceKeyConflict { key, holder } = e {
+                    counts.rejected.push(ChoiceKeyRejection {
+                        source: item.source.clone(),
+                        code: "choice_key_conflict",
+                        key,
+                        holder,
+                    });
+                } else {
+                    tracing::warn!(error = %e, source = %item.source, "import: remember failed");
+                }
                 counts.failed += 1;
                 ids.push(None);
             }
