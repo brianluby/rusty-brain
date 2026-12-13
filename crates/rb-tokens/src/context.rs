@@ -94,7 +94,7 @@ pub fn memory_preview(
     )
 }
 
-fn context_preview(entry: &rb_types::ContextEntry) -> String {
+fn context_preview(entry: &rb_types::ContextEntry, show_choice_keys: bool) -> String {
     let provenance = provenance_label(
         entry.origin_user.as_deref(),
         entry
@@ -102,8 +102,14 @@ fn context_preview(entry: &rb_types::ContextEntry) -> String {
             .as_deref()
             .or(entry.origin_source.as_deref()),
     );
+    let choice = entry
+        .choice_key
+        .as_deref()
+        .filter(|_| show_choice_keys)
+        .and_then(|key| rb_types::normalize_choice_key(key).ok())
+        .map_or_else(String::new, |key| format!(" [choice: {key}]"));
     format!(
-        "{} [{}{} · trust={}]{}{}{} subject=\"{}\"",
+        "{} [{}{} · trust={}]{}{}{}{choice} subject=\"{}\"",
         entry.id,
         entry.memory_type.as_str(),
         provenance,
@@ -119,7 +125,12 @@ fn context_preview(entry: &rb_types::ContextEntry) -> String {
     )
 }
 
-/// Shared native/MCP/CLI stable projection: whole entries under the original budget.
+/// CLI-only choice labels count toward admission of each whole entry.
+pub fn render_cli_context(context: &rb_types::ProjectContext) -> Option<String> {
+    render_preparation_inner(Some(context), false, &[], None, true)
+}
+
+/// Shared stable projection: whole entries under the original budget.
 pub fn render_project_context(
     context: &rb_types::ProjectContext,
     constraints_only: bool,
@@ -133,6 +144,16 @@ pub fn render_preparation(
     constraints_only: bool,
     dynamic: &[rb_types::SearchResult],
     notice: Option<&str>,
+) -> Option<String> {
+    render_preparation_inner(context, constraints_only, dynamic, notice, false)
+}
+
+fn render_preparation_inner(
+    context: Option<&rb_types::ProjectContext>,
+    constraints_only: bool,
+    dynamic: &[rb_types::SearchResult],
+    notice: Option<&str>,
+    show_choice_keys: bool,
 ) -> Option<String> {
     let mut stable = String::new();
     let mut relevant = String::new();
@@ -177,7 +198,7 @@ pub fn render_preparation(
         });
         let previous = if let Some(entry) = stable_entry {
             let previous = stable.len();
-            stable.push_str(&format!("- {}\n", context_preview(entry)));
+            stable.push_str(&format!("- {}\n", context_preview(entry, show_choice_keys)));
             previous
         } else {
             let previous = relevant.len();
@@ -214,7 +235,7 @@ pub fn render_preparation(
             continue;
         }
         let previous = stable.len();
-        stable.push_str(&format!("- {}\n", context_preview(entry)));
+        stable.push_str(&format!("- {}\n", context_preview(entry, show_choice_keys)));
         if crate::count_tokens(&render(&stable, &relevant)) > crate::INJECTION_BUDGET {
             stable.truncate(previous);
         } else {
@@ -313,8 +334,8 @@ mod dependency_marker_tests {
         assert!(both.contains("[stale][dependency-review]"), "{both}");
 
         let entry = ContextEntry::from_memory(memory, false, None);
-        let plain = context_preview(&entry);
-        let marked = context_preview(&entry.clone().with_dependency_review());
+        let plain = context_preview(&entry, false);
+        let marked = context_preview(&entry.clone().with_dependency_review(), false);
         assert!(!plain.contains(DEPENDENCY_REVIEW_MARKER));
         assert_eq!(marked.replace(DEPENDENCY_REVIEW_MARKER, ""), plain);
     }

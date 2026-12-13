@@ -637,6 +637,13 @@ impl RecallFilter {
                     .as_ref()
                     .is_none_or(|c| c.admits(note.created_at, &note.id));
         }
+        // Imported lineage may name a successor without an archive timestamp.
+        if self.state.is_active()
+            && (self.choices_only || self.choice_key.is_some())
+            && note.superseded_by.is_some()
+        {
+            return false;
+        }
         self.state.admits_archived(note.archived_at.is_some())
     }
 

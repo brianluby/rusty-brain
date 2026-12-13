@@ -158,6 +158,18 @@ pub fn render_as_of_list(notes: &[MemoryNote], page: &rb_types::AsOfPage, json: 
     out
 }
 
+fn origin_label(n: &MemoryNote) -> &'static str {
+    if n.legacy_unknown {
+        " [quarantined] [legacy unknown origin]"
+    } else if n.is_quarantined() {
+        " [quarantined]"
+    } else if n.origin_channel.is_none() && n.origin_source.is_none() {
+        " [unverified origin]"
+    } else {
+        ""
+    }
+}
+
 /// Render a list of notes (used by `list` and `graph`).
 pub fn render_notes(notes: &[MemoryNote], json: bool) -> String {
     if json {
@@ -178,24 +190,13 @@ pub fn render_notes(notes: &[MemoryNote], json: bool) -> String {
         };
         // Surface the contested flag (Feature C) inline for the human reader.
         let contested = if n.contested { " [contested]" } else { "" };
-        // Vikunja #69: quarantined rows stay listed but visibly demoted —
-        // quarantine is never silent deletion.
-        let quarantined = if n.legacy_unknown {
-            " [quarantined] [legacy unknown origin]"
-        } else if n.is_quarantined() {
-            " [quarantined]"
-        } else if n.origin_channel.is_none() && n.origin_source.is_none() {
-            " [unverified origin]"
-        } else {
-            ""
-        };
         out.push_str(&format!(
             "{} (imp {}, {}){}{}{} {}{}\n",
             n.id,
             n.importance,
             n.memory_type.as_str(),
             contested,
-            quarantined,
+            origin_label(n),
             choice_label(n),
             summary,
             anchors_suffix(n)
@@ -209,11 +210,36 @@ pub fn render_choice_conflicts(
     global: &[MemoryNote],
     json: bool,
 ) -> anyhow::Result<String> {
+    // Full notes may carry outgoing edges into other projects. Only expose holder fields.
+    #[derive(serde::Serialize)]
+    struct Holder<'a> {
+        id: &'a rb_types::MemoryId,
+        content: &'a str,
+        choice_key: &'a str,
+        namespace: &'a rb_types::Namespace,
+        origin_channel: Option<rb_types::WriteChannel>,
+        legacy_unknown: bool,
+        quarantined: bool,
+        #[serde(skip)]
+        label: &'static str,
+    }
+    fn holder<'a>(note: &'a MemoryNote, choice_key: &'a str) -> Holder<'a> {
+        Holder {
+            id: &note.id,
+            content: &note.content,
+            choice_key,
+            namespace: &note.namespace,
+            origin_channel: note.origin_channel,
+            legacy_unknown: note.legacy_unknown,
+            quarantined: note.is_quarantined(),
+            label: origin_label(note),
+        }
+    }
     #[derive(serde::Serialize)]
     struct Conflict<'a> {
         choice_key: &'a str,
-        project: &'a MemoryNote,
-        global: &'a MemoryNote,
+        project: Holder<'a>,
+        global: Holder<'a>,
     }
     let by_key: std::collections::HashMap<_, _> = global
         .iter()
@@ -224,10 +250,10 @@ pub fn render_choice_conflicts(
         .filter_map(|project| {
             let choice_key = project.choice_key.as_deref()?;
             let global = *by_key.get(choice_key)?;
-            (project.content != global.content).then_some(Conflict {
+            (project.content != global.content).then(|| Conflict {
                 choice_key,
-                project,
-                global,
+                project: holder(project, choice_key),
+                global: holder(global, choice_key),
             })
         })
         .collect();
@@ -240,8 +266,14 @@ pub fn render_choice_conflicts(
     let mut out = String::new();
     for c in conflicts {
         out.push_str(&format!(
-            "{}\n  project {}: {}\n  global  {}: {}\n",
-            c.choice_key, c.project.id, c.project.content, c.global.id, c.global.content
+            "{}\n  project {}{}: {}\n  global  {}{}: {}\n",
+            c.choice_key,
+            c.project.id,
+            c.project.label,
+            c.project.content,
+            c.global.id,
+            c.global.label,
+            c.global.content
         ));
     }
     Ok(out.trim_end().to_string())
@@ -260,16 +292,6 @@ pub fn render_get(memory: &Option<MemoryNote>, json: bool) -> String {
             // Surface the contested flag (Feature C) on the get read path too, so
             // every human surface (recall/list/context/get) marks a contradicted note.
             let contested = if n.contested { " [contested]" } else { "" };
-            // Vikunja #69: quarantine is visible on every human surface.
-            let quarantined = if n.legacy_unknown {
-                " [quarantined] [legacy unknown origin]"
-            } else if n.is_quarantined() {
-                " [quarantined]"
-            } else if n.origin_channel.is_none() && n.origin_source.is_none() {
-                " [unverified origin]"
-            } else {
-                ""
-            };
             let anchors = if n.anchors.is_empty() {
                 String::new()
             } else {
@@ -279,7 +301,7 @@ pub fn render_get(memory: &Option<MemoryNote>, json: bool) -> String {
                 "{}{}{}{}\nnamespace: {}\ntype: {}\nimportance: {}{}\n\n{}",
                 n.id,
                 contested,
-                quarantined,
+                origin_label(n),
                 choice_label(n),
                 n.namespace.as_db_string(),
                 n.memory_type.as_str(),
@@ -566,7 +588,7 @@ pub fn render_context(context: &rb_types::ProjectContext, json: bool) -> String 
             "{}".to_string()
         });
     }
-    rb_tokens::context::render_project_context(context, false).unwrap_or_default()
+    rb_tokens::context::render_cli_context(context).unwrap_or_default()
 }
 
 /// Threshold below which the feedback ratio gets a low-N caveat instead of
@@ -1433,6 +1455,33 @@ mod tests {
         .is_empty());
     }
 
+    #[test]
+    fn cli_context_budgets_whole_choice_labels_without_changing_shared_previews() {
+        let context = rb_types::ProjectContext {
+            stable: (0..10)
+                .map(|i| {
+                    let mut memory = note("Use one writer", 9);
+                    memory.choice_key = Some(format!("{}-{i}", "a1".repeat(31)));
+                    rb_types::ContextEntry::from_memory(memory, false, None)
+                })
+                .collect(),
+            snapshot: None,
+            repo_state: None,
+        };
+        let human = render_context(&context, false);
+        let shared = rb_tokens::context::render_project_context(&context, false).unwrap();
+        assert!(human.contains(&context.stable[0].id.to_string()));
+        assert!(rb_tokens::count_tokens(&human) <= rb_tokens::INJECTION_BUDGET);
+        for entry in &context.stable {
+            let key = entry.choice_key.as_deref().unwrap();
+            assert_eq!(
+                human.contains(&format!("[choice: {key}]")),
+                human.contains(&entry.id.to_string())
+            );
+            assert!(!shared.contains(key));
+        }
+    }
+
     fn note(content: &str, importance: u8) -> MemoryNote {
         MemoryNote::new(
             Namespace::Project("p".into()),
@@ -1537,6 +1586,37 @@ mod tests {
         n.contested = true;
         let out = render_notes(std::slice::from_ref(&n), false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
+    }
+
+    #[test]
+    fn choice_conflicts_mark_each_quarantined_holder() {
+        let mut project = note("Use HTTP", 5);
+        project.choice_key = Some("transport".into());
+        project.origin_channel = Some(rb_types::WriteChannel::Http);
+        let mut global = note("Use HTTPS", 5);
+        global.namespace = Namespace::Global;
+        global.choice_key = project.choice_key.clone();
+        global.legacy_unknown = true;
+        let render = |json| {
+            render_choice_conflicts(
+                std::slice::from_ref(&project),
+                std::slice::from_ref(&global),
+                json,
+            )
+            .unwrap()
+        };
+        let human = render(false);
+        assert!(human.contains(&format!("{} [quarantined]: Use HTTP", project.id)));
+        assert!(human.contains(&format!(
+            "{} [quarantined] [legacy unknown origin]: Use HTTPS",
+            global.id
+        )));
+        let rows: serde_json::Value = serde_json::from_str(&render(true)).unwrap();
+        assert_eq!(rows[0]["project"]["origin_channel"], "Http");
+        assert_eq!(rows[0]["global"]["legacy_unknown"], true);
+        for side in ["project", "global"] {
+            assert_eq!(rows[0][side]["quarantined"], true);
+        }
     }
 
     #[test]

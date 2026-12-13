@@ -197,16 +197,24 @@ impl SqliteStore {
             .min(VEC0_KNN_MAX);
 
         let ns_str = ns.as_db_string();
+        // Review must exclude keyed neighbors before top-k. As in vector_search_eligible,
+        // vec0's TEXT-PK IN set must contain only IDs that have vectors.
+        let sql = if for_merge {
+            "SELECT memory_id, distance FROM memory_vectors
+             WHERE embedding MATCH ?1 AND namespace = ?2
+               AND memory_id IN (
+                 SELECT m.memory_id FROM memories m
+                 JOIN memory_vectors v ON v.memory_id = m.memory_id
+                 WHERE m.namespace = ?2 AND m.archived_at IS NULL AND m.choice_key IS NULL)
+             ORDER BY distance LIMIT ?3"
+        } else {
+            "SELECT memory_id, distance FROM memory_vectors
+             WHERE embedding MATCH ?1 AND namespace = ?2
+             ORDER BY distance LIMIT ?3"
+        };
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT memory_id, distance
-                 FROM memory_vectors
-                 WHERE embedding MATCH ?1
-                   AND namespace = ?2
-                 ORDER BY distance
-                 LIMIT ?3",
-            )
+            .prepare(sql)
             .map_err(|e| Error::Storage(e.to_string()))?;
 
         let rows = stmt

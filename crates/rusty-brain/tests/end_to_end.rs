@@ -2101,10 +2101,39 @@ fn choices_crosses_both_the_list_and_frame_limits() {
 
 #[test]
 fn choices_conflicts_compare_only_this_project_and_global() {
+    use rb_store::Store;
+    use rb_types::{LinkType, MemoryLink, MemoryNote, MemoryType, Namespace};
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime/rb.sock");
     let db = dir.path().join("rb.db");
     let exe = cargo_bin("rusty-brain");
+    // The store permits cross-project edges, even though CLI link creation does not.
+    let (project, global, foreign) = {
+        let store = rb_store::SqliteStore::open(&db, 512).unwrap();
+        let holder = |ns, content: &str| {
+            let mut n = MemoryNote::new(ns, content.into(), MemoryType::Insight, 7);
+            n.choice_key = Some("id-format".into());
+            n.embedding_model = "deterministic".into();
+            store.insert_memory(&n, None).unwrap();
+            n.id
+        };
+        let foreign = holder(Namespace::Project("other".into()), "private answer");
+        let project = holder(Namespace::Project("app".into()), "Use UUIDv7");
+        let global = holder(Namespace::Global, "Use ULID");
+        for source in [&project, &global] {
+            store
+                .add_link(&MemoryLink {
+                    source_id: source.clone(),
+                    target_id: foreign.clone(),
+                    link_type: LinkType::References,
+                    strength: 1.0,
+                    reason: "private edge reason".into(),
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+        }
+        (project, global, foreign)
+    };
     let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
     assert!(wait_for_socket(&socket, Duration::from_secs(10)));
     let run = |project: &str, args: &[&str]| {
@@ -2122,9 +2151,6 @@ fn choices_conflicts_compare_only_this_project_and_global() {
         String::from_utf8(out.stdout).unwrap()
     };
     for (project, key, content) in [
-        ("", "id-format", "Use ULID"),
-        ("app", "id-format", "Use UUIDv7"),
-        ("other", "id-format", "private answer"),
         ("global", "id-format", "not global"),
         ("", "agreement", "Use Rust"),
         ("app", "agreement", "Use Rust"),
@@ -2135,9 +2161,17 @@ fn choices_conflicts_compare_only_this_project_and_global() {
     }
     let raw = run("app", &["choices", "--conflicts", "--json"]);
     assert!(!raw.contains("private answer"));
+    assert!(!raw.contains(&foreign.to_string()));
+    assert!(!raw.contains("private edge reason"));
     let rows: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["choice_key"], "id-format");
+    for (side, id) in [("project", project), ("global", global)] {
+        assert_eq!(rows[0][side]["id"], id.to_string());
+        assert_eq!(rows[0][side]["choice_key"], "id-format");
+        assert!(rows[0][side].get("links").is_none());
+    }
+    assert_eq!(rows[0]["project"]["namespace"]["Project"], "app");
     assert_eq!(rows[0]["project"]["content"], "Use UUIDv7");
     assert_eq!(rows[0]["global"]["namespace"], "Global");
     assert_eq!(rows[0]["global"]["content"], "Use ULID");

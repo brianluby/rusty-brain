@@ -103,6 +103,8 @@ fn exact_key_and_choices_only_filter_before_list_context_fts_and_knn_limits() {
     let mut retired = note(Some("http-client"));
     retired.superseded_by = Some(picked.id.clone());
     s.insert_memory(&retired, None).unwrap();
+    let retired = stored(&s, &retired);
+    assert!(RecallFilter::default().matches(&retired));
     for key in [None, Some("http-client.v2")] {
         let mut closer = note(key);
         closer.content = "zebra zebra zebra".into();
@@ -117,8 +119,19 @@ fn exact_key_and_choices_only_filter_before_list_context_fts_and_knn_limits() {
             filter.recall_eligible = recall;
             let listed = s.list_filtered(&ns, &filter, 1).unwrap();
             assert_eq!(listed, [stored(&s, &picked)]);
+            assert!(filter.matches(&listed[0]));
+            assert!(!filter.matches(&retired));
         }
         filter.recall_eligible = false;
+        let historical = RecallFilter {
+            as_of: Some(retired.created_at),
+            ..filter.clone()
+        };
+        assert!(historical.matches(&retired));
+        assert!(s
+            .list_filtered(&ns, &historical, 10)
+            .unwrap()
+            .contains(&retired));
         assert_eq!(
             s.keyword_search_filtered(&ns, "zebra", 1, &filter).unwrap(),
             [picked.id.clone()]
@@ -324,6 +337,41 @@ fn planned_duplicate_rechecks_loser_key_without_reversing_the_plan() {
         .unwrap();
     assert_eq!(receipt.survivor, survivor.id);
     assert_eq!(receipt.archived, sibling.id);
+}
+
+#[test]
+fn review_prefilters_keyed_neighbors_before_knn_top_k() {
+    let s = SqliteStore::open_in_memory(2).unwrap();
+    let a = note(None);
+    let b = note(None);
+    s.insert_memory(&a, Some(&[1.0, 0.1])).unwrap();
+    s.insert_memory(&b, Some(&[1.0, -0.1])).unwrap();
+    s.insert_memory(&note(None), None).unwrap();
+    // Fill the entire oversampled window with keyed neighbors closer to both anchors.
+    for i in 0..90 {
+        s.insert_memory(&note(Some(&format!("choice-{i}"))), Some(&[1.0, 0.0]))
+            .unwrap();
+    }
+    let ordinary = s.near_duplicates(&a.namespace, &a.id, 0.95, 1).unwrap();
+    assert!(s
+        .get_memory(&ordinary[0].0)
+        .unwrap()
+        .unwrap()
+        .choice_key
+        .is_some());
+    let params = ReviewQueueParams {
+        threshold: 0.95,
+        limit: 10,
+        since: None,
+        evidence_items: false,
+    };
+    let plan = s
+        .review_queue(&a.namespace, &params, chrono::Utc::now())
+        .unwrap();
+    assert_eq!(plan.totals.near_duplicates, 1);
+    for id in [a.id, b.id] {
+        assert!(plan.items[0].members.iter().any(|m| m.id == id));
+    }
 }
 
 #[test]
