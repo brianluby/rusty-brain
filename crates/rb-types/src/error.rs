@@ -27,6 +27,8 @@ pub enum Error {
     Enrichment(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("choice key conflict: {key} is already held by {holder}")]
+    ChoiceKeyConflict { key: String, holder: MemoryId },
     /// A planned mutation raced a concurrent change: the rows it targeted
     /// were already resolved (archived/superseded) or the planned
     /// relationship no longer holds at write time. Producers: review

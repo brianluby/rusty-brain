@@ -17,6 +17,9 @@ pub struct MemoryNote {
     pub summary: String,
     pub keywords: Vec<String>,
     pub tags: Vec<String>,
+    /// The normalized choice this memory settles, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_key: Option<String>,
     /// Explicit human decision to protect this memory from unattended
     /// maintenance. It is independent of provenance, trust, and importance.
     #[serde(default)]
@@ -119,6 +122,7 @@ impl MemoryNote {
             summary: String::new(),
             keywords: Vec::new(),
             tags: Vec::new(),
+            choice_key: None,
             human_curated: false,
             context: String::new(),
             memory_type,

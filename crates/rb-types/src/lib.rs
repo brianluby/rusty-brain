@@ -79,7 +79,7 @@ pub use review::{
 pub use staleness::{evaluate_staleness, staleness_reason, RepoSnapshot, StaleReason};
 pub use stats::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};
 pub use trust_class::{derive_trust_class, CaptureEvidence, TrustClass};
-pub use validate::{validate_confidence, validate_importance};
+pub use validate::{normalize_choice_key, validate_confidence, validate_importance};
 
 pub use write_gate::{
     validate_write, WriteChannel, WriteGateConfig, WriteGatePolicy, WriteRejection,
