@@ -4357,6 +4357,111 @@ async fn request_id_replayed_supersede_archives_the_target_once() {
     daemon.stop().await;
 }
 
+fn ranged_anchors(count: usize) -> Vec<rb_types::MemoryAnchor> {
+    (0..count)
+        .map(|i| {
+            let mut anchor =
+                rb_types::MemoryAnchor::parse_file_spec(&format!("src/{i}.rs:1-9")).unwrap();
+            anchor.file_hash = Some("a".repeat(64));
+            anchor.range_hash = Some("b".repeat(64));
+            anchor
+        })
+        .collect()
+}
+
+async fn hashed_anchor_fixture(
+    daemon: &RunningDaemon,
+    anchors: Vec<rb_types::MemoryAnchor>,
+) -> (Client, rb_types::MemoryNote) {
+    use rb_store::{SqliteStore, Store};
+    let ns = Namespace::Project("anchor-pages".into());
+    let mut note = rb_types::MemoryNote::new(ns.clone(), "anchored".into(), MemoryType::Insight, 5);
+    note.anchors = anchors;
+    // Seed directly: the work list can exceed the size of a Remember request.
+    SqliteStore::open(&daemon._dir.path().join("memory.db"), DIM)
+        .unwrap()
+        .insert_memory(&note, None)
+        .unwrap();
+    (Client::connect(&daemon.socket, ns).await.unwrap(), note)
+}
+
+#[tokio::test]
+async fn hashed_anchor_pages_fit_the_wire_and_preserve_order_without_gaps() {
+    let daemon = RunningDaemon::start(2).await;
+    let (mut client, note) = hashed_anchor_fixture(&daemon, ranged_anchors(5000)).await;
+    let mut listed = Vec::new();
+    let mut pages = 0;
+    loop {
+        let response = client
+            .request(rb_proto::Request::HashedAnchors {
+                limit: 5000,
+                offset: listed.len(),
+                memory_ids: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(serde_json::to_vec(&response).unwrap().len() <= rb_proto::MAX_FRAME_BYTES);
+        let rb_proto::Response::HashedAnchors { anchors } = response else {
+            panic!("expected a hashed anchor page");
+        };
+        if anchors.is_empty() {
+            break;
+        }
+        pages += 1;
+        listed.extend(anchors);
+        assert!(listed.len() <= note.anchors.len());
+    }
+    assert!(pages > 1);
+    assert_eq!(listed.len(), note.anchors.len());
+    for (actual, expected) in listed.iter().zip(note.anchors) {
+        assert_eq!(actual.memory_id, note.id);
+        assert_eq!(actual.anchor, expected);
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hashed_anchor_filtered_lookup_rejects_byte_overflow() {
+    let daemon = RunningDaemon::start(2).await;
+    let (mut client, note) = hashed_anchor_fixture(&daemon, ranged_anchors(5000)).await;
+    assert!(matches!(
+        client.hashed_anchors_for(5000, vec![note.id]).await,
+        Err(Error::InvalidArgument(message)) if message.contains("1 MiB")
+    ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hashed_anchor_filtered_lookup_requires_complete_results() {
+    let daemon = RunningDaemon::start(2).await;
+    let (mut client, note) = hashed_anchor_fixture(&daemon, ranged_anchors(2)).await;
+    assert!(matches!(
+        client.hashed_anchors_for(1, vec![note.id.clone()]).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let ids = (0..501).map(|_| rb_types::MemoryId::new()).collect();
+    assert!(matches!(
+        client.hashed_anchors_for(2, ids).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let exact = client.hashed_anchors_for(2, vec![note.id]).await.unwrap();
+    assert_eq!(exact.len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn hashed_anchor_too_large_for_one_page_is_an_explicit_error() {
+    let daemon = RunningDaemon::start(2).await;
+    let mut anchors = ranged_anchors(1);
+    anchors[0].value = "x".repeat(rb_proto::MAX_FRAME_BYTES);
+    let (mut client, _) = hashed_anchor_fixture(&daemon, anchors).await;
+    assert!(matches!(
+        client.hashed_anchors(5000, 0).await,
+        Err(Error::InvalidArgument(message)) if message.contains("1 MiB")
+    ));
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
     use rb_types::{AnchorKind, AnchorObservation, AnchorStatus, MemoryAnchor, ObservedRepoState};

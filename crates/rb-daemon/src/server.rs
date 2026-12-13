@@ -30,8 +30,7 @@ use crate::{SharedEmbedder, StoreHandle};
 
 /// Maximum number of results returned per Recall or List request.
 const MAX_LIMIT: usize = 1000;
-/// Most hashed anchors handed to one verification pass. A pass is
-/// time-limited client-side, so this only bounds the reply frame.
+/// Most hashed anchors per page, before applying the wire byte limit.
 const MAX_HASHED_ANCHORS: usize = 5000;
 /// Maximum graph traversal depth per Graph request.
 const MAX_DEPTH: u8 = 8;
@@ -1982,6 +1981,37 @@ fn history_frame_fits(response: &Response) -> Result<bool> {
     }
 }
 
+fn bounded_hashed_anchor_response(
+    anchors: Vec<rb_types::HashedAnchor>,
+    limit: usize,
+    filtered: bool,
+) -> Result<Response> {
+    if anchors.len() > limit {
+        return Err(Error::InvalidArgument(format!(
+            "filtered hashed anchor lookup exceeds the limit of {limit} anchors"
+        )));
+    }
+    let mut response = Response::HashedAnchors { anchors };
+    while !history_frame_fits(&response)? {
+        if filtered {
+            return Err(Error::InvalidArgument(
+                "filtered hashed anchor lookup exceeds the 1 MiB wire limit".into(),
+            ));
+        }
+        let Response::HashedAnchors { anchors } = &mut response else {
+            unreachable!("constructed as HashedAnchors above");
+        };
+        if anchors.len() <= 1 {
+            return Err(Error::InvalidArgument(
+                "a single hashed anchor exceeds the 1 MiB wire limit".into(),
+            ));
+        }
+        // Only unfiltered clients page by the count actually returned.
+        anchors.truncate(anchors.len() / 2);
+    }
+    Ok(response)
+}
+
 fn bounded_history_response(history: rb_types::MemoryHistory) -> Result<Response> {
     let mut response = Response::History { history };
     if history_frame_fits(&response)? {
@@ -2229,18 +2259,15 @@ where
             offset,
             memory_ids,
         } => {
-            match job_store
-                .hashed_anchors(
-                    namespace.clone(),
-                    limit.min(MAX_HASHED_ANCHORS),
-                    offset,
-                    memory_ids,
-                )
+            let limit = limit.min(MAX_HASHED_ANCHORS);
+            let filtered = !memory_ids.is_empty();
+            // Probe one extra row: filtered callers need a complete answer or an error.
+            let fetch = limit + usize::from(filtered);
+            job_store
+                .hashed_anchors(namespace.clone(), fetch, offset, memory_ids)
                 .await
-            {
-                Ok(anchors) => Response::HashedAnchors { anchors },
-                Err(error) => error_to_response(error),
-            }
+                .and_then(|anchors| bounded_hashed_anchor_response(anchors, limit, filtered))
+                .unwrap_or_else(error_to_response)
         }
         Request::ReportAnchorObservations {
             observations,
