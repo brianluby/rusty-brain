@@ -161,6 +161,7 @@ fn fresh_db_exercises_every_query_path() {
         context: Some("ctx".to_string()),
         confidence: Some(0.8),
         human_curated: None,
+        choice_key: None,
     };
     store.update_memory(&a.id, &updates).unwrap();
     let after = store.get_memory(&a.id).unwrap().unwrap();

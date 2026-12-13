@@ -36,6 +36,7 @@ pub fn parse_namespace_arg(s: &str) -> rb_types::Result<rb_types::Namespace> {
 // `RecallFilter` itself.
 #[allow(clippy::too_many_arguments)]
 fn build_recall_filter(
+    choice_key: Option<String>,
     memory_type: Option<rb_types::MemoryType>,
     tags: Vec<String>,
     min_importance: Option<u8>,
@@ -50,6 +51,9 @@ fn build_recall_filter(
     anchors: Vec<rb_types::AnchorFilter>,
 ) -> rb_types::RecallFilter {
     rb_types::RecallFilter {
+        choice_key,
+        choices_only: false,
+        choices_after: None,
         trust_classes: Vec::new(),
         types: memory_type.into_iter().collect(),
         tags,
@@ -183,6 +187,16 @@ async fn run_client(
     retention: Option<rb_types::RetentionPolicy>,
     startup_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
+    if matches!(
+        command,
+        Command::Choices {
+            conflicts: true,
+            ..
+        }
+    ) && !matches!(namespace, rb_types::Namespace::Project(_))
+    {
+        anyhow::bail!("choices --conflicts requires a project namespace");
+    }
     let self_exe = std::env::current_exe().context("locating own executable")?;
     let ns_str = namespace.as_db_string();
     let mut client = client::connect_or_start(
@@ -394,6 +408,7 @@ async fn run_client(
             context,
             tags,
             supersedes,
+            choice_key,
             request_id,
             curated,
             file,
@@ -477,6 +492,9 @@ async fn run_client(
                     // attribution); `Some(Some(by))` names who.
                     evidence_confirmed.map(|by| rb_types::CaptureEvidence::HumanConfirmed { by })
                 };
+                if let Some(key) = choice_key {
+                    client.set_next_choice_key(key)?;
+                }
                 if let Some(request_id) = request_id {
                     client
                         .set_next_request_id(request_id)
@@ -513,6 +531,7 @@ async fn run_client(
         Command::Recall {
             query,
             limit,
+            choice_key,
             memory_type,
             tags,
             min_importance,
@@ -529,6 +548,7 @@ async fn run_client(
             symbol,
         } => {
             let filter = build_recall_filter(
+                choice_key,
                 memory_type,
                 tags,
                 min_importance,
@@ -571,6 +591,7 @@ async fn run_client(
         }
         Command::List {
             limit,
+            choice_key,
             memory_type,
             tags,
             min_importance,
@@ -589,6 +610,7 @@ async fn run_client(
             after,
         } => {
             let mut filter = build_recall_filter(
+                choice_key,
                 memory_type,
                 tags,
                 min_importance,
@@ -635,6 +657,39 @@ async fn run_client(
                 println!("{}", output::render_notes(&notes, json));
             }
         }
+        Command::Choices {
+            choice_key,
+            history,
+            conflicts,
+        } => {
+            let filter = rb_types::RecallFilter {
+                choices_only: true,
+                choice_key,
+                state: if history {
+                    rb_types::MemoryState::All
+                } else {
+                    rb_types::MemoryState::Active
+                },
+                ..Default::default()
+            };
+            let notes = list_choices(&mut client, filter.clone()).await?;
+            if conflicts {
+                let mut global = rb_proto::Client::connect_with_identity(
+                    socket_path,
+                    rb_types::Namespace::Global,
+                    Some(client::client_identity("cli")),
+                )
+                .await
+                .context("connecting to global for choices")?;
+                let global_notes = list_choices(&mut global, filter).await?;
+                println!(
+                    "{}",
+                    output::render_choice_conflicts(&notes, &global_notes, json)?
+                );
+            } else {
+                println!("{}", output::render_notes(&notes, json));
+            }
+        }
         Command::Graph { id, depth } => {
             let id = parse_id(&id).context("invalid memory id")?;
             let notes = client.graph(id, depth).await.context("graph failed")?;
@@ -647,6 +702,8 @@ async fn run_client(
         }
         Command::Update {
             id,
+            choice_key,
+            clear_choice_key,
             summary,
             importance,
             tags,
@@ -657,6 +714,11 @@ async fn run_client(
         } => {
             let id = parse_id(&id).context("invalid memory id")?;
             let updates = rb_types::MemoryUpdates {
+                choice_key: if clear_choice_key {
+                    Some(None)
+                } else {
+                    choice_key.map(Some)
+                },
                 content: None,
                 summary,
                 importance,
@@ -1089,6 +1151,68 @@ async fn run_client(
         }
     }
     Ok(())
+}
+
+async fn list_choices(
+    client: &mut rb_proto::Client,
+    mut filter: rb_types::RecallFilter,
+) -> anyhow::Result<Vec<rb_types::MemoryNote>> {
+    let history = filter.state == rb_types::MemoryState::All;
+    let mut notes = Vec::new();
+    loop {
+        let page = client
+            .list_filtered(filter.clone(), 1000)
+            .await
+            .context("listing choices")?;
+        // A short page may just mean the response reached the wire byte budget.
+        let Some(last) = page.last() else { break };
+        if filter
+            .choices_after
+            .as_ref()
+            .is_some_and(|id| last.id.as_uuid() <= id.as_uuid())
+        {
+            anyhow::bail!("choice listing did not advance");
+        }
+        filter.choices_after = Some(last.id.clone());
+        notes.extend(page);
+    }
+    if history {
+        order_choice_history(&mut notes);
+    } else {
+        notes.sort_by(|a, b| a.choice_key.cmp(&b.choice_key));
+    }
+    Ok(notes)
+}
+
+fn order_choice_history(notes: &mut [rb_types::MemoryNote]) {
+    // Stored timestamps have second precision. Walk superseded_by links to
+    // break ties by chain order rather than by random UUID.
+    let mut next: std::collections::HashMap<_, _> = notes
+        .iter()
+        .filter_map(|n| Some((n.id.clone(), n.superseded_by.clone()?)))
+        .collect();
+    let mut depth = std::collections::HashMap::new();
+    for note in notes.iter() {
+        let mut id = note.id.clone();
+        let mut chain = Vec::new();
+        while let Some(successor) = next.remove(&id) {
+            chain.push(id);
+            id = successor;
+        }
+        let mut distance = depth.get(&id).copied().unwrap_or(0);
+        for predecessor in chain.into_iter().rev() {
+            distance += 1;
+            depth.insert(predecessor, distance);
+        }
+    }
+    notes.sort_by_cached_key(|n| {
+        (
+            n.choice_key.clone(),
+            n.created_at,
+            n.archived_at.is_none(),
+            std::cmp::Reverse(depth.get(&n.id).copied().unwrap_or(0)),
+        )
+    });
 }
 
 async fn run_import_items(

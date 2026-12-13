@@ -639,6 +639,67 @@ mod tests {
     }
 
     #[test]
+    fn choice_keys_migrate_a_populated_v18_database_without_assigning_keys() {
+        let c = conn();
+        run_migrations_up_to(&c, 18).unwrap();
+        c.execute_batch(
+            "INSERT INTO memories (
+                 memory_id, namespace, created_at, updated_at, content, summary,
+                 keywords, tags, memory_type, importance, confidence, embedding_model
+             ) VALUES
+                 ('a', 'global', 1, 1, 'first', '', '[]', '[]', 'insight', 5, 1.0, ''),
+                 ('b', 'global', 2, 2, 'second', '', '[]', '[]', 'insight', 5, 1.0, '');",
+        )
+        .unwrap();
+
+        run_migrations(&c).unwrap();
+
+        let rows: Vec<(String, Option<String>)> = c
+            .prepare("SELECT content, choice_key FROM memories ORDER BY memory_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [("first".into(), None), ("second".into(), None)]);
+    }
+
+    #[test]
+    fn choice_keys_are_unique_only_for_active_memories_in_the_same_namespace() {
+        let c = conn();
+        run_migrations(&c).unwrap();
+        let insert = |id: &str, namespace: &str| {
+            c.execute(
+                "INSERT INTO memories (
+                     memory_id, namespace, created_at, updated_at, content, summary,
+                     keywords, tags, memory_type, importance, confidence, embedding_model, choice_key
+                 ) VALUES (?1, ?2, 1, 1, 'fact', '', '[]', '[]', 'insight', 5, 1.0, '', 'id-format')",
+                [id, namespace],
+            )
+        };
+        insert("original", "global").unwrap();
+        insert("project", "project:example").unwrap();
+        let err = insert("next", "global").unwrap_err();
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+        );
+
+        c.execute(
+            "UPDATE memories SET archived_at = 2 WHERE memory_id = 'original'",
+            [],
+        )
+        .unwrap();
+        insert("next", "global").unwrap();
+        c.execute(
+            "UPDATE memories SET archived_at = NULL, superseded_by = 'next'
+             WHERE memory_id = 'original'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn target_link_index_migrates_a_populated_prior_schema() {
         let c = conn();
         run_migrations_up_to(&c, 10).unwrap();

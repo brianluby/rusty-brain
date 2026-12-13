@@ -254,6 +254,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             let memory_type = parse_type(args, "type")?.unwrap_or(MemoryType::Insight);
             let importance = opt_importance(args, "importance")?.unwrap_or(5);
             Ok(Request::Remember {
+                choice_key: None,
                 request_id: None,
                 legacy_unknown: None,
                 content,
@@ -323,6 +324,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             let updates = MemoryUpdates {
                 content: opt_string(args, "content")?,
                 summary: opt_string(args, "summary")?,
+                choice_key: None,
                 importance: opt_importance(args, "importance")?,
                 tags,
                 context: opt_string(args, "context")?,

@@ -1456,6 +1456,7 @@ async fn run_mixed_operation(
                 http_addr,
                 "/remember",
                 Request::Remember {
+                    choice_key: None,
                     request_id: None,
                     legacy_unknown: None,
                     content: format!("mixed HTTP write {index}"),
@@ -2067,6 +2068,7 @@ async fn exercise_provider_timeout(shape: &EmbeddingShape) -> anyhow::Result<req
             .await
     });
     let request = Request::Remember {
+        choice_key: None,
         request_id: None,
         legacy_unknown: None,
         content: "provider timeout probe".into(),

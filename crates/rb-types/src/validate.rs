@@ -1,5 +1,21 @@
 use crate::error::{Error, Result};
 
+/// Canonical choice key shared by writes and filters. ASCII case folding and
+/// replacing each space or underscore with a hyphen preserve the trimmed length.
+pub fn normalize_choice_key(raw: &str) -> Result<String> {
+    let key = raw.trim();
+    if !(1..=64).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.' | b'/'))
+    {
+        return Err(Error::InvalidArgument(
+            "choice_key must normalize to 1..=64 characters from a-z, 0-9, -, . and /".into(),
+        ));
+    }
+    Ok(key.to_ascii_lowercase().replace([' ', '_'], "-"))
+}
+
 /// The single source of truth for the valid importance range (inclusive 1..=10),
 /// matching the `importance INTEGER CHECK (importance BETWEEN 1 AND 10)` schema
 /// constraint. Returns [`Error::InvalidArgument`] on a value outside the range so

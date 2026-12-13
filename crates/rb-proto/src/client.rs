@@ -41,6 +41,7 @@ pub struct Client<S = UnixStream> {
     /// Request id for the NEXT remember only (see
     /// [`Client::set_next_request_id`]).
     next_request_id: Option<String>,
+    next_choice_key: Option<String>,
     /// Whether the most recent remember was answered as a replay.
     last_remember_replayed: bool,
     /// Whether the daemon advertised [`crate::CAP_AS_OF`]: it honors
@@ -147,6 +148,7 @@ where
                 .iter()
                 .any(|c| c == crate::CAP_LEGACY_QUARANTINE),
             next_request_id: None,
+            next_choice_key: None,
             last_remember_replayed: false,
             supports_as_of: ack.capabilities.iter().any(|c| c == crate::CAP_AS_OF),
         })
@@ -247,6 +249,12 @@ where
     pub fn set_next_request_id(&mut self, request_id: String) -> Result<()> {
         rb_types::validate_request_id(&request_id)?;
         self.next_request_id = Some(request_id);
+        Ok(())
+    }
+
+    /// Validate and normalize the choice key for the next `remember*` call only.
+    pub fn set_next_choice_key(&mut self, key: String) -> Result<()> {
+        self.next_choice_key = Some(rb_types::normalize_choice_key(&key)?);
         Ok(())
     }
 
@@ -467,7 +475,7 @@ where
         related_files: Vec<String>,
         confidence: Option<f32>,
     ) -> Result<MemoryId> {
-        self.remember_inner(
+        self.remember_anchored_with_intent(
             content,
             context,
             memory_type,
@@ -526,6 +534,43 @@ where
         .await
     }
 
+    /// Store a new memory that ATOMICALLY supersedes `supersedes` daemon-side
+    /// (W3.1 update-as-supersede): the replacement is written, then the prior
+    /// memory is archived and stamped `superseded_by` through the existing
+    /// atomic supersede. Returns the NEW memory's id. Same `confidence`
+    /// semantics as [`Client::remember`]. See [`Request::Remember::supersedes`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remember_superseding(
+        &mut self,
+        content: String,
+        context: Option<String>,
+        memory_type: MemoryType,
+        importance: u8,
+        keywords: Vec<String>,
+        tags: Vec<String>,
+        related_files: Vec<String>,
+        confidence: Option<f32>,
+        supersedes: MemoryId,
+    ) -> Result<MemoryId> {
+        self.remember_anchored_with_intent(
+            content,
+            context,
+            memory_type,
+            importance,
+            keywords,
+            tags,
+            related_files,
+            confidence,
+            Vec::new(),
+            Some(supersedes),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+    }
+
     /// Remember with deliberate curation and supersede intent. The daemon
     /// capability is checked before either intent is sent.
     #[allow(clippy::too_many_arguments)]
@@ -546,6 +591,10 @@ where
         allow_curated_supersede: bool,
         legacy_unknown: bool,
     ) -> Result<MemoryId> {
+        // Consume both before validation so neither leaks onto a later write.
+        let request_id = self.next_request_id.take();
+        let choice_key = self.next_choice_key.take();
+        self.last_remember_replayed = false;
         if allow_curated_supersede && supersedes.is_none() {
             return Err(Error::InvalidArgument(
                 "curated supersede intent requires a superseded memory id".to_string(),
@@ -555,84 +604,6 @@ where
         for anchor in &anchors {
             anchor.validate()?;
         }
-        self.remember_inner(
-            content,
-            context,
-            memory_type,
-            importance,
-            keywords,
-            tags,
-            related_files,
-            confidence,
-            anchors,
-            supersedes,
-            evidence,
-            human_curated,
-            allow_curated_supersede,
-            legacy_unknown,
-        )
-        .await
-    }
-
-    /// Store a new memory that ATOMICALLY supersedes `supersedes` daemon-side
-    /// (W3.1 update-as-supersede): the replacement is written, then the prior
-    /// memory is archived and stamped `superseded_by` through the existing
-    /// atomic supersede. Returns the NEW memory's id. Same `confidence`
-    /// semantics as [`Client::remember`]. See [`Request::Remember::supersedes`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn remember_superseding(
-        &mut self,
-        content: String,
-        context: Option<String>,
-        memory_type: MemoryType,
-        importance: u8,
-        keywords: Vec<String>,
-        tags: Vec<String>,
-        related_files: Vec<String>,
-        confidence: Option<f32>,
-        supersedes: MemoryId,
-    ) -> Result<MemoryId> {
-        self.remember_inner(
-            content,
-            context,
-            memory_type,
-            importance,
-            keywords,
-            tags,
-            related_files,
-            confidence,
-            Vec::new(),
-            Some(supersedes),
-            None,
-            false,
-            false,
-            false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn remember_inner(
-        &mut self,
-        content: String,
-        context: Option<String>,
-        memory_type: MemoryType,
-        importance: u8,
-        keywords: Vec<String>,
-        tags: Vec<String>,
-        related_files: Vec<String>,
-        confidence: Option<f32>,
-        anchors: Vec<rb_types::MemoryAnchor>,
-        supersedes: Option<MemoryId>,
-        evidence: Option<rb_types::CaptureEvidence>,
-        human_curated: bool,
-        allow_curated_supersede: bool,
-        legacy_unknown: bool,
-    ) -> Result<MemoryId> {
-        // Consumed up front so an early rejection cannot leak the id onto a
-        // later, unrelated remember.
-        let request_id = self.next_request_id.take();
-        self.last_remember_replayed = false;
         // Mirrors the engine-side check so a bad EXPLICIT value fails fast and
         // with the same error class the daemon would round-trip back. None
         // carries no prior and is always valid.
@@ -660,6 +631,7 @@ where
                 human_curated: human_curated.then_some(true),
                 allow_curated_supersede: allow_curated_supersede.then_some(true),
                 request_id,
+                choice_key,
             })
             .await?;
         match resp {
@@ -1482,8 +1454,16 @@ mod wrapper_tests {
                     found: content == "old unknown row",
                 },
                 Request::Remember {
-                    content, anchors, ..
+                    content,
+                    anchors,
+                    choice_key,
+                    ..
                 } => {
+                    match content.as_str() {
+                        "choice-probe" => assert_eq!(choice_key.as_deref(), Some("http-client")),
+                        "unkeyed" | "plain body" => assert!(choice_key.is_none()),
+                        _ => {}
+                    }
                     if content == "anchored-probe" {
                         // The anchored-remember test: prove the anchors rode
                         // the frame (a panic here fails the joined task).
@@ -2056,6 +2036,8 @@ mod wrapper_tests {
             "list must fail fast client-side, got {err:?}"
         );
 
+        // Even a local rejection must consume the key before the plain write below.
+        c.set_next_choice_key("other".into()).unwrap();
         let err = c
             .remember_anchored(
                 "anchored body".into(),
@@ -2492,6 +2474,36 @@ mod wrapper_tests {
         assert_eq!(history.depth, 100, "None uses the daemon safety cap");
 
         drop(c);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn choice_key_is_normalized_and_consumed_by_one_remember_attempt() {
+        let (_dir, path) = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(serve(listener, MemoryId::new()));
+        let mut client = connect(&path).await;
+        assert!(matches!(
+            client.set_next_choice_key("x".repeat(90)),
+            Err(Error::InvalidArgument(_))
+        ));
+        client.set_next_choice_key(" HTTP_Client ".into()).unwrap();
+        for content in ["choice-probe", "unkeyed"] {
+            client
+                .remember(
+                    content.into(),
+                    None,
+                    MemoryType::Insight,
+                    5,
+                    vec![],
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        drop(client);
         server.await.unwrap();
     }
 

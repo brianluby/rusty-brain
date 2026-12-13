@@ -10,7 +10,7 @@
 //! - Export is deterministic for a given corpus (sorted by id) so it is
 //!   `git diff`-friendly.
 //! - Restore flows through the existing `import::store_items` path so it
-//!   reuses redaction + recall-probe dedup (idempotent re-restore).
+//!   reuses redaction and unkeyed dedup. Key collisions reject only that item.
 //! - Vectors are never exported (re-derivable from content); the daemon
 //!   re-embeds on restore via the normal `remember` write path.
 
@@ -152,6 +152,9 @@ fn format_markdown(memories: &[MemoryNote]) -> String {
         out.push_str(&format!("- **Type:** {}\n", m.memory_type.as_str()));
         out.push_str(&format!("- **Importance:** {}\n", m.importance));
         out.push_str(&format!("- **Confidence:** {:.2}\n", m.confidence));
+        if let Some(key) = &m.choice_key {
+            out.push_str(&format!("- **Choice key:** {key}\n"));
+        }
         if !m.tags.is_empty() {
             out.push_str(&format!("- **Tags:** {}\n", m.tags.join(", ")));
         }
@@ -188,14 +191,14 @@ fn format_markdown(memories: &[MemoryNote]) -> String {
 
 fn format_csv(memories: &[MemoryNote]) -> String {
     let mut out = String::from(
-        "id,type,importance,confidence,tags,summary,context,created,updated,contested,legacy_unknown\n",
+        "id,type,importance,confidence,tags,summary,context,created,updated,contested,legacy_unknown,choice_key\n",
     );
     for m in memories {
         let tags = csv_escape(&m.tags.join(";"));
         let summary = csv_escape(&m.summary);
         let context = csv_escape(&m.context);
         out.push_str(&format!(
-            "{},{},{},{:.2},{},{},{},{},{},{},{}\n",
+            "{},{},{},{:.2},{},{},{},{},{},{},{},{}\n",
             m.id,
             m.memory_type.as_str(),
             m.importance,
@@ -207,6 +210,7 @@ fn format_csv(memories: &[MemoryNote]) -> String {
             m.updated_at,
             m.contested,
             m.legacy_unknown,
+            csv_escape(m.choice_key.as_deref().unwrap_or_default()),
         ));
     }
     out.trim_end().to_string()
@@ -354,6 +358,7 @@ pub fn parse_restore(text: &str) -> anyhow::Result<Vec<ImportItem>> {
             continue;
         }
         items.push(ImportItem {
+            choice_key: m.choice_key,
             legacy_unknown: m.legacy_unknown,
             summary: m.summary,
             content: m.content,
@@ -398,6 +403,7 @@ mod tests {
 
     fn sample_note(summary: &str, content: &str, mt: MemoryType, imp: u8) -> MemoryNote {
         MemoryNote {
+            choice_key: None,
             legacy_unknown: false,
             id: MemoryId::new(),
             namespace: Namespace::Project("test".into()),
@@ -459,6 +465,7 @@ mod tests {
             ),
         ];
         notes[1].human_curated = true;
+        notes[1].choice_key = Some("db.engine".into());
         let json = format_json(&notes, "project:test").unwrap();
         let items = parse_restore(&json).unwrap();
         assert_eq!(items.len(), 2);
@@ -466,6 +473,9 @@ mod tests {
         assert_eq!(items[1].memory_type, MemoryType::ArchitectureDecision);
         assert!(!items[0].human_curated);
         assert!(items[1].human_curated);
+        assert_eq!(items[1].choice_key.as_deref(), Some("db.engine"));
+        assert!(format_markdown(&notes).contains("**Choice key:** db.engine"));
+        assert!(format_csv(&notes).ends_with(",db.engine"));
 
         let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
         legacy["memories"][1]

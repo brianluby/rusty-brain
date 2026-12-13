@@ -3,6 +3,8 @@
 mod anchors;
 #[cfg(test)]
 mod as_of_tests;
+#[cfg(test)]
+mod choice_key_tests;
 mod core;
 mod history;
 mod internal;
@@ -102,7 +104,8 @@ pub trait Store {
     /// assign no FTS-indexed column, so a flush triggers zero FTS writes.
     fn record_access_bumps(&self, bumps: &[AccessBump]) -> Result<()>;
     /// Mark `old` as superseded by `new` AND archive `old`, in one transaction.
-    /// Fails closed (rolls back) if `new` does not exist (FK on `superseded_by`).
+    /// Refuses to retire a choice holder: use an explicit superseding insert
+    /// to transfer its key. Fails closed if `new` does not exist.
     fn supersede(&self, old: &MemoryId, new: &MemoryId) -> Result<()>;
     /// Record one usefulness-feedback event for `id` and nudge its `confidence`
     /// (W3.7): in ONE transaction, append a `memory_feedback` row (kind +
@@ -217,6 +220,7 @@ pub struct ConsolidationCandidate {
     pub importance: u8,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub human_curated: bool,
+    pub choice_key: Option<String>,
 }
 
 pub use anchors::StoredObservation;

@@ -279,13 +279,48 @@ rusty-brain backup
 rusty-brain backup --retention 5 --format json
 rusty-brain backup --list
 
-# restore from a JSON export (idempotent via dedup, re-embeds under current model)
+# restore from a JSON export (deduplicates unkeyed content, re-embeds under current model)
 rusty-brain restore backup-20260702T210230.123456789.json
 echo "$JSON" | rusty-brain restore -
 
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+**Choice keys** require protocol v5. Upgrade the CLI, hooks, and daemon together
+and restart the daemon and any long-running MCP clients. Version 4 peers are
+rejected at the handshake so a key cannot be silently dropped.
+
+Give a decision a name so a namespace can have only one
+active answer. Keys are trimmed, lowercased, and spaces and underscores become
+hyphens. The result must be 1–64 characters from `a-z`, `0-9`, `-`, `.` or `/`.
+
+```bash
+rusty-brain remember "Use reqwest for HTTP" --choice-key "HTTP Client" --json
+rusty-brain choices --json
+rusty-brain list --choice-key http-client --json
+rusty-brain recall "Use reqwest for HTTP" --choice-key http-client --json
+
+# Replace <id> with the active holder's UUID. The replacement inherits its key.
+rusty-brain remember "Use hyper for HTTP" --supersedes <id> --json
+rusty-brain choices --choice-key http-client --history --json
+rusty-brain choices --conflicts
+rusty-brain choices --conflicts --json
+```
+
+`choices` lists active holders. `--history` includes archived holders, oldest
+first for each key. A replacement cannot specify a different normalized key:
+supersede without a key to inherit, then update the key on the new holder
+with `rusty-brain update <id> --choice-key "Test Runner" --json`. To release
+it without archiving the memory, run `rusty-brain update <id> --clear-choice-key --json`.
+JSON exports and backups keep keys.
+Restoring a key that already has an active holder reports `choice_key_conflict`
+with that holder's ID, even for identical content, and continues with the rest.
+
+From a project, `choices --conflicts` shows both answers only for keys held
+in the project and in global with different content. It does not read other
+projects. `--namespace global` names a **project** called `global`, not the
+global namespace; the comparison opens the global connection itself.
 
 **Content-hashed anchors.** A `--file` anchor (and every file anchor the
 session-end hook attaches to a summary) carries the SHA-256 of the file as it

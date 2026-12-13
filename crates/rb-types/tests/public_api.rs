@@ -1,10 +1,45 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rb_types::{
-    Error, LinkType, MemoryId, MemoryLink, MemoryNote, MemoryType, MemoryUpdates, Namespace,
-    Result, SearchQuery, SearchResult,
+    normalize_choice_key, Error, LinkType, MemoryId, MemoryLink, MemoryNote, MemoryType,
+    MemoryUpdates, Namespace, Result, SearchQuery, SearchResult,
 };
 use std::str::FromStr;
+
+#[test]
+fn normalize_choice_key_checks_the_normalized_ascii_key() {
+    assert_eq!(
+        normalize_choice_key("\t HTTP Client_V2.0/API \n").unwrap(),
+        "http-client-v2.0/api"
+    );
+    assert_eq!(normalize_choice_key("A").unwrap(), "a");
+    assert_eq!(
+        normalize_choice_key(&format!(" {} ", "X".repeat(64))).unwrap(),
+        "x".repeat(64)
+    );
+    for invalid in ["", "   ", "x:y", "a\tb", "café", &"x".repeat(65)] {
+        assert!(
+            matches!(
+                normalize_choice_key(invalid),
+                Err(Error::InvalidArgument(_))
+            ),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn choice_key_conflict_names_the_key_and_holder() {
+    let holder = MemoryId::new();
+    let error = Error::ChoiceKeyConflict {
+        key: "http-client".into(),
+        holder: holder.clone(),
+    };
+    assert_eq!(
+        error.to_string(),
+        format!("choice key conflict: http-client is already held by {holder}")
+    );
+}
 
 #[test]
 fn all_public_types_are_reachable_from_crate_root() {

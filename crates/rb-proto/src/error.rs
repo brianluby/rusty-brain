@@ -37,6 +37,7 @@ fn error_kind(err: &Error) -> &'static str {
         Error::StalePlan(_) => "stale_plan",
         Error::RequestIdReused { .. } => "request_id_reused",
         Error::CannotReaffirm(_) => "cannot_reaffirm",
+        Error::ChoiceKeyConflict { .. } => "choice_key_conflict",
     }
 }
 
@@ -77,6 +78,18 @@ pub fn response_error_to_error(kind: &str, message: &str) -> Error {
         // the documented no-op degradation, cosmetic only.
         "stale_plan" => Error::StalePlan(unprefixed(message, "stale plan: ")),
         "cannot_reaffirm" => Error::CannotReaffirm(unprefixed(message, "cannot reaffirm: ")),
+        "choice_key_conflict" => {
+            let parsed = message
+                .strip_prefix("choice key conflict: ")
+                .and_then(|s| s.split_once(" is already held by "))
+                .and_then(|(key, id)| {
+                    Some(Error::ChoiceKeyConflict {
+                        key: key.to_owned(),
+                        holder: id.parse().ok()?,
+                    })
+                });
+            parsed.unwrap_or_else(|| Error::Storage(message.to_owned()))
+        }
         "request_id_reused" => {
             // Display is "<prefix><request id>[ (first stored as <memory id>)]".
             let rest = unprefixed(message, "request id reused with different arguments: ");
@@ -125,6 +138,19 @@ mod tests {
             Response::Error { kind, message } => response_error_to_error(&kind, &message),
             other => panic!("expected Response::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn choice_key_conflict_round_trips_with_holder() {
+        let id = MemoryId::new();
+        let err = Error::ChoiceKeyConflict {
+            key: "db.engine".into(),
+            holder: id.clone(),
+        };
+        assert_eq!(error_kind(&err), "choice_key_conflict");
+        assert!(
+            matches!(round_trip(err), Error::ChoiceKeyConflict { key, holder } if key == "db.engine" && holder == id)
+        );
     }
 
     #[test]

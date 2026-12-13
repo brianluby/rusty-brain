@@ -8,8 +8,8 @@ use rb_types::{Error, MemoryId, MemoryType, Namespace};
 
 #[test]
 fn public_surface_is_reachable_and_stable() {
-    // v3 replaces the context tuple with stable project navigation.
-    assert_eq!(CONTRACT_VERSION, 4);
+    // v4 daemons would silently discard choice keys.
+    assert_eq!(CONTRACT_VERSION, 5);
     // W0.5 additions are public surface: the handshake identity struct and the
     // Remember confidence field are constructed literally to lock their shape.
     let identity = ClientIdentity {
@@ -32,6 +32,7 @@ fn public_surface_is_reachable_and_stable() {
         capabilities: vec![],
     };
     let _req = Request::Remember {
+        choice_key: None,
         request_id: None,
         legacy_unknown: None,
         content: "c".into(),

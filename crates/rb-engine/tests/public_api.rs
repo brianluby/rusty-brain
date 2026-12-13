@@ -293,6 +293,7 @@ async fn full_flow_through_public_api() {
 
     let id = engine
         .remember(RememberInput {
+            choice_key: Some(" Storage_Backend ".into()),
             legacy_unknown: false,
             content: "single writer over sqlite wal with concurrent readers".to_string(),
             context: Some("architecture".to_string()),
@@ -315,6 +316,7 @@ async fn full_flow_through_public_api() {
     assert_eq!(note.memory_type, MemoryType::ArchitectureDecision);
     assert!(!note.keywords.is_empty());
     assert_eq!(note.context, "architecture");
+    assert_eq!(note.choice_key.as_deref(), Some("storage-backend"));
 
     // recall finds it.
     let results = engine
@@ -323,11 +325,13 @@ async fn full_flow_through_public_api() {
         .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].memory.id, id);
+    assert_eq!(results[0].memory.choice_key, note.choice_key);
 
     // Context exposes the eligible decision once, with its full handle.
     let context = engine.context().await.unwrap();
     assert_eq!(context.stable.len(), 1);
     assert_eq!(context.stable[0].id, id);
+    assert_eq!(context.stable[0].choice_key, note.choice_key);
     assert!(!context.stable[0].stale);
     assert_eq!(context.snapshot.unwrap().memories, 1);
 }

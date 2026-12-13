@@ -79,17 +79,32 @@ pub fn render_recall(results: &[SearchResult], json: bool) -> String {
             ""
         };
         out.push_str(&format!(
-            "[{:.2}] {} ({}){}{}{} {}\n",
+            "[{:.2}] {} ({}){}{}{}{} {}\n",
             r.score,
             r.memory.id,
             r.memory.memory_type.as_str(),
             contested,
             stale,
             dependency,
+            choice_label(&r.memory),
             summary
         ));
     }
     out.trim_end().to_string()
+}
+
+fn choice_label(note: &MemoryNote) -> String {
+    let Some(key) = &note.choice_key else {
+        return String::new();
+    };
+    let status = if note.archived_at.is_some() {
+        " [archived]"
+    } else if note.superseded_by.is_some() {
+        " [superseded]"
+    } else {
+        ""
+    };
+    format!(" [choice: {key}]{status}")
 }
 
 /// Comma-joined anchor labels (`file:src/a.rs:3-9, commit:abc123`) — the one
@@ -145,6 +160,18 @@ pub fn render_as_of_list(notes: &[MemoryNote], page: &rb_types::AsOfPage, json: 
     out
 }
 
+fn origin_label(n: &MemoryNote) -> &'static str {
+    if n.legacy_unknown {
+        " [quarantined] [legacy unknown origin]"
+    } else if n.is_quarantined() {
+        " [quarantined]"
+    } else if n.origin_channel.is_none() && n.origin_source.is_none() {
+        " [unverified origin]"
+    } else {
+        ""
+    }
+}
+
 /// Render a list of notes (used by `list` and `graph`).
 pub fn render_notes(notes: &[MemoryNote], json: bool) -> String {
     if json {
@@ -165,29 +192,93 @@ pub fn render_notes(notes: &[MemoryNote], json: bool) -> String {
         };
         // Surface the contested flag (Feature C) inline for the human reader.
         let contested = if n.contested { " [contested]" } else { "" };
-        // Vikunja #69: quarantined rows stay listed but visibly demoted —
-        // quarantine is never silent deletion.
-        let quarantined = if n.legacy_unknown {
-            " [quarantined] [legacy unknown origin]"
-        } else if n.is_quarantined() {
-            " [quarantined]"
-        } else if n.origin_channel.is_none() && n.origin_source.is_none() {
-            " [unverified origin]"
-        } else {
-            ""
-        };
         out.push_str(&format!(
-            "{} (imp {}, {}){}{} {}{}\n",
+            "{} (imp {}, {}){}{}{} {}{}\n",
             n.id,
             n.importance,
             n.memory_type.as_str(),
             contested,
-            quarantined,
+            origin_label(n),
+            choice_label(n),
             summary,
             anchors_suffix(n)
         ));
     }
     out.trim_end().to_string()
+}
+
+pub fn render_choice_conflicts(
+    project: &[MemoryNote],
+    global: &[MemoryNote],
+    json: bool,
+) -> anyhow::Result<String> {
+    // Full notes may carry outgoing edges into other projects. Only expose holder fields.
+    #[derive(serde::Serialize)]
+    struct Holder<'a> {
+        id: &'a rb_types::MemoryId,
+        content: &'a str,
+        choice_key: &'a str,
+        namespace: &'a rb_types::Namespace,
+        origin_channel: Option<rb_types::WriteChannel>,
+        legacy_unknown: bool,
+        quarantined: bool,
+        #[serde(skip)]
+        label: &'static str,
+    }
+    fn holder<'a>(note: &'a MemoryNote, choice_key: &'a str) -> Holder<'a> {
+        Holder {
+            id: &note.id,
+            content: &note.content,
+            choice_key,
+            namespace: &note.namespace,
+            origin_channel: note.origin_channel,
+            legacy_unknown: note.legacy_unknown,
+            quarantined: note.is_quarantined(),
+            label: origin_label(note),
+        }
+    }
+    #[derive(serde::Serialize)]
+    struct Conflict<'a> {
+        choice_key: &'a str,
+        project: Holder<'a>,
+        global: Holder<'a>,
+    }
+    let by_key: std::collections::HashMap<_, _> = global
+        .iter()
+        .filter_map(|n| Some((n.choice_key.as_deref()?, n)))
+        .collect();
+    let conflicts: Vec<_> = project
+        .iter()
+        .filter_map(|project| {
+            let choice_key = project.choice_key.as_deref()?;
+            let global = *by_key.get(choice_key)?;
+            (project.content != global.content).then(|| Conflict {
+                choice_key,
+                project: holder(project, choice_key),
+                global: holder(global, choice_key),
+            })
+        })
+        .collect();
+    if json {
+        return Ok(serde_json::to_string_pretty(&conflicts)?);
+    }
+    if conflicts.is_empty() {
+        return Ok("No conflicting choices.".into());
+    }
+    let mut out = String::new();
+    for c in conflicts {
+        out.push_str(&format!(
+            "{}\n  project {}{}: {}\n  global  {}{}: {}\n",
+            c.choice_key,
+            c.project.id,
+            c.project.label,
+            terminal_text(c.project.content),
+            c.global.id,
+            c.global.label,
+            terminal_text(c.global.content)
+        ));
+    }
+    Ok(out.trim_end().to_string())
 }
 
 /// Render a single fetched memory (or a not-found message).
@@ -203,26 +294,17 @@ pub fn render_get(memory: &Option<MemoryNote>, json: bool) -> String {
             // Surface the contested flag (Feature C) on the get read path too, so
             // every human surface (recall/list/context/get) marks a contradicted note.
             let contested = if n.contested { " [contested]" } else { "" };
-            // Vikunja #69: quarantine is visible on every human surface.
-            let quarantined = if n.legacy_unknown {
-                " [quarantined] [legacy unknown origin]"
-            } else if n.is_quarantined() {
-                " [quarantined]"
-            } else if n.origin_channel.is_none() && n.origin_source.is_none() {
-                " [unverified origin]"
-            } else {
-                ""
-            };
             let anchors = if n.anchors.is_empty() {
                 String::new()
             } else {
                 format!("\nanchors: {}", anchor_labels(n))
             };
             format!(
-                "{}{}{}\nnamespace: {}\ntype: {}\nimportance: {}{}\n\n{}",
+                "{}{}{}{}\nnamespace: {}\ntype: {}\nimportance: {}{}\n\n{}",
                 n.id,
                 contested,
-                quarantined,
+                origin_label(n),
+                choice_label(n),
                 n.namespace.as_db_string(),
                 n.memory_type.as_str(),
                 n.importance,
@@ -292,19 +374,25 @@ pub fn render_import_plan(items: &[ImportItem], json: bool) -> String {
 /// include duplicate probes.
 pub fn render_import_result(
     batch_id: &str,
-    counts: ImportCounts,
+    mut counts: ImportCounts,
     dry_run: bool,
     json: bool,
 ) -> String {
+    for rejection in &mut counts.rejected {
+        rejection.source = redact(&rejection.source);
+    }
     if json {
-        return serde_json::json!({
+        let mut result = serde_json::json!({
             "batch": batch_id,
             "dry_run": dry_run,
             "new": counts.new,
             "skipped_duplicate": counts.skipped_duplicate,
             "failed": counts.failed,
-        })
-        .to_string();
+        });
+        if !counts.rejected.is_empty() {
+            result["rejected"] = serde_json::json!(counts.rejected);
+        }
+        return result.to_string();
     }
     let verb = if dry_run {
         "would remember"
@@ -315,6 +403,15 @@ pub fn render_import_result(
         "Import batch {batch_id}: {verb} {} memories (skipped_duplicate={} failed={})",
         counts.new, counts.skipped_duplicate, counts.failed
     );
+    for rejection in counts.rejected {
+        out.push_str(&format!(
+            "\nRejected {}: {}: {} is already held by {}",
+            terminal_text(&rejection.source),
+            rejection.code,
+            rejection.key,
+            rejection.holder
+        ));
+    }
     if !dry_run && counts.new > 0 {
         out.push_str(&format!("\nUndo with: rusty-brain init --undo {batch_id}"));
     }
@@ -405,13 +502,17 @@ pub fn render_restore_plan(items: &[ImportItem], json: bool) -> String {
         let items: Vec<_> = items
             .iter()
             .map(|item| {
-                serde_json::json!({
+                let mut preview = serde_json::json!({
                     "summary": redact(&item.summary),
                     "type": item.memory_type.as_str(),
                     "importance": item.importance,
                     "source": redact(&item.source),
                     "legacy_unknown": item.legacy_unknown,
-                })
+                });
+                if let Some(key) = &item.choice_key {
+                    preview["choice_key"] = redact(key).into();
+                }
+                preview
             })
             .collect();
         serde_json::json!({"planned": items.len(), "items": items}).to_string()
@@ -421,11 +522,15 @@ pub fn render_restore_plan(items: &[ImportItem], json: bool) -> String {
         let mut out = format!("Restore plan: {} memories\n", items.len());
         for item in items {
             out.push_str(&format!(
-                "- [{} imp {}] {} ({}){}\n",
+                "- [{} imp {}] {} ({}){}{}\n",
                 item.memory_type.as_str(),
                 item.importance,
-                redact(&item.summary),
-                redact(&item.source),
+                terminal_text(&redact(&item.summary)),
+                terminal_text(&redact(&item.source)),
+                item.choice_key
+                    .as_deref()
+                    .map(|key| format!(" [choice: {}]", terminal_text(&redact(key))))
+                    .unwrap_or_default(),
                 if item.legacy_unknown {
                     " [quarantined: legacy unknown origin]"
                 } else {
@@ -491,7 +596,7 @@ pub fn render_context(context: &rb_types::ProjectContext, json: bool) -> String 
             "{}".to_string()
         });
     }
-    rb_tokens::context::render_project_context(context, false).unwrap_or_default()
+    rb_tokens::context::render_cli_context(context).unwrap_or_default()
 }
 
 /// Threshold below which the feedback ratio gets a low-N caveat instead of
@@ -1358,6 +1463,33 @@ mod tests {
         .is_empty());
     }
 
+    #[test]
+    fn cli_context_budgets_whole_choice_labels_without_changing_shared_previews() {
+        let context = rb_types::ProjectContext {
+            stable: (0..10)
+                .map(|i| {
+                    let mut memory = note("Use one writer", 9);
+                    memory.choice_key = Some(format!("{}-{i}", "a1".repeat(31)));
+                    rb_types::ContextEntry::from_memory(memory, false, None)
+                })
+                .collect(),
+            snapshot: None,
+            repo_state: None,
+        };
+        let human = render_context(&context, false);
+        let shared = rb_tokens::context::render_project_context(&context, false).unwrap();
+        assert!(human.contains(&context.stable[0].id.to_string()));
+        assert!(rb_tokens::count_tokens(&human) <= rb_tokens::INJECTION_BUDGET);
+        for entry in &context.stable {
+            let key = entry.choice_key.as_deref().unwrap();
+            assert_eq!(
+                human.contains(&format!("[choice: {key}]")),
+                human.contains(&entry.id.to_string())
+            );
+            assert!(!shared.contains(key));
+        }
+    }
+
     fn note(content: &str, importance: u8) -> MemoryNote {
         MemoryNote::new(
             Namespace::Project("p".into()),
@@ -1462,6 +1594,91 @@ mod tests {
         n.contested = true;
         let out = render_notes(std::slice::from_ref(&n), false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
+    }
+
+    #[test]
+    fn choice_label_marks_imported_predecessors() {
+        let mut n = note("old", 5);
+        n.choice_key = Some("transport".into());
+        assert_eq!(choice_label(&n), " [choice: transport]");
+        n.superseded_by = Some(rb_types::MemoryId::new());
+        assert_eq!(choice_label(&n), " [choice: transport] [superseded]");
+        n.archived_at = Some(chrono::Utc::now());
+        assert_eq!(choice_label(&n), " [choice: transport] [archived]");
+    }
+
+    #[test]
+    fn choice_rejections_protect_source_labels() {
+        let token = format!("sk-proj-{}", "A".repeat(40));
+        let counts = ImportCounts {
+            failed: 1,
+            rejected: vec![crate::import::ChoiceKeyRejection {
+                source: format!("restore\x1b[2J {token}"),
+                code: "choice_key_conflict",
+                key: "transport".into(),
+                holder: rb_types::MemoryId::new(),
+            }],
+            ..Default::default()
+        };
+        let human = render_import_result("test", counts.clone(), false, false);
+        let json = render_import_result("test", counts, false, true);
+        assert!(!human.contains(&token) && !json.contains(&token));
+        assert!(human.contains(r"restore\u{1b}[2J"));
+    }
+
+    #[test]
+    fn choice_conflicts_escape_controls_only_for_the_terminal() {
+        let mut project = note("project\x1b[2J", 5);
+        project.choice_key = Some("transport".into());
+        let mut global = note("global\rhidden", 5);
+        global.namespace = Namespace::Global;
+        global.choice_key = project.choice_key.clone();
+        let render = |json| {
+            render_choice_conflicts(
+                std::slice::from_ref(&project),
+                std::slice::from_ref(&global),
+                json,
+            )
+            .unwrap()
+        };
+        let human = render(false);
+        assert!(human.contains(r"project\u{1b}[2J"));
+        assert!(human.contains(r"global\rhidden"));
+        assert!(!human.contains(['\x1b', '\r']));
+        let rows: serde_json::Value = serde_json::from_str(&render(true)).unwrap();
+        assert_eq!(rows[0]["project"]["content"], project.content);
+        assert_eq!(rows[0]["global"]["content"], global.content);
+    }
+
+    #[test]
+    fn choice_conflicts_mark_each_quarantined_holder() {
+        let mut project = note("Use HTTP", 5);
+        project.choice_key = Some("transport".into());
+        project.origin_channel = Some(rb_types::WriteChannel::Http);
+        let mut global = note("Use HTTPS", 5);
+        global.namespace = Namespace::Global;
+        global.choice_key = project.choice_key.clone();
+        global.legacy_unknown = true;
+        let render = |json| {
+            render_choice_conflicts(
+                std::slice::from_ref(&project),
+                std::slice::from_ref(&global),
+                json,
+            )
+            .unwrap()
+        };
+        let human = render(false);
+        assert!(human.contains(&format!("{} [quarantined]: Use HTTP", project.id)));
+        assert!(human.contains(&format!(
+            "{} [quarantined] [legacy unknown origin]: Use HTTPS",
+            global.id
+        )));
+        let rows: serde_json::Value = serde_json::from_str(&render(true)).unwrap();
+        assert_eq!(rows[0]["project"]["origin_channel"], "Http");
+        assert_eq!(rows[0]["global"]["legacy_unknown"], true);
+        for side in ["project", "global"] {
+            assert_eq!(rows[0][side]["quarantined"], true);
+        }
     }
 
     #[test]
@@ -1571,6 +1788,7 @@ mod tests {
     #[test]
     fn import_plan_renders_items_in_both_modes() {
         let items = vec![ImportItem {
+            choice_key: None,
             legacy_unknown: false,
             summary: "Use SQLite".to_string(),
             content: "Use SQLite for local-first storage".to_string(),
@@ -1598,6 +1816,7 @@ mod tests {
     fn import_plan_redacts_preview_metadata() {
         let token = format!("sk-proj-{}", "A".repeat(40));
         let items = vec![ImportItem {
+            choice_key: None,
             legacy_unknown: false,
             summary: format!("token {token}"),
             content: "not rendered".to_string(),
@@ -1628,7 +1847,7 @@ mod tests {
             ImportCounts {
                 new: 2,
                 skipped_duplicate: 1,
-                failed: 0,
+                ..Default::default()
             },
             false,
             false,
@@ -1639,8 +1858,7 @@ mod tests {
             "import-abc",
             ImportCounts {
                 new: 2,
-                skipped_duplicate: 0,
-                failed: 0,
+                ..Default::default()
             },
             true,
             false,
@@ -2605,11 +2823,12 @@ mod tests {
     #[test]
     fn restore_preview_exposes_historical_quarantine_in_both_formats() {
         let item = ImportItem {
-            summary: "inspect before recovery".into(),
+            choice_key: Some("db.engine\x1b[2J".into()),
+            summary: "inspect\rbefore recovery".into(),
             content: "historic claim".into(),
             memory_type: rb_types::MemoryType::Insight,
             importance: 5,
-            source: "restore:test".into(),
+            source: "restore:\ttest".into(),
             tags: vec![],
             anchors: vec![],
             human_curated: false,
@@ -2617,10 +2836,16 @@ mod tests {
         };
         let human = render_restore_plan(std::slice::from_ref(&item), false);
         assert!(human.contains("quarantined: legacy unknown origin"));
+        assert!(human.contains(r"[choice: db.engine\u{1b}[2J]"));
+        assert!(human.contains(r"inspect\rbefore recovery (restore:\ttest)"));
+        assert!(!human.contains(['\x1b', '\r', '\t']));
         let json = render_restore_plan(&[item], true);
         let parsed: serde_json::Value =
             serde_json::from_str(&json).expect("valid restore preview JSON");
         assert_eq!(parsed["items"][0]["legacy_unknown"], true);
+        assert_eq!(parsed["items"][0]["choice_key"], "db.engine\x1b[2J");
+        assert_eq!(parsed["items"][0]["summary"], "inspect\rbefore recovery");
+        assert_eq!(parsed["items"][0]["source"], "restore:\ttest");
     }
 
     #[test]

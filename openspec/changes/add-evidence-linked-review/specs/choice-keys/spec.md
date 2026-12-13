@@ -51,6 +51,55 @@ A write that supersedes the current holder of a key SHALL archive the holder and
 - **WHEN** a client without curated-supersede authorization supersedes a human-curated holder
 - **THEN** the write is rejected as it is today and the holder keeps the key
 
+### Requirement: Supersession preserves the normalized choice
+An explicit supersede SHALL compare normalized keys. A replacement that names a different key SHALL be rejected without changing either holder. If another active memory in the namespace holds the requested key, the error SHALL be `choice_key_conflict` naming that holder; otherwise it SHALL be `InvalidArgument` with guidance to supersede without a key to inherit, then update the key.
+
+#### Scenario: Equivalent spelling transfers ownership
+- **WHEN** a replacement for the holder of `http-client` names ` HTTP_Client `
+- **THEN** the replacement becomes the sole active holder of `http-client`
+
+#### Scenario: A different key is occupied
+- **WHEN** a replacement for the holder of `http-client` names `DB Engine` and another active memory B holds `db-engine` in the same namespace
+- **THEN** the write fails with `choice_key_conflict` naming B and both original holders remain active
+
+#### Scenario: A different key is available
+- **WHEN** a replacement for the holder of `http-client` names an unoccupied key `transport`
+- **THEN** the write fails with `InvalidArgument` and the guidance “supersede without a key to inherit, then update the key”, and the original holder remains active
+
+### Requirement: Guard against losing a choice during retirement
+Generic supersede and review merge SHALL NOT retire a keyed holder in favor of a memory that would not hold the same key. A distinct `SupersedeGuard` outcome SHALL map to `InvalidArgument` for direct requests. Review-queue and consolidation planners SHALL exclude unsafe pairs before proposing work. If a key change after planning makes a planned retirement unsafe, the apply-time guard SHALL return `StalePlan` and the sweep SHALL skip that item and continue.
+
+#### Scenario: Direct supersede cannot discard a key
+- **WHEN** a direct generic supersede would retire `http-client` in favor of an unkeyed memory or a holder of another key
+- **THEN** the operation returns `InvalidArgument` and neither memory changes
+
+#### Scenario: Direct review merge cannot discard a key
+- **WHEN** a direct merge request would retire a keyed memory without preserving its key
+- **THEN** the operation returns `InvalidArgument` without committing a merge
+
+#### Scenario: Unsafe pairs are not planned
+- **WHEN** a review queue or consolidation pass considers a pair that cannot be combined without losing a key
+- **THEN** neither planner schedules that pair and eligible pairs remain available
+
+#### Scenario: A new key invalidates a plan
+- **WHEN** a memory slated for retirement acquires a key after review or consolidation planning and the planned survivor would not hold that key
+- **THEN** applying the item returns `StalePlan`, leaves the holder active, and the sweep continues to the next eligible item
+
+### Requirement: Automatic duplicate handling preserves keyed decisions
+When exactly one duplicate carries a key, automatic duplicate handling SHALL keep the keyed member regardless of input order, unless another protection would require retiring it. It SHALL skip pairs with different keys or conflicting survivor requirements. Unkeyed pairs SHALL retain the existing survivor policy.
+
+#### Scenario: A single keyed duplicate survives
+- **WHEN** automatic duplicate handling encounters one keyed and one unkeyed member in either order and both are otherwise eligible
+- **THEN** the keyed member survives with its key and the unkeyed duplicate is retired
+
+#### Scenario: Different decisions are not duplicates
+- **WHEN** two otherwise identical memories hold different keys
+- **THEN** automatic duplicate handling skips the pair and neither holder is retired
+
+#### Scenario: Curation takes precedence over automatic retirement
+- **WHEN** the keyed duplicate is not curated and the unkeyed duplicate must survive because it is human-curated
+- **THEN** automatic duplicate handling leaves both memories active
+
 ### Requirement: Archiving releases the key
 Archiving, forgetting or superseding a holder SHALL release its key so a later write can take it. Clearing the key through an update SHALL also release it. Restoring an exported memory as active when its key already has an active holder SHALL be rejected for that item with `choice_key_conflict`, and the rest of the restore SHALL proceed.
 

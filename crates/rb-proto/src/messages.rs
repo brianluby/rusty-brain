@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Wire contract version carried in the handshake. Clients and the daemon must
 /// agree on this exact value; mismatch is rejected at connect time.
 ///
-/// v3 replaces the recent/important/total context payload with stable navigation
-/// entries and their corpus/repository snapshot.
-pub const CONTRACT_VERSION: u32 = 4;
+/// v5 requires choice-key support: a v4 daemon would silently ignore the key
+/// and acknowledge a write without reserving it.
+pub const CONTRACT_VERSION: u32 = 5;
 
 /// First frame the client sends after connecting.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -150,13 +150,8 @@ pub enum Request {
         /// `superseded_by`, and pruning its vector — exactly the "store a
         /// replacement memory that supersedes the old one" path the `Update`
         /// and `Link` rejections point at (W0.4 / W3.1 update-as-supersede).
-        /// The replacement is written first; the supersede follows in a second
-        /// writer transaction (the existing atomic supersede), so a supersede
-        /// failure leaves the new memory stored and `old` simply un-archived —
-        /// never a partial/corrupt state. `#[serde(default,
-        /// skip_serializing_if)]`: an old client omits the field (`None`) and a
-        /// `None` serializes to nothing — byte-identical to the pre-field
-        /// frame, so NO CONTRACT_VERSION bump (the `confidence` precedent).
+        /// A keyed replacement and retirement share a transaction. If omitted,
+        /// the choice key is inherited from the superseded holder.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersedes: Option<MemoryId>,
         /// Typed code anchors to store with the memory (PRD 2026-07-02).
@@ -200,6 +195,9 @@ pub enum Request {
         /// CONTRACT_VERSION bump.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// Choice settled by this memory, unique among active holders in its namespace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice_key: Option<String>,
     },
     Recall {
         query: String,
@@ -801,8 +799,8 @@ mod tests {
     }
 
     #[test]
-    fn contract_version_is_three() {
-        assert_eq!(CONTRACT_VERSION, 4);
+    fn choice_keys_require_contract_five() {
+        assert_eq!(CONTRACT_VERSION, 5);
     }
 
     #[test]
@@ -908,6 +906,7 @@ mod tests {
         // None (the engine applies the 1.0 baseline), and a None serializes
         // WITHOUT the key — byte-identical to the pre-field frame.
         let explicit = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -950,6 +949,7 @@ mod tests {
 
         // A None confidence serializes to nothing (no key) — pre-field shape.
         let none = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -980,6 +980,7 @@ mod tests {
         // byte-identical to the pre-field frame, so no CONTRACT_VERSION bump.
         let old = MemoryId::new();
         let explicit = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -1019,6 +1020,7 @@ mod tests {
 
         // A None supersedes serializes to nothing (no key) — pre-field shape.
         let none = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -1109,6 +1111,7 @@ mod tests {
         // key — byte-identical to the pre-anchor frame, so no
         // CONTRACT_VERSION bump (the `confidence`/`supersedes` precedent).
         let explicit = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -1149,6 +1152,7 @@ mod tests {
 
         // Empty anchors serialize to nothing (no key) — pre-anchor shape.
         let none = Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -1194,6 +1198,7 @@ mod tests {
             filter: anchored_filter,
         }));
         assert!(request_uses_anchors(&Request::Remember {
+            choice_key: None,
             request_id: None,
             legacy_unknown: None,
             content: "c".into(),
@@ -1228,6 +1233,7 @@ mod tests {
                 content: "historical exact claim".into(),
             },
             Request::Remember {
+                choice_key: None,
                 request_id: None,
                 legacy_unknown: None,
                 content: "c".into(),
@@ -1575,7 +1581,7 @@ mod tests {
     fn pong_without_recall_channels_field_decodes_to_none() {
         // Wire compat: a pre-W1.0 Pong (no recall_channels key) must decode.
         let back: Response =
-            serde_json::from_str(r#"{"result":"Pong","contract_version":4}"#).unwrap();
+            serde_json::from_str(r#"{"result":"Pong","contract_version":5}"#).unwrap();
         match back {
             Response::Pong {
                 contract_version,
@@ -1614,6 +1620,8 @@ mod tests {
     fn recall_and_list_filter_round_trips() {
         use rb_types::{MemoryState, RecallFilter};
         let filter = RecallFilter {
+            choice_key: Some("http-client".into()),
+            choices_only: true,
             min_confidence: Some(0.4),
             sources: vec!["hook".to_string()],
             contested: Some(true),
@@ -2371,6 +2379,18 @@ mod tests {
     }
 
     #[test]
+    fn remember_choice_key_survives_wire_round_trip() {
+        let frame = serde_json::json!({
+            "op": "Remember", "content": "use reqwest", "context": null,
+            "memory_type": "ArchitectureDecision", "importance": 5,
+            "keywords": [], "tags": [], "related_files": [],
+            "choice_key": "http-client", "request_id": "req-1"
+        });
+        let request: Request = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), frame);
+    }
+
+    #[test]
     fn request_id_and_replay_are_absent_from_the_old_wire_shape() {
         // Additive fields (openspec `idempotent-writes`): a write without a
         // request id and a first-use reply serialize exactly as before.
@@ -2389,6 +2409,7 @@ mod tests {
             human_curated: None,
             allow_curated_supersede: None,
             legacy_unknown: None,
+            choice_key: None,
             request_id: None,
         };
         let json = serde_json::to_string(&plain).unwrap();
@@ -2402,6 +2423,7 @@ mod tests {
         assert!(matches!(
             decoded,
             Request::Remember {
+                choice_key: None,
                 request_id: None,
                 ..
             }

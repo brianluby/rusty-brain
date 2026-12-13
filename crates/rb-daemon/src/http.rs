@@ -607,11 +607,12 @@ fn decode_op(
 }
 
 /// HTTP status for a wire `Response`: errors map by kind (validation → 400,
-/// permission → 403, not-found → 404, internal → 500), everything else 200.
+/// permission → 403, not-found → 404, conflict → 409, internal → 500), everything else 200.
 fn status_for(response: &Response) -> StatusCode {
     match response {
         Response::Error { kind, .. } => match kind.as_str() {
             "not_found" => StatusCode::NOT_FOUND,
+            "choice_key_conflict" => StatusCode::CONFLICT,
             "permission_denied" => StatusCode::FORBIDDEN,
             "invalid_namespace"
             | "invalid_memory_type"
@@ -798,6 +799,7 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(status_for(&mk("not_found")), StatusCode::NOT_FOUND);
+        assert_eq!(status_for(&mk("choice_key_conflict")), StatusCode::CONFLICT);
         assert_eq!(status_for(&mk("permission_denied")), StatusCode::FORBIDDEN);
         assert_eq!(status_for(&mk("invalid_argument")), StatusCode::BAD_REQUEST);
         assert_eq!(

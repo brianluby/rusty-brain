@@ -1,6 +1,7 @@
 use crate::memory::MemoryNote;
 use crate::memory_type::MemoryType;
 use crate::namespace::Namespace;
+use crate::normalize_choice_key;
 use crate::trust_class::TrustClass;
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +91,8 @@ pub struct ContextEntry {
     pub id: crate::MemoryId,
     pub memory_type: MemoryType,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_key: Option<String>,
     pub origin_user: Option<String>,
     pub origin_agent: Option<String>,
     pub origin_source: Option<String>,
@@ -182,6 +185,10 @@ impl ContextEntry {
                 )]);
             }
         }
+        if let Some(key) = &memory.choice_key {
+            hash.update((key.len() as u64).to_le_bytes());
+            hash.update(key.as_bytes());
+        }
         let digest = hash.finalize();
         let mut bytes = [0_u8; 8];
         bytes.copy_from_slice(&digest[..8]);
@@ -217,6 +224,7 @@ impl ContextEntry {
             id: memory.id,
             memory_type: memory.memory_type,
             subject,
+            choice_key: memory.choice_key,
             origin_user: bounded(memory.origin_user),
             origin_agent: bounded(memory.origin_agent),
             origin_source: bounded(memory.origin_source),
@@ -399,6 +407,15 @@ pub struct RecallFilter {
     /// `Some(false)` = only uncontested, `None` = no constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contested: Option<bool>,
+    /// Restrict to this choice, normalized as on write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_key: Option<String>,
+    /// Require a choice key, regardless of which choice it names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choices_only: bool,
+    /// Exclusive continuation of a choices-only list, in ascending memory ID order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices_after: Option<crate::MemoryId>,
     /// Archived-state scope (default: active-only, the pre-filter behavior).
     #[serde(default, skip_serializing_if = "MemoryState::is_active")]
     pub state: MemoryState,
@@ -481,6 +498,14 @@ impl RecallFilter {
         for anchor in &self.anchors {
             anchor.validate()?;
         }
+        if self.choices_after.is_some() && (!self.choices_only || self.as_of.is_some()) {
+            return Err(crate::Error::InvalidArgument(
+                "choices_after requires choices_only without as_of".into(),
+            ));
+        }
+        if let Some(key) = &self.choice_key {
+            normalize_choice_key(key)?;
+        }
         self.validate_as_of()
     }
 
@@ -525,7 +550,7 @@ impl RecallFilter {
     /// Whether `note` satisfies every note-decidable dimension of this filter:
     /// types (any-of), tags (all-of), importance/confidence ranges
     /// (inclusive), created-at window (inclusive), sources (any-of), trust
-    /// classes (any-of, Vikunja #63), archived state, and anchors (all-of
+    /// classes (any-of, Vikunja #63), choice keys, archived state, and anchors (all-of
     /// over `note.anchors`, normalized on both sides — kept in lockstep with
     /// the store's SQL by the `anchor_filter_agrees_with_recall_filter_matches`
     /// drift test).
@@ -573,6 +598,28 @@ impl RecallFilter {
         if !self.trust_classes.is_empty() && !self.trust_classes.contains(&note.trust_class) {
             return false;
         }
+        if self
+            .choices_after
+            .as_ref()
+            .is_some_and(|id| note.id.as_uuid() <= id.as_uuid())
+        {
+            return false;
+        }
+        if self.choices_only && note.choice_key.is_none() {
+            return false;
+        }
+        if let Some(key) = &self.choice_key {
+            let Ok(expected) = normalize_choice_key(key) else {
+                return false;
+            };
+            let actual = note
+                .choice_key
+                .as_deref()
+                .and_then(|k| normalize_choice_key(k).ok());
+            if actual != Some(expected) {
+                return false;
+            }
+        }
         // All-of (like tags): every anchor constraint must be satisfied by
         // at least one of the note's anchors.
         if !self
@@ -589,6 +636,13 @@ impl RecallFilter {
                     .as_of_after
                     .as_ref()
                     .is_none_or(|c| c.admits(note.created_at, &note.id));
+        }
+        // Imported lineage may name a successor without an archive timestamp.
+        if self.state.is_active()
+            && (self.choices_only || self.choice_key.is_some())
+            && note.superseded_by.is_some()
+        {
+            return false;
         }
         self.state.admits_archived(note.archived_at.is_some())
     }
@@ -669,6 +723,20 @@ pub struct MemoryUpdates {
     /// the current marker, while `Some(false)` deliberately removes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_curated: Option<bool>,
+    /// Omitted = unchanged, explicit null = clear, string = set.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_choice_key_update"
+    )]
+    pub choice_key: Option<Option<String>>,
+}
+
+// Serde calls this only for a present field, including explicit null.
+fn deserialize_choice_key_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -800,6 +868,36 @@ mod tests {
         note.updated_at = note.created_at;
         assert_eq!(ContextEntry::fingerprint_for(&note, true, None), expected);
         assert_ne!(ContextEntry::fingerprint_for(&note, false, None), expected);
+    }
+
+    #[test]
+    fn choice_key_is_optional_on_notes_and_entries_and_changes_the_fingerprint() {
+        let mut note = context_fingerprint_note();
+        let plain = ContextEntry::from_memory(note.clone(), false, None);
+        assert!(serde_json::to_value(&note)
+            .unwrap()
+            .get("choice_key")
+            .is_none());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("choice_key")
+            .is_none());
+
+        note.choice_key = Some("storage".into());
+        let json = serde_json::to_value(&note).unwrap();
+        assert_eq!(json["choice_key"], "storage");
+        let entry = ContextEntry::from_memory(serde_json::from_value(json).unwrap(), false, None);
+        assert_ne!(entry.fingerprint, plain.fingerprint);
+        assert_eq!(entry.choice_key, note.choice_key);
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap()["choice_key"],
+            "storage"
+        );
+        note.choice_key = Some("runtime".into());
+        assert_ne!(
+            entry.fingerprint,
+            ContextEntry::fingerprint_for(&note, false, None)
+        );
     }
 
     #[test]
@@ -974,6 +1072,25 @@ mod tests {
     }
 
     #[test]
+    fn memory_updates_choice_key_distinguishes_omitted_null_and_string() {
+        use serde_json::json;
+        for (wire, expected) in [
+            (json!({}), None),
+            (json!({"choice_key": null}), Some(None)),
+            (
+                json!({"choice_key": "HTTP Client"}),
+                Some(Some("HTTP Client".into())),
+            ),
+        ] {
+            let update: MemoryUpdates = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(update.choice_key, expected);
+            let back = serde_json::to_value(update).unwrap();
+            assert_eq!(back.get("choice_key"), wire.get("choice_key"));
+        }
+        assert!(serde_json::from_value::<MemoryUpdates>(json!({"choice_key": false})).is_err());
+    }
+
+    #[test]
     fn memory_updates_round_trip() {
         let u = MemoryUpdates {
             content: Some("new body".to_string()),
@@ -983,6 +1100,7 @@ mod tests {
             context: Some("ctx".to_string()),
             confidence: Some(0.4),
             human_curated: Some(true),
+            choice_key: None,
         };
         let json = serde_json::to_string(&u).unwrap();
         let back: MemoryUpdates = serde_json::from_str(&json).unwrap();
@@ -1046,6 +1164,9 @@ mod tests {
             until: Some(until),
             sources: vec!["hook".to_string(), "cli".to_string()],
             contested: Some(true),
+            choice_key: Some("http-client".into()),
+            choices_only: true,
+            choices_after: None,
             state: MemoryState::All,
             trust_classes: vec![TrustClass::MeasuredCi, TrustClass::AgentAttested],
             anchors: vec![AnchorFilter {
@@ -1086,6 +1207,34 @@ mod tests {
             serde_json::to_value(MemoryState::All).unwrap(),
             serde_json::json!("all")
         );
+    }
+
+    #[test]
+    fn recall_filter_matches_choices_and_normalized_keys() {
+        let unkeyed = note_with(|_| {});
+        let keyed = note_with(|n| n.choice_key = Some("http-client".into()));
+        let mut filter = RecallFilter::default();
+        assert!(filter.matches(&keyed));
+        filter.choices_only = true;
+        assert!(!filter.is_empty());
+        assert!(filter.matches(&keyed));
+        assert!(!filter.matches(&unkeyed));
+
+        filter.choices_only = false;
+        filter.choice_key = Some(" HTTP Client ".into());
+        assert!(!filter.is_empty());
+        assert!(filter.validate().is_ok());
+        assert!(filter.matches(&keyed));
+        assert!(filter.matches(&note_with(|n| n.choice_key = Some("HTTP_Client".into()))));
+        assert!(!filter.matches(&unkeyed));
+        assert!(!filter.matches(&note_with(|n| n.choice_key = Some("id-format".into()))));
+        filter.choice_key = Some("bad!".into());
+        assert!(matches!(
+            filter.validate(),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        assert!(!filter.matches(&unkeyed));
+        assert!(!filter.matches(&keyed));
     }
 
     #[test]

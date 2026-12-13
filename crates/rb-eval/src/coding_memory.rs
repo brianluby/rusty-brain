@@ -251,6 +251,7 @@ fn input(belief: &Belief) -> RememberInput {
         provenance: Provenance::default(),
         anchors: Vec::new(),
         trust_class: None,
+        choice_key: None,
     }
 }
 
