@@ -4439,13 +4439,34 @@ async fn hashed_anchor_filtered_lookup_requires_complete_results() {
         client.hashed_anchors_for(1, vec![note.id.clone()]).await,
         Err(Error::InvalidArgument(_))
     ));
-    let ids = (0..501).map(|_| rb_types::MemoryId::new()).collect();
+    let mut ids: Vec<_> = (0..499).map(|_| rb_types::MemoryId::new()).collect();
+    ids.push(note.id.clone());
+    assert_eq!(
+        client
+            .hashed_anchors_for(2, ids.clone())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    ids.push(rb_types::MemoryId::new());
     assert!(matches!(
         client.hashed_anchors_for(2, ids).await,
         Err(Error::InvalidArgument(_))
     ));
-    let exact = client.hashed_anchors_for(2, vec![note.id]).await.unwrap();
-    assert_eq!(exact.len(), 2);
+    let page = client.hashed_anchors_for(1, Vec::new()).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].anchor, note.anchors[0]);
+    let tail = client
+        .request(rb_proto::Request::HashedAnchors {
+            limit: 1,
+            offset: 1,
+            memory_ids: vec![note.id],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(tail, rb_proto::Response::HashedAnchors { anchors }
+        if anchors.len() == 1 && anchors[0].anchor == note.anchors[1]));
     daemon.stop().await;
 }
 
