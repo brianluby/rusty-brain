@@ -174,8 +174,13 @@ where
         }
     }
 
-    /// The hashed file anchors of `memory_ids` (all memories when empty),
-    /// capped at `limit`.
+    /// With empty `memory_ids`, returns the first unfiltered page of hashed
+    /// file anchors. Continue with [`Self::hashed_anchors`], advancing `offset`
+    /// by the number actually returned each time until a page is empty.
+    ///
+    /// With nonempty `memory_ids`, returns all matching anchors from offset
+    /// zero or `InvalidArgument` if there are more than 500 IDs, more than
+    /// `min(limit, 5000)` matches, or the encoded response exceeds 1 MiB.
     pub async fn hashed_anchors_for(
         &mut self,
         limit: usize,
