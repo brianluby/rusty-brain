@@ -368,11 +368,7 @@ impl Scratch {
             options.mode(0o600);
         }
         let file = options.open(directory.join(LOCK_FILE)).ok()?;
-        let modified = || self.path.metadata().and_then(|m| m.modified()).ok();
-        let mut last_write = modified();
-        let start = Instant::now();
-        for turn in 1..=5 {
-            let deadline = start + Duration::from_millis(100 * turn);
+        for deadline in self.lock_deadlines() {
             loop {
                 match file.try_lock() {
                     Ok(()) => return Some(file),
@@ -383,14 +379,22 @@ impl Scratch {
                     Err(_) => return None,
                 }
             }
-            // A busy session can outwait one turn; a stalled writer gets no extension.
-            let current = modified()?;
-            if last_write == Some(current) {
-                break;
-            }
-            last_write = Some(current);
         }
         None
+    }
+
+    /// Extend the wait only when this session made progress during the last turn.
+    fn lock_deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        let start = Instant::now();
+        let mut last_write = None;
+        (1..=5).map_while(move |turn| {
+            let current = self.path.metadata().and_then(|m| m.modified()).ok();
+            if turn > 1 && (current.is_none() || current == last_write) {
+                return None;
+            }
+            last_write = current;
+            Some(start + Duration::from_millis(100 * turn))
+        })
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -723,20 +727,21 @@ mod tests {
     #[test]
     fn a_busy_scratch_gets_another_turn_while_writes_are_landing() {
         let (_dir, s) = scratch();
-        let lock = s.lock().unwrap();
-        let other = Scratch::at(s.path.clone());
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(40));
-            other.write(&ScratchData {
-                files: vec!["first.rs".into()],
-                ..Default::default()
-            });
-            std::thread::sleep(Duration::from_millis(100));
-            drop(lock);
-        });
-        s.append(Kind::File, "second.rs");
-        writer.join().unwrap();
-        assert_eq!(s.read().files, ["first.rs", "second.rs"]);
+        let mut turns = s.lock_deadlines();
+        let first = turns.next().unwrap();
+        s.append(Kind::File, "first.rs");
+        assert_eq!(turns.next(), Some(first + Duration::from_millis(100)));
+        assert_eq!(turns.next(), None, "no progress since the last turn");
+
+        let file = std::fs::File::options().write(true).open(&s.path).unwrap();
+        let mut busy = s.lock_deadlines();
+        let first = busy.next().unwrap();
+        for turn in 1..=5 {
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(turn))
+                .unwrap();
+            let expected = (turn < 5).then_some(first + Duration::from_millis(100 * turn));
+            assert_eq!(busy.next(), expected);
+        }
     }
 
     #[test]
