@@ -63,6 +63,8 @@ async fn session_summary_reaffirms_file_then_flags_superseded_source() -> anyhow
     };
     let git = |args: &[&str]| {
         command(Path::new("git"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "commit.gpgsign=false"])
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
             .args(args)
             .assert()

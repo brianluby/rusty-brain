@@ -517,11 +517,11 @@ pub fn render_restore_plan(items: &[ImportItem], json: bool) -> String {
                 "- [{} imp {}] {} ({}){}{}\n",
                 item.memory_type.as_str(),
                 item.importance,
-                redact(&item.summary),
-                redact(&item.source),
+                terminal_text(&redact(&item.summary)),
+                terminal_text(&redact(&item.source)),
                 item.choice_key
                     .as_deref()
-                    .map(|key| format!(" [choice: {}]", redact(key)))
+                    .map(|key| format!(" [choice: {}]", terminal_text(&redact(key))))
                     .unwrap_or_default(),
                 if item.legacy_unknown {
                     " [quarantined: legacy unknown origin]"
@@ -2785,12 +2785,12 @@ mod tests {
     #[test]
     fn restore_preview_exposes_historical_quarantine_in_both_formats() {
         let item = ImportItem {
-            choice_key: Some("db.engine".into()),
-            summary: "inspect before recovery".into(),
+            choice_key: Some("db.engine\x1b[2J".into()),
+            summary: "inspect\rbefore recovery".into(),
             content: "historic claim".into(),
             memory_type: rb_types::MemoryType::Insight,
             importance: 5,
-            source: "restore:test".into(),
+            source: "restore:\ttest".into(),
             tags: vec![],
             anchors: vec![],
             human_curated: false,
@@ -2798,12 +2798,16 @@ mod tests {
         };
         let human = render_restore_plan(std::slice::from_ref(&item), false);
         assert!(human.contains("quarantined: legacy unknown origin"));
-        assert!(human.contains("[choice: db.engine]"));
+        assert!(human.contains(r"[choice: db.engine\u{1b}[2J]"));
+        assert!(human.contains(r"inspect\rbefore recovery (restore:\ttest)"));
+        assert!(!human.contains(['\x1b', '\r', '\t']));
         let json = render_restore_plan(&[item], true);
         let parsed: serde_json::Value =
             serde_json::from_str(&json).expect("valid restore preview JSON");
         assert_eq!(parsed["items"][0]["legacy_unknown"], true);
-        assert_eq!(parsed["items"][0]["choice_key"], "db.engine");
+        assert_eq!(parsed["items"][0]["choice_key"], "db.engine\x1b[2J");
+        assert_eq!(parsed["items"][0]["summary"], "inspect\rbefore recovery");
+        assert_eq!(parsed["items"][0]["source"], "restore:\ttest");
     }
 
     #[test]
