@@ -1084,7 +1084,7 @@ mod retention_tests {
     fn hard_sweep_removes_content_from_db_bytes_at_rest() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("retention.db");
-        let token = "kraken-obsidian-canary-77";
+        let token = "retention-test-canary";
         {
             let store = SqliteStore::open(&db, 8).unwrap();
             let mut m = MemoryNote::new(

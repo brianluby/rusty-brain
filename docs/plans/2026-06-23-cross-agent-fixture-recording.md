@@ -117,7 +117,7 @@ Add these `check` cases inside `self_test()` (before the final `if [ "$fail" -eq
 ```bash
   # scrub: home rewrite + each secret class, and idempotence.
   local s1 s2
-  s1="$(printf 'path=/Users/realuser/.codex tok=Bearer abcd1234efgh key=sk-ABCDEFGH12345678 aws=AKIAABCDEFGH1234 api_key=supersecretvalue' | scrub /Users/realuser)"
+  s1="$(printf 'path=/Users/realuser/.codex tok=Bearer abcd1234efgh key=sk-EXAMPLE123 aws=AKIAIOSFODNN7EXAMPLE api_key=example-only' | scrub /Users/realuser)"
   check "scrub rewrites home"        "1" "$(printf '%s' "$s1" | grep -cF '/Users/user/.codex')"
   check "scrub keeps no real home"   "0" "$(printf '%s' "$s1" | grep -cF '/Users/realuser')"
   check "scrub redacts bearer"       "1" "$(printf '%s' "$s1" | grep -cF 'Bearer <redacted>')"
@@ -127,7 +127,7 @@ Add these `check` cases inside `self_test()` (before the final `if [ "$fail" -eq
   s2="$(printf '%s' "$s1" | scrub /Users/realuser)"
   check "scrub is idempotent"        "$s1" "$s2"
   local pem
-  pem="$(printf -- '-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----' | scrub '')"
+  pem="$(printf -- '-----BEGIN %s-----\nexample\n-----END %s-----' 'PRIVATE KEY' 'PRIVATE KEY' | scrub '')"
   check "scrub redacts PEM block"    "<redacted-pem>" "$pem"
 ```
 

@@ -353,7 +353,7 @@ fn init_seeds_deduplicates_redacts_and_undoes_project_context() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(project.join("docs")).unwrap();
-    let secret = "AKIAABCDEFGHIJKLMNOP";
+    let secret = "AKIAIOSFODNN7EXAMPLE";
     std::fs::write(
         project.join("README.md"),
         format!("# Demo\n\nThe durable storage decision is sqlite vec. Secret {secret}\n"),
@@ -531,7 +531,7 @@ fn export_then_restore_round_trips_and_redacts() {
 
     // Plant a secret in memory content via the import path (which redacts
     // client-side before the wire/store, so the DB has the redacted form).
-    let secret = "AKIAABCDEFGHIJKLMNOP";
+    let secret = "AKIAIOSFODNN7EXAMPLE";
     let mut import_child = cli(&exe, &socket, &db, dir.path(), "export-e2e")
         .args([
             "import",

@@ -501,7 +501,7 @@ async fn planted_secrets_never_reach_the_db_file_bytes() {
     const SENTINEL: &str = "db-grep-sentinel-7c4f";
     const PLANTED: [&str; 5] = [
         "hunter2",
-        "AKIAABCDEFGHIJKLMNOP",
+        "AKIAIOSFODNN7EXAMPLE",
         "sk-live-deadbeef",
         "ghp_secret123",
         "MIIfakekeymaterial",
