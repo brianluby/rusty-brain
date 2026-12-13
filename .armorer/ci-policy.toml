@@ -10,7 +10,7 @@
 #                                  stay enforced by existing cargo-deny CI.
 #                                  Owner decision R4.
 #   [advisories].ignore         -> advisories.exceptions (structured, expiring)
-#     RUSTSEC-2024-0436
+#     RUSTSEC-2024-0436 and RUSTSEC-2026-0543
 #   [bans] multiple-versions=warn -> bans.multiple_versions = "warn"
 #   [bans] deny=[]              -> bans.deny = []
 #   [sources] unknown-git=deny, -> sources.allow_git = [] (crates.io only;
@@ -46,6 +46,12 @@ allow = [
 id = "RUSTSEC-2024-0436"
 owner = "brianluby"
 reason = "paste unmaintained; build-time proc-macro only via optional local feature (fastembed closure); no safe upgrade; default closure unaffected (carried from deny.toml)"
+expires = "2027-02-10"
+
+[[advisories.exceptions]]
+id = "RUSTSEC-2026-0543"
+owner = "brianluby"
+reason = "chrono is unmaintained with no patched release. Time-box the existing deny.toml exception for workspace timestamps pending migration to jiff or time."
 expires = "2027-02-10"
 
 [sources]
