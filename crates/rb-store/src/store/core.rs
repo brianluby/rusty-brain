@@ -3691,16 +3691,18 @@ mod list_filtered_tests {
         // uncontested rows are newer than the 4 contested ones, so any
         // "over-fetch 4x limit then retain" scheme would return NOTHING here.
         let store = SqliteStore::open_in_memory(8).unwrap();
+        // One clock sample keeps consecutive inserts distinct at SQLite's second precision.
+        let base = chrono::Utc::now();
         let mut uncontested = Vec::new();
         for i in 0..20 {
             uncontested.push(insert(&store, |m| {
-                m.created_at -= chrono::Duration::seconds(i);
+                m.created_at = base - chrono::Duration::seconds(i);
             }));
         }
         let mut contested = Vec::new();
         for i in 0..4 {
             contested.push(insert(&store, |m| {
-                m.created_at -= chrono::Duration::seconds(100 + i);
+                m.created_at = base - chrono::Duration::seconds(100 + i);
             }));
         }
         contradict(&store, &contested[0], &contested[1]);
