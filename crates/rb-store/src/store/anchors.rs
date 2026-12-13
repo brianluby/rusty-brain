@@ -39,9 +39,11 @@ impl SqliteStore {
         offset: usize,
         only: &[MemoryId],
     ) -> Result<Vec<HashedAnchor>> {
-        // Bound the IN list; a caller asking about more memories than this is
-        // served the unrestricted, limit-capped list instead.
-        let only = if only.len() > MAX_ONLY_IDS { &[] } else { only };
+        if only.len() > MAX_ONLY_IDS {
+            return Err(Error::InvalidArgument(format!(
+                "hashed anchor lookups accept at most {MAX_ONLY_IDS} memory ids"
+            )));
+        }
         let restrict = if only.is_empty() {
             String::new()
         } else {
@@ -362,6 +364,20 @@ mod tests {
             .unwrap();
         assert_eq!(only.len(), 1, "restricted to the named memories");
         assert_eq!(only[0].memory_id, never.id);
+    }
+
+    #[test]
+    fn hashed_anchors_rejects_an_oversized_filter_instead_of_listing_every_memory() {
+        let s = SqliteStore::open_in_memory(4).unwrap();
+        let ns = Namespace::Project("anc".into());
+        seed(&s, &ns, vec![hashed("unrelated.rs", 'a')]);
+        let mut ids: Vec<_> = (0..500).map(|_| MemoryId::new()).collect();
+        assert!(s.hashed_anchors(&ns, 1, 0, &ids).unwrap().is_empty());
+        ids.push(MemoryId::new());
+        assert!(matches!(
+            s.hashed_anchors(&ns, 1, 0, &ids),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]
