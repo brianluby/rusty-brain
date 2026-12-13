@@ -89,9 +89,16 @@ pub enum Request {
     },
     /// The work list of a client verification pass (openspec `anchor-drift`):
     /// the hashed file anchors of active memories in the connection
-    /// namespace, longest-unverified first, one page of at most `limit`
-    /// starting at `offset`. The daemon may return fewer than `limit` before
-    /// the end, so a client pages until it gets an empty page.
+    /// namespace, longest-unverified first.
+    ///
+    /// With empty `memory_ids`, a page starting at `offset` may contain fewer
+    /// than `limit` anchors even before the end. Advance `offset` by the number
+    /// actually returned each time until a page is empty.
+    ///
+    /// With nonempty `memory_ids`, the daemon returns all matching anchors
+    /// from `offset` or `InvalidArgument` if there are more than 500 IDs, more
+    /// than `min(limit, 5000)` remaining matches, or the encoded response
+    /// exceeds 1 MiB.
     HashedAnchors {
         limit: usize,
         #[serde(default, skip_serializing_if = "is_zero")]
