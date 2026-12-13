@@ -15,33 +15,25 @@ use std::collections::HashSet;
 /// helper and the job share exactly one type.
 pub use rb_store::ConsolidationCandidate as Candidate;
 
-/// The minimal metadata the survivor policy needs. Kept tiny so `pick_survivor`
-/// is a pure function over plain data, independent of the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MemoryMeta {
-    pub id: MemoryId,
-    pub importance: u8,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub human_curated: bool,
-}
-
 /// Choose the survivor of a duplicate cluster deterministically.
 ///
 /// Order of preference (each later key only breaks ties of all earlier keys):
 /// 1. human-curated rows,
-/// 2. highest `importance`,
-/// 3. newest `created_at`,
-/// 4. lexicographically-smallest id string (total, stable final tiebreak).
+/// 2. choice holders,
+/// 3. highest `importance`,
+/// 4. newest `created_at`,
+/// 5. lexicographically-smallest id string (total, stable final tiebreak).
 ///
 /// Returns the chosen id. `candidates` must be non-empty; an empty slice is a
 /// caller bug and yields `None` so the caller can skip the cluster rather than
 /// panic.
-pub fn pick_survivor(candidates: &[MemoryMeta]) -> Option<MemoryId> {
+pub fn pick_survivor(candidates: &[Candidate]) -> Option<MemoryId> {
     candidates
         .iter()
         .max_by(|a, b| {
             a.human_curated
                 .cmp(&b.human_curated)
+                .then_with(|| a.choice_key.is_some().cmp(&b.choice_key.is_some()))
                 .then_with(|| a.importance.cmp(&b.importance))
                 .then_with(|| a.created_at.cmp(&b.created_at))
                 // For the FINAL tiebreak we want the SMALLEST id to win. `max_by`
@@ -59,7 +51,7 @@ pub fn pick_survivor(candidates: &[MemoryMeta]) -> Option<MemoryId> {
 /// earlier cluster, look up proven-equivalent near-neighbors WITHIN m's own
 /// namespace; if it has none, it is `skipped`. Otherwise form the cluster from
 /// `m` plus equivalent neighbors that also appear in this pass's candidate window, pick a
-/// deterministic survivor, and supersede every OTHER member into the survivor,
+/// deterministic survivor, and supersede each unprotected member into it,
 /// marking each consumed so it is never revisited. `scanned` counts candidates
 /// examined; `changed` counts supersede writes; `skipped` counts candidates
 /// with no duplicate PLUS members not merged because a concurrent writer got
@@ -120,33 +112,17 @@ async fn consolidate_candidates(
 
         // Drop any dup already consumed this pass (it belongs to an earlier
         // cluster); also drop the anchor if it somehow appears.
-        let live_dups: Vec<Candidate> = dups
-            .into_iter()
-            .filter(|(dup_id, _)| dup_id != &cand.id && !consumed.contains(&dup_id.to_string()))
-            .filter_map(|(dup_id, _)| candidates.iter().find(|c| c.id == dup_id).cloned())
-            .collect();
-
-        if live_dups.is_empty() {
+        let mut cluster = vec![cand.clone()];
+        cluster.extend(
+            dups.into_iter()
+                .filter(|(dup_id, _)| dup_id != &cand.id && !consumed.contains(&dup_id.to_string()))
+                .filter_map(|(dup_id, _)| candidates.iter().find(|c| c.id == dup_id).cloned()),
+        );
+        if cluster.len() == 1 {
             summary.skipped += 1;
             continue;
         }
 
-        // Build the cluster metadata and choose the survivor deterministically.
-        let mut cluster: Vec<MemoryMeta> = Vec::with_capacity(live_dups.len() + 1);
-        cluster.push(MemoryMeta {
-            id: cand.id.clone(),
-            importance: cand.importance,
-            created_at: cand.created_at,
-            human_curated: cand.human_curated,
-        });
-        for d in &live_dups {
-            cluster.push(MemoryMeta {
-                id: d.id.clone(),
-                importance: d.importance,
-                created_at: d.created_at,
-                human_curated: d.human_curated,
-            });
-        }
         let Some(mut survivor_id) = pick_survivor(&cluster) else {
             // Cluster is non-empty here, so this is unreachable in practice; skip
             // defensively rather than panic.
@@ -158,6 +134,12 @@ async fn consolidate_candidates(
         let mut survivor_stale = false;
         for member in &cluster {
             if member.id == survivor_id {
+                continue;
+            }
+            // Two protected neighbors can both match an unprotected anchor,
+            // but neither may be retired into the other.
+            if member.choice_key.is_some() || member.human_curated {
+                summary.skipped += 1;
                 continue;
             }
             match supersede_member(store, &cand.namespace, &member.id, &survivor_id).await? {
@@ -252,7 +234,7 @@ async fn supersede_member(
     survivor: &MemoryId,
 ) -> Result<MemberOutcome> {
     match store
-        .supersede_duplicate(namespace.clone(), member.clone(), survivor.clone())
+        .supersede_duplicate_planned(namespace.clone(), member.clone(), survivor.clone())
         .await
     {
         Ok(Some(receipt)) => Ok(MemberOutcome::Changed(receipt)),
@@ -293,9 +275,11 @@ mod tests {
     use super::*;
     use rb_types::MemoryId;
 
-    fn meta(importance: u8, created_secs: i64) -> MemoryMeta {
-        MemoryMeta {
+    fn meta(importance: u8, created_secs: i64) -> Candidate {
+        Candidate {
             id: MemoryId::new(),
+            namespace: Namespace::Global,
+            choice_key: None,
             importance,
             created_at: chrono::DateTime::<chrono::Utc>::from_timestamp(created_secs, 0)
                 .expect("valid timestamp"),
@@ -397,6 +381,94 @@ mod tests {
             similarity_threshold: threshold,
             batch_limit,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn choice_key_consolidation_preserves_holders_and_merges_safe_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = StoreHandle::start(dir.path().join("choices.db"), DIM, 2).unwrap();
+        let ns = Namespace::Global;
+        let mut plain = vnote(&ns, "same", 10);
+        plain.created_at -= chrono::Duration::seconds(2);
+        let mut holder = vnote(&ns, "same", 2);
+        holder.choice_key = Some("http".into());
+        let mut other = vnote(&ns, "same", 1);
+        other.choice_key = Some("transport".into());
+        for note in [&plain, &holder, &other] {
+            handle
+                .write(note.clone(), Some(vec![1.0; DIM]))
+                .await
+                .unwrap();
+        }
+        let before = handle.writer_ops_count();
+        let summary = run(&handle, &cfg(0.95, 10)).await.unwrap();
+        assert_eq!(summary.changed, 1);
+        assert_eq!(
+            handle.writer_ops_count() - before,
+            1,
+            "unsafe pair never sent to writer"
+        );
+        let retired = handle.get(ns.clone(), plain.id).await.unwrap().unwrap();
+        assert!(retired
+            .superseded_by
+            .as_ref()
+            .is_some_and(|id| id == &holder.id || id == &other.id));
+        for id in [holder.id, other.id] {
+            let live = handle.get(ns.clone(), id).await.unwrap().unwrap();
+            assert!(live.archived_at.is_none());
+        }
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn choice_key_after_consolidation_scan_skips_that_retirement_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = StoreHandle::start(dir.path().join("race.db"), DIM, 2).unwrap();
+        let ns = Namespace::Global;
+        let loser = vnote(&ns, "same", 2);
+        let winner = vnote(&ns, "same", 10);
+        let safe = vnote(&ns, "same", 1);
+        for note in [&loser, &winner, &safe] {
+            handle
+                .write(note.clone(), Some(vec![1.0; DIM]))
+                .await
+                .unwrap();
+        }
+        let candidates = handle.candidates_for_consolidation(10).await.unwrap();
+        handle
+            .update(
+                ns.clone(),
+                loser.id.clone(),
+                rb_types::MemoryUpdates {
+                    choice_key: Some(Some("http".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let summary = consolidate_candidates(&handle, &cfg(0.95, 10), candidates)
+            .await
+            .unwrap();
+        assert_eq!(summary.changed, 1);
+        assert_eq!(summary.skipped, 1);
+        let retired = handle.get(ns.clone(), safe.id).await.unwrap().unwrap();
+        assert_eq!(retired.superseded_by, Some(winner.id.clone()));
+        assert!(matches!(
+            handle
+                .supersede(ns.clone(), loser.id.clone(), winner.id.clone())
+                .await,
+            Err(rb_types::Error::InvalidArgument(_))
+        ));
+        for id in [loser.id, winner.id] {
+            assert!(handle
+                .get(ns.clone(), id)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .is_none());
+        }
+        handle.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

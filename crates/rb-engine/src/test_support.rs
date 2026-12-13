@@ -376,6 +376,9 @@ impl MemoryBackend for MockBackend {
             .get_mut(&id)
             .filter(|note| note.namespace == ns)
             .ok_or_else(|| rb_types::Error::NotFound(id.clone()))?;
+        if let Some(key) = updates.choice_key {
+            note.choice_key = key;
+        }
         if let Some(c) = updates.content {
             note.content = c;
         }

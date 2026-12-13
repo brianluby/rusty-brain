@@ -232,6 +232,7 @@ pub async fn retrieve<P: EmbeddingProvider>(
                         },
                         anchors: Vec::new(),
                         trust_class: None,
+                        choice_key: None,
                     })
                     .await?;
                 id_to_source.insert(id, source.clone());

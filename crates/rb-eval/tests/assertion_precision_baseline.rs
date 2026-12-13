@@ -46,6 +46,7 @@ async fn assert_class(class: &str) {
                     provenance: Provenance::default(),
                     anchors: Vec::new(),
                     trust_class: None,
+                    choice_key: None,
                 })
                 .await
                 .unwrap();

@@ -184,6 +184,7 @@ async fn ingest<P: EmbeddingProvider>(
                 provenance: Default::default(),
                 anchors: Vec::new(),
                 trust_class: None,
+                choice_key: None,
             })
             .await?;
         // Apply the authored confidence (no-op at the 1.0 default).

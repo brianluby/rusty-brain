@@ -440,6 +440,7 @@ pub async fn run_conversation<P: EmbeddingProvider>(
                 },
                 anchors: Vec::new(),
                 trust_class: None,
+                choice_key: None,
             })
             .await;
         match result {

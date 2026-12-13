@@ -130,6 +130,12 @@ fn publish_change_stamped(
     );
 }
 
+enum SupersedeMode {
+    Direct,
+    Duplicate,
+    PlannedDuplicate,
+}
+
 enum WriteCommand {
     Insert {
         note: Box<MemoryNote>,
@@ -248,7 +254,7 @@ enum WriteCommand {
         namespace: Namespace,
         old: MemoryId,
         new: MemoryId,
-        require_equivalence: bool,
+        mode: SupersedeMode,
         reply: oneshot::Sender<Result<Option<rb_store::DuplicateSupersede>>>,
     },
     /// Replace one memory's stored vector and stamp it to the current
@@ -1263,15 +1269,9 @@ impl StoreHandle {
         old: MemoryId,
         new: MemoryId,
     ) -> Result<()> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::Supersede {
-            namespace,
-            old,
-            new,
-            require_equivalence: false,
-            reply,
-        };
-        self.send_write(cmd, rx).await.map(|_| ())
+        self.supersede_inner(namespace, old, new, SupersedeMode::Direct)
+            .await
+            .map(|_| ())
     }
 
     /// Collapse only proven duplicates, rechecked in the writer transaction.
@@ -1282,12 +1282,34 @@ impl StoreHandle {
         old: MemoryId,
         new: MemoryId,
     ) -> Result<Option<rb_store::DuplicateSupersede>> {
+        self.supersede_inner(namespace, old, new, SupersedeMode::Duplicate)
+            .await
+    }
+
+    /// A key acquired after planning must invalidate the retirement, not reverse it.
+    pub(crate) async fn supersede_duplicate_planned(
+        &self,
+        namespace: Namespace,
+        old: MemoryId,
+        new: MemoryId,
+    ) -> Result<Option<rb_store::DuplicateSupersede>> {
+        self.supersede_inner(namespace, old, new, SupersedeMode::PlannedDuplicate)
+            .await
+    }
+
+    async fn supersede_inner(
+        &self,
+        namespace: Namespace,
+        old: MemoryId,
+        new: MemoryId,
+        mode: SupersedeMode,
+    ) -> Result<Option<rb_store::DuplicateSupersede>> {
         let (reply, rx) = oneshot::channel();
         let cmd = WriteCommand::Supersede {
             namespace,
             old,
             new,
-            require_equivalence: true,
+            mode,
             reply,
         };
         self.send_write(cmd, rx).await
@@ -2397,7 +2419,7 @@ fn writer_loop(
                 namespace,
                 old,
                 new,
-                require_equivalence,
+                mode,
                 reply,
             } => {
                 let mut applied = None;
@@ -2407,9 +2429,16 @@ fn writer_loop(
                     embedding_dim,
                     embedding_model.as_deref(),
                     |s| {
-                        if require_equivalence {
-                            applied = s.supersede_duplicate(&namespace, &old, &new)?;
-                            return Ok(());
+                        match mode {
+                            SupersedeMode::Duplicate => {
+                                applied = s.supersede_duplicate(&namespace, &old, &new)?;
+                                return Ok(());
+                            }
+                            SupersedeMode::PlannedDuplicate => {
+                                applied = s.supersede_duplicate_planned(&namespace, &old, &new)?;
+                                return Ok(());
+                            }
+                            SupersedeMode::Direct => {}
                         }
                         // Mirror the Update/Archive arms: verify BOTH memories live in
                         // the caller's namespace before mutating, so the primitive can

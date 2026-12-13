@@ -4205,6 +4205,187 @@ async fn remember_keyed(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choice_key_is_validated_and_canonicalized_before_request_id_lookup() {
+    use rb_proto::Response;
+    let daemon = RunningDaemon::start(2).await;
+    let mut client = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    // Bypass the typed setter: even raw frames must use the canonical digest.
+    let request = |choice_key: &str| {
+        serde_json::from_value(serde_json::json!({
+            "op": "Remember", "content": "use reqwest", "context": null,
+            "memory_type": "Insight", "importance": 5, "keywords": [], "tags": [],
+            "related_files": [], "choice_key": choice_key, "request_id": "choice-1"
+        }))
+        .unwrap()
+    };
+    let invalid = client.request(request(&"x".repeat(90))).await.unwrap();
+    assert!(matches!(invalid, Response::Error { kind, .. } if kind == "invalid_argument"));
+    assert!(client.list(None, 10).await.unwrap().is_empty());
+    let Response::Remembered { id, replay: false } =
+        client.request(request(" HTTP_Client ")).await.unwrap()
+    else {
+        panic!("expected a fresh write")
+    };
+    let retry = client.request(request("http-client")).await.unwrap();
+    assert!(matches!(retry, Response::Remembered { id: again, replay: true } if again == id));
+    let changed = client.request(request("other")).await.unwrap();
+    assert!(matches!(changed, Response::Error { kind, .. } if kind == "request_id_reused"));
+    assert!(matches!(
+        remember_keyed(&mut client, "choice-1", "use reqwest", &[], 5).await,
+        Err(Error::RequestIdReused { .. })
+    ));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choice_key_projections_conflicts_and_supersede_over_the_wire() {
+    let daemon = RunningDaemon::start(2).await;
+    let mut client = cli_client(&daemon.socket, &Namespace::Global)
+        .await
+        .unwrap();
+    client.set_next_choice_key("HTTP Client".into()).unwrap();
+    let old = store_plain(&mut client, "use hyper", 1.0).await;
+    let stored = client.get(old.clone()).await.unwrap().unwrap();
+    assert_eq!(stored.choice_key.as_deref(), Some("http-client"));
+    client.set_next_choice_key("HTTP_Client".into()).unwrap();
+    let conflict = remember_keyed(&mut client, "conflict", "use curl", &[], 5).await;
+    assert!(matches!(
+        conflict,
+        Err(Error::ChoiceKeyConflict { key, holder }) if key == "http-client" && holder == old
+    ));
+    let other = store_plain(&mut client, "reqwest unrelated note", 1.0).await;
+    let update = |choice_key| MemoryUpdates {
+        choice_key: Some(choice_key),
+        ..Default::default()
+    };
+    let conflict = client
+        .update(other.clone(), update(Some("http client".into())))
+        .await;
+    assert!(matches!(conflict, Err(Error::ChoiceKeyConflict { holder, .. }) if holder == old));
+
+    let tip = client
+        .remember_superseding(
+            "use reqwest".into(),
+            None,
+            MemoryType::ArchitectureDecision,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            old.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.get(old).await.unwrap().unwrap().superseded_by,
+        Some(tip.clone())
+    );
+    let filter = rb_types::RecallFilter {
+        choice_key: Some(" HTTP Client ".into()),
+        ..Default::default()
+    };
+    let listed = client.list_filtered(filter.clone(), 10).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, tip);
+    assert_eq!(listed[0].choice_key.as_deref(), Some("http-client"));
+    let (hits, ..) = client
+        .recall_filtered_with_status("reqwest".into(), filter, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, tip);
+    assert_eq!(hits[0].memory.choice_key, listed[0].choice_key);
+    let context = client.context().await.unwrap();
+    assert_eq!(context.stable[0].id, tip);
+    assert_eq!(context.stable[0].choice_key, listed[0].choice_key);
+    client.update(tip, update(None)).await.unwrap();
+    client
+        .update(other.clone(), update(Some("HTTP Client".into())))
+        .await
+        .unwrap();
+    let choices = client
+        .list_filtered(
+            rb_types::RecallFilter {
+                choices_only: true,
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].id, other);
+    assert_eq!(choices[0].choice_key.as_deref(), Some("http-client"));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choice_key_hook_write_is_not_collapsed_into_a_curated_duplicate() {
+    let daemon = RunningDaemon::start(2).await;
+    let mut hook = Client::connect_with_identity(
+        &daemon.socket,
+        Namespace::Global,
+        Some(ClientIdentity {
+            source: Some("hook".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let old = store_plain(&mut hook, "use reqwest", 0.7).await;
+    let mut curator = cli_client(&daemon.socket, &Namespace::Global)
+        .await
+        .unwrap();
+    curator
+        .update(
+            old.clone(),
+            MemoryUpdates {
+                human_curated: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    hook.set_next_choice_key("http-client".into()).unwrap();
+    let new = store_plain(&mut hook, "use reqwest", 0.7).await;
+    assert_ne!(new, old);
+    assert_eq!(hook.list(None, 10).await.unwrap().len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn choice_key_hook_duplicate_keeps_the_holder_in_either_order() {
+    let daemon = RunningDaemon::start(2).await;
+    let mut hook = Client::connect_with_identity(
+        &daemon.socket,
+        Namespace::Global,
+        Some(ClientIdentity {
+            source: Some("hook".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let plain = store_plain(&mut hook, "use reqwest", 0.7).await;
+    hook.set_next_choice_key("http-client".into()).unwrap();
+    let holder = store_plain(&mut hook, "use reqwest", 0.7).await;
+    assert_eq!(
+        hook.get(plain).await.unwrap().unwrap().superseded_by,
+        Some(holder.clone())
+    );
+    let next = store_plain(&mut hook, "use reqwest", 0.7).await;
+    assert_eq!(next, holder);
+    hook.set_next_choice_key("transport".into()).unwrap();
+    let other = store_plain(&mut hook, "use reqwest", 0.7).await;
+    assert_ne!(other, holder);
+    assert_eq!(hook.list(None, 10).await.unwrap().len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_id_replays_an_identical_write_and_rejects_a_changed_one() {
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("idem".to_string());
@@ -4290,6 +4471,7 @@ async fn request_id_is_validated_and_a_failed_write_does_not_consume_it() {
         human_curated: None,
         allow_curated_supersede: None,
         legacy_unknown: None,
+        choice_key: None,
         request_id: Some("has space".into()),
     };
     assert!(matches!(
@@ -4532,6 +4714,7 @@ async fn anchor_hashes_are_stored_validated_and_observed_over_the_wire() {
             human_curated: None,
             allow_curated_supersede: None,
             legacy_unknown: None,
+            choice_key: None,
             request_id: None,
         })
         .await

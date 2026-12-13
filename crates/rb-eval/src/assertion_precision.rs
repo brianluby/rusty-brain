@@ -178,6 +178,7 @@ pub async fn run_committed() -> anyhow::Result<PrecisionReport> {
                     provenance: Provenance::default(),
                     anchors: Vec::new(),
                     trust_class: None,
+                    choice_key: None,
                 })
                 .await?;
             // Compose uses real heuristic enrichment + production document embeddings.

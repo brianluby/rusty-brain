@@ -23,6 +23,7 @@ const DURABLE_KEYWORD_SCORE_FLOOR: f32 = 0.15;
 /// the connection-scoped provenance the daemon resolves at handshake (W0.5).
 pub struct RememberInput {
     pub content: String,
+    pub choice_key: Option<String>,
     pub context: Option<String>,
     pub memory_type: MemoryType,
     pub importance: u8,
@@ -440,6 +441,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             input.memory_type,
             input.importance,
         );
+        note.choice_key = input
+            .choice_key
+            .as_deref()
+            .map(rb_types::normalize_choice_key)
+            .transpose()?;
         note.human_curated = input.human_curated;
         // Determinism hook: under a pinned clock the write stamps are the
         // pinned instant, keeping recency deltas reproducible (eval only).
@@ -1339,8 +1345,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
     pub async fn update(
         &self,
         id: MemoryId,
-        updates: rb_types::MemoryUpdates,
+        mut updates: rb_types::MemoryUpdates,
     ) -> rb_types::Result<()> {
+        if let Some(Some(key)) = &mut updates.choice_key {
+            *key = rb_types::normalize_choice_key(key)?;
+        }
         if updates.content.is_some() {
             // Validation-class error: error_map forwards the message verbatim so
             // MCP clients see actionable guidance instead of "internal error".
@@ -1629,7 +1638,43 @@ mod tests {
             // Direct engine caller: no daemon-derivation, the compose seam
             // applies the channel's context default (agent_attested).
             trust_class: None,
+            choice_key: None,
         }
+    }
+
+    #[tokio::test]
+    async fn choice_key_rejects_invalid_writes_and_update_preserves_sets_or_clears() {
+        let eng = engine();
+        let mut invalid = input("bad key", 5);
+        invalid.choice_key = Some("x".repeat(90));
+        assert!(matches!(
+            eng.remember(invalid).await,
+            Err(rb_types::Error::InvalidArgument(_))
+        ));
+        assert_eq!(eng.backend.count(), 0);
+
+        let id = eng.remember(input("use reqwest", 5)).await.unwrap();
+        let update = |choice_key| rb_types::MemoryUpdates {
+            choice_key,
+            ..Default::default()
+        };
+        eng.update(id.clone(), update(Some(Some(" HTTP Client ".into()))))
+            .await
+            .unwrap();
+        eng.update(id.clone(), update(None)).await.unwrap();
+        assert!(matches!(
+            eng.update(id.clone(), update(Some(Some("bad!".into()))))
+                .await,
+            Err(rb_types::Error::InvalidArgument(_))
+        ));
+        let filter = rb_types::RecallFilter {
+            choice_key: Some("HTTP_Client".into()),
+            ..Default::default()
+        };
+        let notes = eng.list(&filter, 1).await.unwrap();
+        assert_eq!(notes[0].choice_key.as_deref(), Some("http-client"));
+        eng.update(id, update(Some(None))).await.unwrap();
+        assert!(eng.list(&filter, 1).await.unwrap().is_empty());
     }
 
     /// Vikunja #102 (#88 test 13, engine half): `list_as_of` fetches one row

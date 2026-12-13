@@ -45,6 +45,7 @@ async fn remember(
             provenance: Provenance::default(),
             anchors: Vec::new(),
             trust_class: None,
+            choice_key: None,
         })
         .await
         .unwrap()

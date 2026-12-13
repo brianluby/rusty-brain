@@ -47,6 +47,7 @@ async fn ingest<P: EmbeddingProvider>(
                 provenance: Default::default(),
                 anchors: Vec::new(),
                 trust_class: None,
+                choice_key: None,
             })
             .await
             .expect("remember");

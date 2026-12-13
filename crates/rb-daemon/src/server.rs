@@ -1575,6 +1575,17 @@ where
         }
         ReviewAction::Merge => {
             let (a, b) = (&notes[0], &notes[1]);
+            // A review merge retires both originals. Only a superseding write
+            // can transfer a choice key to its replacement.
+            if a.choice_key.is_some() || b.choice_key.is_some() {
+                let reason =
+                    "merge would retire a choice holder; use a superseding write".to_string();
+                return Err(if explicit {
+                    Error::InvalidArgument(reason)
+                } else {
+                    Error::StalePlan(reason)
+                });
+            }
             // Quarantine is demotion, never laundering (PR #89 review):
             // `peek` does not filter quarantined rows, and a merged row is
             // composed fresh under THIS connection's channel — merging a
@@ -1651,6 +1662,7 @@ where
                     // agent-attested near-duplicate ride a measured row's
                     // class, the exact self-promotion the ladder forbids.
                     trust_class: Some(a.trust_class.min(b.trust_class)),
+                    choice_key: None,
                     anchors,
                 })
                 .await?;
@@ -2096,6 +2108,7 @@ where
             human_curated,
             allow_curated_supersede,
             request_id,
+            choice_key,
         } => {
             // Idempotent writes (openspec `idempotent-writes`): validate the
             // id and digest every caller-supplied field BEFORE anything is
@@ -2105,6 +2118,14 @@ where
             let request_key = match request_id {
                 None => None,
                 Some(request_id) => {
+                    let canonical_choice = match choice_key
+                        .as_deref()
+                        .map(rb_types::normalize_choice_key)
+                        .transpose()
+                    {
+                        Ok(key) => key,
+                        Err(e) => return error_to_response(e),
+                    };
                     let args = Request::Remember {
                         legacy_unknown,
                         content: content.clone(),
@@ -2121,6 +2142,7 @@ where
                         human_curated,
                         allow_curated_supersede,
                         request_id: None,
+                        choice_key: canonical_choice,
                     };
                     let canonical = match serde_json::to_vec(&args) {
                         Ok(bytes) => bytes,
@@ -2160,6 +2182,7 @@ where
                 provenance: provenance.clone(),
                 anchors,
                 trust_class: Some(trust_class),
+                choice_key,
             };
             let allow_curated_supersede = allow_curated_supersede.unwrap_or(false);
             if allow_curated_supersede && supersedes.is_none() {
@@ -2196,8 +2219,7 @@ where
                 // memory id and skips the post-write hook dedup.
                 Ok((id, true)) => Response::Remembered { id, replay: true },
                 Ok((mut id, false)) => {
-                    // Automatic hook dedup remains separately guarded in the
-                    // transactional store seam.
+                    // The store rechecks eligibility and keeps the sole protected holder.
                     if provenance.origin_source.as_deref() == Some("hook") {
                         let written = id.clone();
                         id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
@@ -3836,15 +3858,16 @@ mod tests {
             ..Default::default()
         };
 
-        // Two independent dup pairs => two planned merges.
-        let mut ids = Vec::new();
+        // Three independent dup pairs => three planned merges.
         for content in [
             "first duplicated remark",
             "first duplicated remark",
             "second duplicated remark",
             "second duplicated remark",
+            "third duplicated remark",
+            "third duplicated remark",
         ] {
-            let id = engine
+            engine
                 .remember(rb_engine::RememberInput {
                     legacy_unknown: false,
                     content: content.to_string(),
@@ -3859,10 +3882,10 @@ mod tests {
                     provenance: provenance.clone(),
                     anchors: vec![],
                     trust_class: None,
+                    choice_key: None,
                 })
                 .await
                 .unwrap();
-            ids.push(id);
         }
 
         let params = rb_store::ReviewQueueParams {
@@ -3877,12 +3900,47 @@ mod tests {
             .iter()
             .filter(|i| i.reason == rb_types::ReviewReason::NearDuplicate)
             .count();
-        assert_eq!(dup_items, 2, "both pairs planned: {plan:?}");
+        assert_eq!(dup_items, 3, "all pairs planned: {plan:?}");
 
         // Concurrent-resolution simulation: archive one member of the FIRST
         // planned pair after the plan was generated.
         let stale_member = plan.items[0].members[0].id.clone();
         engine.delete(stale_member).await.unwrap();
+
+        // A key assigned after planning invalidates a second merge. A fresh
+        // queue must not offer it, and an explicit merge must fail validation.
+        let pair: Vec<_> = plan.items[1].members.iter().map(|m| m.id.clone()).collect();
+        engine
+            .update(
+                pair[0].clone(),
+                rb_types::MemoryUpdates {
+                    choice_key: Some(Some("http".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fresh = handle.review_plan(ns.clone(), params).await.unwrap();
+        assert_eq!(fresh.totals.near_duplicates, 1);
+        assert!(fresh
+            .items
+            .iter()
+            .filter(|item| item.reason == rb_types::ReviewReason::NearDuplicate)
+            .all(|item| item.members.iter().all(|m| !pair.contains(&m.id))));
+        let direct = apply_review_action(
+            &engine,
+            &handle,
+            &provenance,
+            &ns,
+            rb_types::ReviewReason::NearDuplicate,
+            &pair,
+            &rb_types::ReviewAction::Merge,
+            params.threshold,
+            true,
+            None,
+        )
+        .await;
+        assert!(matches!(direct, Err(Error::InvalidArgument(_))));
 
         let outcome = execute_review_plan(
             &engine,
@@ -3900,7 +3958,16 @@ mod tests {
             "a benign collision must not fail the pass: {outcome:?}"
         );
         assert_eq!(outcome.merged, 1, "the live pair still merges");
-        assert_eq!(outcome.skipped, 1, "the stale item is counted as skipped");
+        assert_eq!(outcome.skipped, 2, "both stale items are skipped");
+        for id in pair {
+            assert!(engine
+                .peek(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .is_none());
+        }
 
         handle.shutdown().await;
     }
