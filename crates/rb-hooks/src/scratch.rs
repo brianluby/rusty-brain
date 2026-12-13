@@ -368,16 +368,29 @@ impl Scratch {
             options.mode(0o600);
         }
         let file = options.open(directory.join(LOCK_FILE)).ok()?;
-        let deadline = Instant::now() + Duration::from_millis(100);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(file),
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
+        let modified = || self.path.metadata().and_then(|m| m.modified()).ok();
+        let mut last_write = modified();
+        let start = Instant::now();
+        for turn in 1..=5 {
+            let deadline = start + Duration::from_millis(100 * turn);
+            loop {
+                match file.try_lock() {
+                    Ok(()) => return Some(file),
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => break,
+                    Err(_) => return None,
                 }
-                Err(_) => return None,
             }
+            // A busy session can outwait one turn; a stalled writer gets no extension.
+            let current = modified()?;
+            if last_write == Some(current) {
+                break;
+            }
+            last_write = Some(current);
         }
+        None
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -705,6 +718,25 @@ mod tests {
             .expect("update waited for the watchdog");
         assert!(!settled);
         assert_eq!(s.read(), before);
+    }
+
+    #[test]
+    fn a_busy_scratch_gets_another_turn_while_writes_are_landing() {
+        let (_dir, s) = scratch();
+        let lock = s.lock().unwrap();
+        let other = Scratch::at(s.path.clone());
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            other.write(&ScratchData {
+                files: vec!["first.rs".into()],
+                ..Default::default()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(lock);
+        });
+        s.append(Kind::File, "second.rs");
+        writer.join().unwrap();
+        assert_eq!(s.read().files, ["first.rs", "second.rs"]);
     }
 
     #[test]
