@@ -398,6 +398,7 @@ mod tests {
 
     fn sample_note(summary: &str, content: &str, mt: MemoryType, imp: u8) -> MemoryNote {
         MemoryNote {
+            choice_key: None,
             legacy_unknown: false,
             id: MemoryId::new(),
             namespace: Namespace::Project("test".into()),

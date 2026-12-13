@@ -50,7 +50,7 @@
 
 ## 6. Choice keys
 
-- [ ] 6.1 Add the nullable `choice_key` column and a partial unique index over namespace and key for active rows; verify the fresh-database CI build and that existing rows load with no key
+- [x] 6.1 Add the nullable `choice_key` column and a partial unique index over namespace and key for active rows; verify the fresh-database CI build and that existing rows load with no key
 - [ ] 6.2 Add the optional key to remember and update with normalization and validation, and return it from get, list, recall and context; verify normalization and rejection tests
 - [ ] 6.3 Map a uniqueness violation to `choice_key_conflict` naming the holder for remember, update and restore; verify tests for a second holder, the same key in two namespaces, an update collision and a per-item restore rejection
 - [ ] 6.4 Make keyed supersede a single transaction with key inheritance while keeping the existing two-step path for unkeyed memories and the curated-supersede guard; verify tests for key transfer, inheritance, the curated guard and an injected mid-supersede failure leaving one active holder

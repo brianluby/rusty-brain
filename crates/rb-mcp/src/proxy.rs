@@ -323,6 +323,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             let updates = MemoryUpdates {
                 content: opt_string(args, "content")?,
                 summary: opt_string(args, "summary")?,
+                choice_key: None,
                 importance: opt_importance(args, "importance")?,
                 tags,
                 context: opt_string(args, "context")?,

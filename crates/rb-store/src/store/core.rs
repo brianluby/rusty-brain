@@ -1094,6 +1094,7 @@ fn row_to_bare_note(row: &rusqlite::Row<'_>) -> Result<MemoryNote> {
         keywords: parse_json_array(&g("keywords")?)?,
         tags: parse_json_array(&g("tags")?)?,
         human_curated: gi("human_curated")? != 0,
+        choice_key: go("choice_key")?,
         context: g("context")?,
         memory_type,
         importance: gi("importance")? as u8,
@@ -1475,7 +1476,7 @@ fn build_list_filtered_query(
                 related_files, access_count, last_accessed_at, archived_at,
                 superseded_by, embedding_model, embedding_input_version,
                 origin_user, origin_host, origin_agent, origin_source, session_id,
-                origin_channel, trust_class, human_curated, legacy_unknown
+                origin_channel, trust_class, human_curated, legacy_unknown, choice_key
          FROM memories m WHERE {predicate}"
     );
     params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
@@ -1645,7 +1646,7 @@ impl Store for SqliteStore {
                         related_files, access_count, last_accessed_at, archived_at,
                         superseded_by, embedding_model, embedding_input_version,
                         origin_user, origin_host, origin_agent, origin_source, session_id,
-                        origin_channel, trust_class, human_curated, legacy_unknown
+                        origin_channel, trust_class, human_curated, legacy_unknown, choice_key
                  FROM memories WHERE memory_id = ?1",
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
@@ -2292,7 +2293,7 @@ impl Store for SqliteStore {
                             related_files, access_count, last_accessed_at, archived_at,
                             superseded_by, embedding_model, embedding_input_version,
                             origin_user, origin_host, origin_agent, origin_source, session_id,
-                            origin_channel, trust_class, human_curated, legacy_unknown
+                            origin_channel, trust_class, human_curated, legacy_unknown, choice_key
                      FROM memories
                      WHERE namespace = ?1 AND memory_id IN ({})",
                     numbered_placeholders(2, chunk.len())
@@ -2386,7 +2387,7 @@ impl Store for SqliteStore {
                             related_files, access_count, last_accessed_at, archived_at,
                             superseded_by, embedding_model, embedding_input_version,
                             origin_user, origin_host, origin_agent, origin_source, session_id,
-                            origin_channel, trust_class, human_curated, legacy_unknown
+                            origin_channel, trust_class, human_curated, legacy_unknown, choice_key
                      FROM memories
                      WHERE archived_at IS NULL
                        AND (embedding_model <> ?1 OR embedding_input_version <> ?2)
@@ -4358,6 +4359,7 @@ mod update_tests {
             context: Some("new context".into()),
             confidence: Some(0.4),
             human_curated: None,
+            choice_key: None,
         };
         store.update_memory(&m.id, &updates).unwrap();
 

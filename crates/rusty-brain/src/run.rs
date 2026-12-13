@@ -50,6 +50,8 @@ fn build_recall_filter(
     anchors: Vec<rb_types::AnchorFilter>,
 ) -> rb_types::RecallFilter {
     rb_types::RecallFilter {
+        choice_key: None,
+        choices_only: false,
         trust_classes: Vec::new(),
         types: memory_type.into_iter().collect(),
         tags,
@@ -657,6 +659,7 @@ async fn run_client(
         } => {
             let id = parse_id(&id).context("invalid memory id")?;
             let updates = rb_types::MemoryUpdates {
+                choice_key: None,
                 content: None,
                 summary,
                 importance,
