@@ -16,7 +16,7 @@
 //! store path uses).
 
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +35,7 @@ const MAX_FAILURES: usize = 50;
 /// bloat the file. Head-kept with no marker — the scratch is internal, never
 /// shown to the model; the folded summary is what carries forward.
 const MAX_ENTRY_CHARS: usize = 500;
-/// Most memories kept in a session's read set. Once full, a new id is not
-/// added; ids already present are still refreshed.
+/// Most memories kept in a session's read set, by the same priority as links.
 const MAX_READ_SET: usize = 500;
 /// Most read-set memories a session summary is linked to.
 pub const MAX_READ_LINKS: usize = 50;
@@ -95,6 +94,12 @@ pub struct ReadEntry {
     pub at: u64,
 }
 
+impl ReadEntry {
+    fn priority(&self) -> (bool, u64) {
+        (self.channel == ReadChannel::Recalled, self.at)
+    }
+}
+
 /// The fold-once-per-session capture buffer, persisted as JSON.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScratchData {
@@ -151,12 +156,7 @@ impl ScratchData {
     /// most recently surfaced first.
     pub fn link_targets(&self) -> Vec<String> {
         let mut entries: Vec<&ReadEntry> = self.read_set.iter().collect();
-        entries.sort_by_key(|entry| {
-            (
-                entry.channel != ReadChannel::Recalled,
-                std::cmp::Reverse(entry.at),
-            )
-        });
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority()));
         entries
             .into_iter()
             .take(MAX_READ_LINKS)
@@ -341,10 +341,12 @@ impl Scratch {
     ///
     /// The lock is an advisory lock on one file shared by the scratch
     /// directory, held only for local file I/O (never across a daemon call)
-    /// and released when the process exits. Best-effort like the scratch
-    /// itself: if the lock cannot be taken the round still runs.
+    /// and released when the handle closes. Skip the round rather than
+    /// overwrite another writer's changes if the lock cannot be taken.
     fn update(&self, change: impl FnOnce(ScratchData) -> Option<ScratchData>) -> bool {
-        let _lock = self.lock();
+        let Some(_lock) = self.lock() else {
+            return false;
+        };
         match change(self.read()) {
             Some(data) => {
                 self.write(&data);
@@ -354,8 +356,7 @@ impl Scratch {
         }
     }
 
-    /// Take the scratch directory's lock, blocking until it is free. `None`
-    /// when the lock file cannot be opened or locked.
+    /// Allow overlapping writers a short turn without waiting on a stalled hook.
     fn lock(&self) -> Option<std::fs::File> {
         let directory = self.path.parent()?;
         create_private_dir(directory).ok()?;
@@ -367,8 +368,16 @@ impl Scratch {
             options.mode(0o600);
         }
         let file = options.open(directory.join(LOCK_FILE)).ok()?;
-        file.lock().ok()?;
-        Some(file)
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(file),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
+        }
     }
 
     /// Append one observation of `kind`. Repeats coalesce; the per-category cap
@@ -514,10 +523,19 @@ impl Scratch {
                             entry.channel = ReadChannel::Recalled;
                         }
                     }
-                    None if data.read_set.len() < MAX_READ_SET => {
-                        data.read_set.push(ReadEntry { id, channel, at });
+                    None => {
+                        let new = ReadEntry { id, channel, at };
+                        if data.read_set.len() < MAX_READ_SET {
+                            data.read_set.push(new);
+                        } else if let Some(weakest) = data
+                            .read_set
+                            .iter_mut()
+                            .min_by_key(|entry| entry.priority())
+                            .filter(|entry| entry.priority() < new.priority())
+                        {
+                            *weakest = new;
+                        }
                     }
-                    None => {}
                 }
             }
             Some(data)
@@ -664,6 +682,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Scratch::at(dir.path().join("scratch.json"));
         (dir, s)
+    }
+
+    #[test]
+    fn a_stalled_lock_holder_does_not_block_or_allow_an_unlocked_update() {
+        let (_dir, s) = scratch();
+        s.append(Kind::File, "keep.rs");
+        let before = s.read();
+        let lock = s.lock().unwrap();
+        let (done, watchdog) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let result = watchdog.recv_timeout(Duration::from_secs(1));
+            drop(lock);
+            result
+        });
+
+        let settled = s.settle_fold(0, 1, None, true);
+        let _ = done.send(());
+        holder
+            .join()
+            .unwrap()
+            .expect("update waited for the watchdog");
+        assert!(!settled);
+        assert_eq!(s.read(), before);
+    }
+
+    #[test]
+    fn an_unopenable_lock_file_skips_the_update() {
+        let (dir, s) = scratch();
+        std::fs::create_dir(dir.path().join(LOCK_FILE)).unwrap();
+        s.append(Kind::File, "unlocked.rs");
+        assert!(!s.path.exists());
     }
 
     /// PR #121 review: writers in separate hook processes must not lose each
@@ -1121,6 +1170,47 @@ mod tests {
         expected.extend(injected.iter().rev().take(MAX_READ_LINKS - 5).cloned());
         assert_eq!(targets, expected);
         assert!(ScratchData::default().link_targets().is_empty());
+    }
+
+    #[test]
+    fn a_full_read_set_evicts_the_oldest_injection_for_a_new_recall() {
+        let (_d, s) = scratch();
+        let injected: Vec<_> = (0..MAX_READ_SET).map(|_| id()).collect();
+        s.record_reads(ReadChannel::Injected, injected.clone());
+        let new_id = id();
+        s.record_reads(ReadChannel::Recalled, [new_id.clone()]);
+        let data = s.read();
+        assert_eq!(data.link_targets()[0], new_id);
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        assert!(!data.read_set.iter().any(|entry| entry.id == injected[0]));
+
+        // Refresh the oldest injection before adding another distinct one.
+        let latest = id();
+        s.record_reads(ReadChannel::Injected, [injected[1].clone(), latest.clone()]);
+        let data = s.read();
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        assert!(!data.read_set.iter().any(|entry| entry.id == injected[2]));
+        assert_eq!(
+            data.link_targets()[..3],
+            [new_id, latest, injected[1].clone()]
+        );
+    }
+
+    #[test]
+    fn a_full_recalled_set_rejects_injections_but_keeps_newer_recalls() {
+        let (_d, s) = scratch();
+        let recalled: Vec<_> = (0..MAX_READ_SET).map(|_| id()).collect();
+        s.record_reads(ReadChannel::Recalled, recalled.clone());
+        let before = s.read();
+        s.record_reads(ReadChannel::Injected, [id()]);
+        assert_eq!(s.read().read_set, before.read_set);
+
+        let latest = id();
+        s.record_reads(ReadChannel::Recalled, [latest.clone()]);
+        let data = s.read();
+        assert_eq!(data.link_targets()[0], latest);
+        assert_eq!(data.read_set.len(), MAX_READ_SET);
+        assert!(!data.read_set.iter().any(|entry| entry.id == recalled[0]));
     }
 
     #[test]
