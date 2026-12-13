@@ -90,11 +90,16 @@ impl SqliteStore {
                 return Ok((KeyedWrite::Replay(record.replay(key)?), None));
             }
             let seqs = match supersedes {
-                Some((old, allow_curated_supersede)) => {
-                    self.insert_superseding_tx_body(note, embedding, old, allow_curated_supersede)?
-                }
+                Some((old, allow_curated_supersede)) => self.insert_superseding_tx_body(
+                    note,
+                    embedding,
+                    old,
+                    allow_curated_supersede,
+                    true,
+                )?,
                 None => {
-                    self.insert_memory_tx_body(note, embedding)?;
+                    let stamped = super::core::recorded_at(note, chrono::Utc::now());
+                    self.insert_memory_tx_body(&stamped, embedding)?;
                     let created = self
                         .latest_oplog_seq_for(&note.id)?
                         .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
@@ -189,6 +194,33 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn keyed_writes_stamp_membership_at_insert_and_handoff() {
+        let s = store();
+        let ns = Namespace::Project("req".into());
+        let mut old = note(&ns, "old");
+        old.created_at = chrono::Utc::now() - chrono::Duration::days(1);
+        let mut new = note(&ns, "new");
+        new.created_at = old.created_at;
+        let before = chrono::Utc::now().timestamp();
+        s.insert_memory_keyed(&old, None, None, &key("first", "a"), before)
+            .unwrap();
+        s.insert_memory_keyed(
+            &new,
+            None,
+            Some((&old.id, false)),
+            &key("next", "b"),
+            before,
+        )
+        .unwrap();
+        let stored = s.get_memory(&old.id).unwrap().unwrap();
+        assert!(stored.created_at.timestamp() >= before);
+        assert_eq!(
+            stored.archived_at,
+            Some(s.get_memory(&new.id).unwrap().unwrap().created_at)
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! `SqliteStore`: the concrete `Store` backed by SQLite + sqlite-vec.
 
 mod anchors;
+#[cfg(test)]
+mod as_of_tests;
 mod core;
 mod history;
 mod internal;
