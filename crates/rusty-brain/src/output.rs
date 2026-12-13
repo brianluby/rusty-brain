@@ -97,12 +97,14 @@ fn choice_label(note: &MemoryNote) -> String {
     let Some(key) = &note.choice_key else {
         return String::new();
     };
-    let archived = if note.archived_at.is_some() {
+    let status = if note.archived_at.is_some() {
         " [archived]"
+    } else if note.superseded_by.is_some() {
+        " [superseded]"
     } else {
         ""
     };
-    format!(" [choice: {key}]{archived}")
+    format!(" [choice: {key}]{status}")
 }
 
 /// Comma-joined anchor labels (`file:src/a.rs:3-9, commit:abc123`) — the one
@@ -372,10 +374,13 @@ pub fn render_import_plan(items: &[ImportItem], json: bool) -> String {
 /// include duplicate probes.
 pub fn render_import_result(
     batch_id: &str,
-    counts: ImportCounts,
+    mut counts: ImportCounts,
     dry_run: bool,
     json: bool,
 ) -> String {
+    for rejection in &mut counts.rejected {
+        rejection.source = redact(&rejection.source);
+    }
     if json {
         let mut result = serde_json::json!({
             "batch": batch_id,
@@ -401,7 +406,10 @@ pub fn render_import_result(
     for rejection in counts.rejected {
         out.push_str(&format!(
             "\nRejected {}: {}: {} is already held by {}",
-            rejection.source, rejection.code, rejection.key, rejection.holder
+            terminal_text(&rejection.source),
+            rejection.code,
+            rejection.key,
+            rejection.holder
         ));
     }
     if !dry_run && counts.new > 0 {
@@ -1586,6 +1594,36 @@ mod tests {
         n.contested = true;
         let out = render_notes(std::slice::from_ref(&n), false);
         assert!(out.contains("[contested]"), "contested marker shown: {out}");
+    }
+
+    #[test]
+    fn choice_label_marks_imported_predecessors() {
+        let mut n = note("old", 5);
+        n.choice_key = Some("transport".into());
+        assert_eq!(choice_label(&n), " [choice: transport]");
+        n.superseded_by = Some(rb_types::MemoryId::new());
+        assert_eq!(choice_label(&n), " [choice: transport] [superseded]");
+        n.archived_at = Some(chrono::Utc::now());
+        assert_eq!(choice_label(&n), " [choice: transport] [archived]");
+    }
+
+    #[test]
+    fn choice_rejections_protect_source_labels() {
+        let token = format!("sk-proj-{}", "A".repeat(40));
+        let counts = ImportCounts {
+            failed: 1,
+            rejected: vec![crate::import::ChoiceKeyRejection {
+                source: format!("restore\x1b[2J {token}"),
+                code: "choice_key_conflict",
+                key: "transport".into(),
+                holder: rb_types::MemoryId::new(),
+            }],
+            ..Default::default()
+        };
+        let human = render_import_result("test", counts.clone(), false, false);
+        let json = render_import_result("test", counts, false, true);
+        assert!(!human.contains(&token) && !json.contains(&token));
+        assert!(human.contains(r"restore\u{1b}[2J"));
     }
 
     #[test]
