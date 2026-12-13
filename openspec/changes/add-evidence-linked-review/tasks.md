@@ -51,18 +51,18 @@
 ## 6. Choice keys
 
 - [x] 6.1 Add the nullable `choice_key` column and a partial unique index over namespace and key for active rows; verify the fresh-database CI build and that existing rows load with no key
-- [ ] 6.2 Add the optional key to remember and update with normalization and validation, and return it from get, list, recall and context; verify normalization and rejection tests
-- [ ] 6.3 Map a uniqueness violation to `choice_key_conflict` naming the holder for remember, update and restore; verify tests for a second holder, the same key in two namespaces, an update collision and a per-item restore rejection
-- [ ] 6.4 Make keyed supersede a single transaction with key inheritance while keeping the existing two-step path for unkeyed memories and the curated-supersede guard; verify tests for key transfer, inheritance, the curated guard and an injected mid-supersede failure leaving one active holder
-- [ ] 6.5 Release the key on archive, forget and key-clearing update, and fail namespace rename closed when it would merge two holders; verify tests for each path
-- [ ] 6.6 Add `rusty-brain choices` with key filtering and history, and `--choice-key` on remember; verify CLI tests for listing and for a twice-superseded revision chain
-- [ ] 6.7 Add `rusty-brain choices --conflicts` using one project-bound and one global-bound connection; verify tests for diverging holders listed, identical holders omitted and no memory from another project namespace appearing
-- [ ] 6.8 Document choice keys and conflict listing and verify the documented commands run as written
+- [x] 6.2 Add the optional key to remember and update with normalization and validation, and return it from get, list, recall and context; verify normalization and rejection tests
+- [x] 6.3 Map a uniqueness violation to `choice_key_conflict` naming the holder for remember, update and restore; verify tests for a second holder, the same key in two namespaces, an update collision and a per-item restore rejection
+- [x] 6.4 Make keyed supersede a single transaction with key inheritance while keeping the existing two-step path for unkeyed memories and the curated-supersede guard; verify tests for key transfer, inheritance, the curated guard and an injected mid-supersede failure leaving one active holder
+- [x] 6.5 Release the key on archive, forget and key-clearing update, and fail namespace rename closed when it would merge two holders; verify tests for each path
+- [x] 6.6 Add `rusty-brain choices` with key filtering and history, and `--choice-key` on remember; verify CLI tests for listing and for a twice-superseded revision chain
+- [x] 6.7 Add `rusty-brain choices --conflicts` using one project-bound and one global-bound connection; verify tests for diverging holders listed, identical holders omitted and no memory from another project namespace appearing
+- [x] 6.8 Document choice keys and conflict listing and verify the documented commands run as written
 
 ## 7. Integration checks
 
 - [ ] 7.1 Run an end-to-end scenario on a temp repo: capture a session, edit an anchored file, verify, reaffirm, supersede a memory the summary derived from, and confirm the summary is flagged; verify the scripted scenario passes in CI
-- [ ] 7.2 Run the full workspace test suite, clippy and fmt, plus the golden and held-out replays, and verify all pass with no ranking change
+- [x] 7.2 Run the full workspace test suite, clippy and fmt, plus the golden and held-out replays, and verify all pass with no ranking change
 
 ## Workflow follow-up
 
