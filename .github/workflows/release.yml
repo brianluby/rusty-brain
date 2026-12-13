@@ -63,11 +63,10 @@ jobs:
         with:
           toolchain: 1.100.0
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
-        with:
-          key: ${{ matrix.target }}
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p rusty-brain -p rb-hooks -p rb-install
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p rusty-brain -p rb-hooks -p rb-install
       - name: Package tarball
         run: |
           set -euo pipefail
@@ -130,10 +129,8 @@ jobs:
       - name: Generate SHA256SUMS
         run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
       - name: Create GitHub release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          draft: false
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes dist/*.tar.gz dist/SHA256SUMS

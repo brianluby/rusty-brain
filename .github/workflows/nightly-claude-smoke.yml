@@ -70,17 +70,12 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked -p rusty-brain -p rb-hooks -p rb-install
 
-      # DELIBERATELY UNPINNED (recorded trade-off): tracking whatever version
-      # npm serves is the point of a smoke against the real CLI — a pinned
-      # version would stop catching the breakage class this job exists for
-      # (Claude Code changing hook/headless behavior under us). The exposure
-      # (a compromised release runs with the spend-capped key in env) is
-      # bounded by the $1 budget and the log scrub below; revisit if the
-      # supply-chain calculus changes.
-      - name: Install Claude Code CLI
+      - name: Install locked Claude Code CLI
+        working-directory: scripts/claude-ci
         run: |
-          npm install -g @anthropic-ai/claude-code
-          claude --version
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/claude --version
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Run the smoke (capture -> idle -> recall + planted-secret DB grep)
         env:

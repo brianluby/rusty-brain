@@ -99,6 +99,16 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Claude Code CLI
+        working-directory: scripts/claude-ci
+        run: |
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/claude --version
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
       - name: Preflight - bare claude session probe (prints result record, no secrets)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.LITELLM_API_KEY }}
@@ -109,7 +119,6 @@ jobs:
           # key/billing/model-access errors from harness (hooks/daemon) errors.
           # Only the stream-json system/result records are printed; they carry
           # no key material.
-          npm install -g @anthropic-ai/claude-code
           export ANTHROPIC_BASE_URL="${LITELLM_BASE_URL%/}"
           export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL%/v1}"
           probe_home="$(mktemp -d)"
@@ -157,9 +166,6 @@ jobs:
               sys.exit(1)
           '
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # Rust 1.100.0
         with:
           toolchain: 1.100.0
