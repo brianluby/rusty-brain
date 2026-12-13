@@ -40,6 +40,14 @@ From the senior-PM product review. Ordered by leverage (Tier 1 = activation/rete
 | 9 | 3 | [Search and filter parity](2026-07-02-search-filter-parity.md) | Delivered |
 | 10 | 3 | [Native Windows support](2026-07-02-native-windows-support.md) | Deferred; WSL2 remains the documented path |
 
+## 2026-12-13 — Obsidian vault integration
+
+Brings human-written knowledge (an Obsidian vault) into rusty-brain as a read-only, rebuildable index in its own namespace.
+
+| PRD | Supporting docs | Current status |
+| --- | --- | --- |
+| [Obsidian vault sync](2026-12-13-obsidian-vault-sync.md) | [ARD](../specs/2026-12-13-obsidian-vault-sync-ard.md), [SEC](../specs/2026-12-13-obsidian-vault-sync-sec.md) | Proposed |
+
 ## Notes
 
 - Scorecard delivery is not an all-dimensions pass: the [N=5 artifact](../eval/2026-07-12-w35-scorecard-n5-run.md) records bounded capture/reach evidence and a post-fix safety reread, not performance, concurrency, resource-exhaustion, real-provider semantic-quality, or multi-machine adoption proof. Historical Class A retrieval-at-scale and ADR-3 ratification remain explicitly withdrawn; corrected source-attributed evidence is required.
