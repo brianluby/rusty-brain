@@ -126,6 +126,26 @@ fn touched_since_sql(alias: &str, since_param: usize) -> String {
 }
 
 impl SqliteStore {
+    pub(super) fn pair_has_pending_evidence(
+        &self,
+        ns: &Namespace,
+        a: &MemoryId,
+        b: &MemoryId,
+    ) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM memories m
+            WHERE m.namespace = ?1 AND m.memory_id IN (?2, ?3) AND {})",
+            pending_evidence_sql(1)
+        );
+        self.conn
+            .query_row(
+                &sql,
+                rusqlite::params![ns.as_db_string(), a.to_string(), b.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)
+    }
+
     /// Generate the review queue for `ns` (REV-1), priority-ordered:
     /// contradiction pairs, near-duplicate pairs, then low-confidence and
     /// stale-never-recalled singles. Read-only — this IS the dry-run, and the
@@ -1066,25 +1086,10 @@ impl SqliteStore {
                 }
             }
 
-            if !explicit {
-                let sql = format!(
-                    "SELECT EXISTS (SELECT 1 FROM memories m
-                    WHERE m.namespace = ?1 AND m.memory_id IN (?2, ?3) AND {})",
-                    pending_evidence_sql(1)
-                );
-                let pending: bool = self
-                    .conn
-                    .query_row(
-                        &sql,
-                        rusqlite::params![ns.as_db_string(), a.to_string(), b.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(storage_err)?;
-                if pending {
-                    return Err(Error::StalePlan(
-                        "automatic merge would retire pending evidence".into(),
-                    ));
-                }
+            if !explicit && self.pair_has_pending_evidence(ns, a, b)? {
+                return Err(Error::StalePlan(
+                    "automatic merge would retire pending evidence".into(),
+                ));
             }
 
             // 2. The pair still qualifies as near-duplicates AT RESOLVE TIME.
@@ -2679,6 +2684,49 @@ mod review_tests {
         let snoozed = queue(&store, &with_evidence());
         assert_eq!(snoozed.totals.anchor_changed, 0);
         assert_eq!(snoozed.totals.snoozed, 1);
+    }
+
+    #[test]
+    fn hook_and_consolidation_preserve_pending_drift() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let anchor = hashed("src/lib.rs", 'a');
+        let mut old = combined_note(&ns(), "same text");
+        old.origin_source = Some("hook".into());
+        old.anchors.push(anchor.clone());
+        let mut new = old.clone();
+        new.id = MemoryId::new();
+        store.insert_memory(&old, Some(&v_unit())).unwrap();
+        observe(
+            &store,
+            &old.id,
+            &anchor,
+            rb_types::AnchorStatus::Missing,
+            None,
+        );
+        let key = rb_types::RequestKey::new("hook".into(), b"same text").unwrap();
+        store
+            .insert_memory_keyed(&new, Some(&v_unit()), None, &key, 1_800_000_001)
+            .unwrap();
+        assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
+        assert!(store
+            .equivalent_duplicates(&ns(), &new.id, 0.97, 8)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .supersede_duplicate_planned(&ns(), &old.id, &new.id)
+            .unwrap()
+            .is_none());
+        observe(
+            &store,
+            &old.id,
+            &anchor,
+            rb_types::AnchorStatus::Unchanged,
+            Some('a'),
+        );
+        assert!(store
+            .supersede_duplicate(&ns(), &old.id, &new.id)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

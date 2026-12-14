@@ -41,7 +41,7 @@ When a session end, checkpoint or pre-compaction fold stores a session summary, 
 - **THEN** the summary is stored without a link to that member and the capture succeeds
 
 #### Scenario: Session with no summary stores no links
-- **WHEN** a session ends with nothing to fold into a summary
+- **WHEN** a session ends with nothing to fold into a summary and no new reads after the fold snapshot
 - **THEN** no memory and no links are stored and the read set is discarded
 
 ### Requirement: Read-set tracking never blocks the session

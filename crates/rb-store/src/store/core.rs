@@ -429,6 +429,7 @@ impl SqliteStore {
             || a.origin_host != b.origin_host
             || a.origin_agent != b.origin_agent
             || a.session_id.is_some() != b.session_id.is_some()
+            || self.pair_has_pending_evidence(&a.namespace, &a.id, &b.id)?
         {
             return Ok(false);
         }
