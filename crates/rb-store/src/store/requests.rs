@@ -58,7 +58,10 @@ impl SqliteStore {
     /// all in ONE transaction with the ledger row.
     ///
     /// - First use: the memory (and supersede) is written and the ledger row
-    ///   recorded with `now` as its first-use time → [`KeyedWrite::Stored`].
+    ///   recorded with `now` as its first-use time → [`KeyedWrite::Stored`]
+    ///   or [`KeyedWrite::Collapsed`] with the surviving hook memory's id.
+    ///   The receipt lists the insert, optional supersede, then any duplicate
+    ///   retirements in oplog order. No separate ledger update is needed.
     /// - The id is already recorded with the same argument digest: nothing is
     ///   written → [`KeyedWrite::Replay`] naming the original memory.
     /// - The id is recorded with a different digest: nothing is written →
@@ -481,7 +484,14 @@ mod tests {
         assert!(s.request_record(&ns, "r1", NOW).unwrap().is_none());
         assert!(s.get_memory(&written.id).unwrap().is_none());
         s.conn.execute_batch("DROP TRIGGER fail_ledger").unwrap();
-        write().unwrap();
+        let (outcome, seqs) = write().unwrap();
+        assert_eq!(outcome, KeyedWrite::Collapsed(survivor.id.clone()));
+        let (created, superseded, collapses) = seqs.unwrap();
+        assert!(superseded.is_none());
+        assert_eq!(collapses.len(), 1);
+        assert_eq!(collapses[0].archived, written.id);
+        assert_eq!(collapses[0].survivor, survivor.id);
+        assert!(collapses[0].seq > created);
         assert_eq!(
             s.get_memory(&written.id).unwrap().unwrap().superseded_by,
             Some(survivor.id.clone())
