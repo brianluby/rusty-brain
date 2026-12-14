@@ -656,6 +656,7 @@ fn listed_memory_ids(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn format_session_start(context: &rb_types::ProjectContext, mode: InjectionMode) -> Option<String> {
     rb_tokens::context::render_project_context(context, mode == InjectionMode::ConstraintsOnly)
 }
@@ -706,32 +707,16 @@ async fn session_start_checked(
     let Some(mut context) = client.context().await else {
         return continue_only();
     };
-    // Verify only what is about to be injected. The context entries carry no
-    // anchors, so their hashed anchors are fetched in one request.
-    let check = match cwd {
-        Some(cwd) => {
-            let ids = context
-                .stable
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect();
-            // One deadline covers the anchor fetch and the file comparison:
-            // a daemon that stalls on the fetch costs the budget, not its
-            // full request timeout.
-            let deadline = Instant::now() + verify_budget;
-            match client.hashed_anchors_for(ids, verify_budget).await {
-                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
-                None => None,
-            }
-        }
-        None => None,
-    };
-    let overridden = check
-        .as_ref()
-        .map(|check| apply_context_verdicts(&mut context, check))
-        .unwrap_or_default();
-    let message = format_session_start(&context, mode);
-    report_injection_observations(client, check).await;
+    let (message, overridden) = verified_preparation(
+        client,
+        cwd,
+        verify_budget,
+        Some(&mut context),
+        mode == InjectionMode::ConstraintsOnly,
+        Vec::new(),
+        None,
+    )
+    .await;
     if let Some(scratch) = scratch {
         let mut delivery = rb_tokens::context::ContextDelivery::default();
         if let Some(message) = &message {
@@ -746,6 +731,70 @@ async fn session_start_checked(
         continue_execution: true,
         injection_event: InjectionEvent::SessionStart,
     }
+}
+
+/// Admit whole entries before doing any IO. A changed label may displace an
+/// entry, but must not bring an unchecked replacement into the second render.
+async fn verified_preparation(
+    client: &mut DaemonClient,
+    cwd: Option<&Path>,
+    budget: Duration,
+    mut context: Option<&mut rb_types::ProjectContext>,
+    constraints_only: bool,
+    mut results: Vec<rb_types::SearchResult>,
+    notice: Option<&str>,
+) -> (Option<String>, std::collections::HashSet<MemoryId>) {
+    let render = |context: Option<&rb_types::ProjectContext>,
+                  results: &[rb_types::SearchResult]| {
+        rb_tokens::context::render_preparation(context, constraints_only, results, notice)
+    };
+    let original = render(context.as_deref(), &results);
+    let (Some(cwd), Some(text)) = (cwd, original.as_deref()) else {
+        return (original, Default::default());
+    };
+    let admitted = injected_ids(text);
+    results.retain(|hit| admitted.contains(&hit.memory.id.to_string()));
+    let mut ids = Vec::new();
+    if let Some(stable) = context.as_deref_mut() {
+        stable
+            .stable
+            .retain(|entry| admitted.contains(&entry.id.to_string()));
+        ids.extend(
+            stable
+                .stable
+                .iter()
+                .filter(|entry| !results.iter().any(|hit| hit.memory.id == entry.id))
+                .map(|entry| entry.id.clone()),
+        );
+    }
+    let deadline = Instant::now() + budget;
+    let Some(mut targets) = client.hashed_anchors_for(ids, time_left(deadline)).await else {
+        return (original, Default::default());
+    };
+    targets.extend(drift::targets_of(&results));
+    if targets.is_empty() {
+        return (original, Default::default());
+    }
+    let Some(mut check) = drift::check(cwd, targets, time_left(deadline)).await else {
+        return (original, Default::default());
+    };
+    for result in &mut results {
+        if let Some(stale) = check.verdicts.get(&result.memory.id) {
+            result.stale = *stale;
+            result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
+        }
+    }
+    let overridden = context
+        .as_deref_mut()
+        .map(|c| apply_context_verdicts(c, &check))
+        .unwrap_or_default();
+    let message = render(context.as_deref(), &results);
+    let delivered = injected_ids(message.as_deref().unwrap_or_default());
+    check
+        .observations
+        .retain(|o| delivered.contains(&o.memory_id.to_string()));
+    report_injection_observations(client, check, deadline).await;
+    (message, overridden)
 }
 
 /// Time left until `deadline`, zero once it has passed.
@@ -795,17 +844,16 @@ fn forget_overridden(
 /// ones. Must be the LAST use of `client`.
 async fn report_injection_observations(
     client: &mut DaemonClient,
-    check: Option<drift::InjectionCheck>,
+    check: drift::InjectionCheck,
+    deadline: Instant,
 ) {
-    let Some(check) = check else {
-        return;
-    };
-    client
-        .report_anchor_observations_no_reply(
+    if Instant::now() < deadline {
+        let send = client.report_anchor_observations_no_reply(
             check.observations,
             rb_types::ObservedRepoState::default(),
-        )
-        .await;
+        );
+        let _ = tokio::time::timeout_at(deadline.into(), send).await;
+    }
 }
 
 /// UserPromptSubmit flow (W3.2(a) deterministic recall): recall memories
@@ -909,56 +957,6 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
-    // Injection-time anchor check (openspec `anchor-drift`): compare the
-    // hashed file anchors of what is about to be injected with the working
-    // tree, so `[stale]` reflects the files as they are now. Recalled
-    // memories carry their anchors; stable context entries (rendered only at
-    // startup) need theirs fetched. No answer in time leaves the daemon's
-    // verdicts untouched.
-    let check = match cwd {
-        Some(cwd) => {
-            // One deadline covers the anchor fetch and the file comparison
-            // (see `session_start_checked`).
-            let deadline = Instant::now() + verify_budget;
-            let mut targets = Some(drift::targets_of(&results));
-            if startup {
-                if let Some(context) = &context {
-                    let ids = context
-                        .stable
-                        .iter()
-                        .map(|entry| entry.id.clone())
-                        .filter(|id| !results.iter().any(|result| &result.memory.id == id))
-                        .collect();
-                    // No answer for the context entries means no answer at
-                    // all: the check is all-or-nothing.
-                    targets = match client.hashed_anchors_for(ids, verify_budget).await {
-                        Some(fetched) => targets.map(|mut targets| {
-                            targets.extend(fetched);
-                            targets
-                        }),
-                        None => None,
-                    };
-                }
-            }
-            match targets {
-                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
-                None => None,
-            }
-        }
-        None => None,
-    };
-    if let Some(check) = &check {
-        for result in &mut results {
-            if let Some(stale) = check.verdicts.get(&result.memory.id) {
-                result.stale = *stale;
-                result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
-            }
-        }
-    }
-    let overridden = match (&check, context.as_mut()) {
-        (Some(check), Some(context)) if startup => apply_context_verdicts(context, check),
-        _ => Default::default(),
-    };
     // Only unchanged previews actually prepared earlier cover query-specific evidence.
     results.retain(|result| {
         !context.as_ref().is_some_and(|context| {
@@ -985,19 +983,22 @@ async fn prepare_prompt(
         correction.push_str(body);
         results.clear();
     }
-    let message = rb_tokens::context::render_preparation(
-        if startup { context.as_ref() } else { None },
+    let (message, overridden) = verified_preparation(
+        client,
+        cwd,
+        verify_budget,
+        if startup { context.as_mut() } else { None },
         false,
-        &results,
+        results,
         correction.as_deref(),
-    );
+    )
+    .await;
     if startup {
         if let Some(context) = &context {
             delivery.record(context, message.as_deref().unwrap_or_default());
             forget_overridden(&mut delivery, &overridden);
         }
     }
-    report_injection_observations(client, check).await;
     let result = HookResult {
         system_message: message,
         continue_execution: true,
@@ -3662,6 +3663,175 @@ mod tests {
             .matches("[stale]")
             .count();
         message.matches("[stale]").count().saturating_sub(preamble)
+    }
+
+    #[tokio::test]
+    async fn injection_admission_excludes_non_constraints_and_over_budget_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut context = project_context(&[
+            sample_note("decision", 9),
+            sample_note("too long", 9),
+            sample_note("keep", 9),
+        ]);
+        context.stable[1].memory_type = MemoryType::Constraint;
+        context.stable[1].subject = "x".repeat(8000);
+        context.stable[2].memory_type = MemoryType::Constraint;
+        let id = context.stable[2].id.clone();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult { context },
+                Response::HashedAnchors { anchors: vec![] },
+            ],
+        )
+        .await;
+        let out =
+            session_start_in(Some(&mut client), None, Some("compact"), Some(tmp.path())).await;
+        assert_eq!(
+            injected_ids(&out.system_message.unwrap()),
+            vec![id.to_string()]
+        );
+        assert!(
+            matches!(&seen.lock().await[1],Request::HashedAnchors{memory_ids,..} if memory_ids == &[id])
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn injection_admission_does_not_report_an_entry_displaced_by_a_stale_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let mut context = project_context(std::slice::from_ref(&hit.memory));
+        // Fill the last whole-entry slot without depending on a tokenizer's exact count.
+        let mut size = 0..rb_tokens::INJECTION_BUDGET + 1;
+        while size.end - size.start > 1 {
+            let n = (size.start + size.end) / 2;
+            context.stable[0].subject = " word".repeat(n);
+            if format_session_start(&context, InjectionMode::Full).is_some() {
+                size.start = n;
+            } else {
+                size.end = n;
+            }
+        }
+        context.stable[0].subject = " word".repeat(size.start);
+        assert!(format_session_start(&context, InjectionMode::Full).is_some());
+        std::fs::write(tmp.path().join("db.rs"), "changed").unwrap();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult { context },
+                Response::HashedAnchors {
+                    anchors: drift::targets_of(&[hit]),
+                },
+            ],
+        )
+        .await;
+        let out =
+            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        assert!(out.system_message.is_none());
+        drop(client);
+        server.await.unwrap();
+        assert!(!seen
+            .lock()
+            .await
+            .iter()
+            .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
+    }
+
+    #[tokio::test]
+    async fn injection_admission_skips_abstained_and_already_delivered_hits() {
+        for abstain in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let hit = anchored_hit(tmp.path(), "db.rs", false);
+            let scratch = scratch_at(tmp.path());
+            let mut script = Vec::new();
+            if !abstain {
+                let context = project_context(std::slice::from_ref(&hit.memory));
+                let mut delivery = rb_tokens::context::ContextDelivery::default();
+                delivery.record(
+                    &context,
+                    &format_session_start(&context, InjectionMode::Full).unwrap(),
+                );
+                scratch.record_context(delivery);
+                script.push(Response::ContextResult { context });
+            }
+            script.push(recalled(
+                vec![hit],
+                abstain.then_some(rb_types::AbstainReason::BelowThreshold),
+            ));
+            let (mut client, seen, server) = drift_daemon(&tmp.path().join("d.sock"), script).await;
+            let out = user_prompt_submit_in(
+                Some(&mut client),
+                Some(&scratch),
+                Some("db"),
+                Some(tmp.path()),
+            )
+            .await;
+            assert!(injected_ids(out.system_message.as_deref().unwrap_or_default()).is_empty());
+            drop(client);
+            server.await.unwrap();
+            assert!(!seen
+                .lock()
+                .await
+                .iter()
+                .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn injection_admission_bounds_a_stalled_observation_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("blocked.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = rb_proto::bounded_framed(stream);
+            read_frame::<_, Handshake>(&mut framed).await.unwrap();
+            write_frame(
+                &mut framed,
+                &HandshakeAck {
+                    contract_version: CONTRACT_VERSION,
+                    ok: true,
+                    message: None,
+                    capabilities: vec![rb_proto::CAP_ANCHORS.into()],
+                },
+            )
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut client = DaemonClient::connect(
+            &socket,
+            Namespace::Global,
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let mut observation = rb_config::anchor_verify::verify_anchor(
+            tmp.path(),
+            &hit.memory.id,
+            &hit.memory.anchors[0],
+        )
+        .unwrap();
+        observation.path = "x".repeat(900_000);
+        let check = drift::InjectionCheck {
+            observations: vec![observation],
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            report_injection_observations(
+                &mut client,
+                check,
+                Instant::now() + drift::INJECTION_VERIFY_BUDGET,
+            ),
+        )
+        .await
+        .expect("reporting blocked the hook");
+        server.abort();
     }
 
     #[tokio::test]
