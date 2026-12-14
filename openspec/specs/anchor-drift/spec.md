@@ -137,12 +137,12 @@ A review request that names a batch policy SHALL list and act on the queue witho
 Keeping an `anchor_changed` item SHALL require a fresh `unchanged` or `changed` observation per drifted anchor, replace hashes only for those freshly `changed`, and record who reaffirmed and when. An `unchanged` range SHALL retain its original hashes. An absent or `missing` observation SHALL block resolution and leave the item queued. Archive, demote, snooze and supersede SHALL remain available.
 
 #### Scenario: Reaffirm re-stamps the hash
-- **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies the current hash of the changed file
-- **THEN** the anchor's stored hash becomes the supplied hash, the item leaves the queue, and recall no longer reports the memory as stale for that anchor
+- **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies a fresh `changed` observation for its only drifted file
+- **THEN** the stored hash becomes the supplied hash, the observation becomes `unchanged`, and the item leaves the queue. Recall still uses the commit rule if the observations do not cover the current clean state
 
 #### Scenario: Reaffirm at a known repository state is trusted at once
-- **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and the client supplies the repository state the file was read in
-- **THEN** recall at that state reports the memory as not stale without waiting for a verification pass
+- **WHEN** a reviewer resolves an `anchor_changed` item with `keep` at a clean HEAD and every hashed file anchor now has an `unchanged` observation from that clean state
+- **THEN** recall at the same HEAD with the worktree still clean reports the memory as not stale without waiting for a verification pass
 
 #### Scenario: Keep without a fresh observation is refused
 - **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies no observation
