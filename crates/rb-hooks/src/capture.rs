@@ -3684,6 +3684,38 @@ mod tests {
         hit
     }
 
+    // Test verdicts independently of Git startup latency on busy runners.
+    // The overrun and stalled-fetch tests exercise the deadline separately.
+    const VERDICT_TEST_BUDGET: Duration = Duration::from_secs(5);
+
+    async fn drift_prompt(
+        client: &mut DaemonClient,
+        scratch: Option<&Scratch>,
+        cwd: &Path,
+    ) -> HookResult {
+        prepare_prompt(
+            Some(client),
+            scratch,
+            Some("pool"),
+            false,
+            InjectionEvent::UserPromptSubmit,
+            Some(cwd),
+            VERDICT_TEST_BUDGET,
+        )
+        .await
+    }
+
+    async fn drift_start(client: &mut DaemonClient, cwd: &Path) -> HookResult {
+        session_start_checked(
+            Some(client),
+            None,
+            Some("startup"),
+            Some(cwd),
+            VERDICT_TEST_BUDGET,
+        )
+        .await
+    }
+
     /// How many `[stale]` labels a message carries beyond the fixed preamble.
     fn stale_labels(message: &str) -> usize {
         let preamble = rb_tokens::context::UNTRUSTED_PREAMBLE
@@ -3753,8 +3785,7 @@ mod tests {
             ],
         )
         .await;
-        let out =
-            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        let out = drift_start(&mut client, tmp.path()).await;
         assert!(out.system_message.is_none());
         drop(client);
         server.await.unwrap();
@@ -3788,13 +3819,7 @@ mod tests {
             ],
         )
         .await;
-        let out = user_prompt_submit_in(
-            Some(&mut client),
-            Some(&scratch),
-            Some("db"),
-            Some(tmp.path()),
-        )
-        .await;
+        let out = drift_prompt(&mut client, Some(&scratch), tmp.path()).await;
         let message = out
             .system_message
             .expect("changed evidence must override suppression");
@@ -3816,13 +3841,7 @@ mod tests {
             ],
         )
         .await;
-        let out = user_prompt_submit_in(
-            Some(&mut client),
-            Some(&scratch),
-            Some("db"),
-            Some(tmp.path()),
-        )
-        .await;
+        let out = drift_prompt(&mut client, Some(&scratch), tmp.path()).await;
         let message = out
             .system_message
             .expect("restored file must clear the stale preview");
@@ -3973,8 +3992,7 @@ mod tests {
         )
         .await;
 
-        let out =
-            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
         assert!(out.continue_execution);
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(
@@ -3998,8 +4016,7 @@ mod tests {
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
 
-        let out =
-            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(stale_labels(&message), 0, "{message}");
         let observations = reported(&seen).await;
@@ -4064,8 +4081,7 @@ mod tests {
         // Unchanged file: no label.
         let (mut client, _seen, server) =
             drift_daemon(&tmp.path().join("a.sock"), script(context.clone())).await;
-        let out =
-            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        let out = drift_start(&mut client, tmp.path()).await;
         assert_eq!(stale_labels(&out.system_message.unwrap()), 0);
         server.abort();
 
@@ -4073,8 +4089,7 @@ mod tests {
         std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("b.sock"), script(context)).await;
-        let out =
-            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        let out = drift_start(&mut client, tmp.path()).await;
         assert_eq!(stale_labels(&out.system_message.unwrap()), 1);
         assert_eq!(reported(&seen).await.len(), 1);
         assert!(seen.lock().await.iter().any(|request| matches!(
