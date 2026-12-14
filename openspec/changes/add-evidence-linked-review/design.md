@@ -115,9 +115,10 @@ A ledger table maps `(namespace, request_id)` to the stored memory id and a SHA-
 - Review follow-ups (2026-11-29):
   - `request_id_reused` now carries the id of the memory the first request stored. The hook uses it to supersede a summary whose response was lost, instead of treating the changed retry as already captured: the earlier rule dropped whatever the session observed between the two attempts and left the next fold pointing at the wrong predecessor.
   - A fold is settled only if the scratch is still at the generation that was folded, so a late response cannot clear observations recorded after another hook run settled the same fold.
-  - When hook duplicate suppression keeps an older memory, the ledger row is repointed at the survivor so a replay returns the id the first response returned.
+  - For hook writes with a request id, duplicate suppression and insertion of the final survivor's id into the ledger commit together. Concurrent replays cannot see a provisional id.
   - Lookup applies the 30-day cutoff itself, so an expired id is forgotten even when no prune has run.
-- A write-path prune runs inside each keyed write as well as in the maintenance jobs, because every job is opt-in and the ledger must stay bounded without them. When the retry's summary text differs, the daemon answers `request_id_reused`; the hook treats that as "already captured".
+- A write-path prune runs inside each keyed write as well as in the maintenance jobs, because every job is opt-in and the ledger must stay bounded without them.
+- A changed retry supersedes the known predecessor under the next id. If that attempt also collides, keep the latest known predecessor and buffered observations for the next fold. After 24 hours of inactivity, prune payloads but retain fold generation and predecessor through the 30-day ledger window.
 
 ### D13. Verify at injection, sweep in the background
 
@@ -138,7 +139,7 @@ Two verification paths, decided 2026-11-28:
   - The pass lock is an OS file lock held for the whole pass, so a crashed pass leaves nothing stale and two starters cannot both take over.
   - The search for a moved line range is bounded at 64 MiB of hashing per anchor. Past that the anchor is reported changed.
   - When every hashed anchor of an injected memory is read and unchanged, the hook removes a `[stale]` label the daemon's commit rule had set. A memory with an unreadable anchor keeps the daemon's verdict.
-  - The background pass is launched only when the hook reached a daemon that advertises anchor-hash support, so the pass is never what starts a daemon.
+  - The hook launches the background pass only after reaching the daemon. The pass reserves time for comparisons and reports. If a page stalls, it discards that connection and reports the fetched prefix over a fresh connection bound to the same namespace.
   - The hard purge now deletes a memory's anchors and observations first. Before this change it deleted the memory row while anchor rows still referenced it.
 
 ### D14. Implementation notes for drift staleness and review (2026-11-29)

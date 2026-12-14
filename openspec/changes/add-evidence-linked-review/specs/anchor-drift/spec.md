@@ -33,14 +33,14 @@ The capture hooks and the CLI SHALL compute the content hash for each file ancho
 - **THEN** the anchor is stored unhashed and the capture succeeds
 
 ### Requirement: Clients verify hashed anchors and report observations
-A client SHALL be able to verify the hashed file anchors of its namespace against the working tree and report one observation per anchor: `unchanged`, `changed` or `missing`, with the current content hash and the HEAD commit and worktree cleanliness at verification time. A ranged anchor SHALL be reported `unchanged` when the file hash matches or the anchored range text still appears verbatim in the file.
+Clients SHALL check their namespace's hashed anchors against the working tree and report `unchanged`, `changed` or `missing` per verifiable anchor, with the current hash if present. Only tracked files in a stable snapshot may claim HEAD and worktree cleanliness. A file or range hash match SHALL mean `unchanged`, including a verbatim moved range found within 64 MiB of hashing per anchor. Exhausting this search budget without a match SHALL mean `changed`.
 
 #### Scenario: Edited file is reported changed
 - **WHEN** an anchored file's content differs from the stored hash and the anchor has no line range
 - **THEN** verification reports the anchor as `changed` with the new hash
 
 #### Scenario: Range text survives an edit elsewhere in the file
-- **WHEN** a ranged anchor's file was edited but the anchored text still appears verbatim
+- **WHEN** a ranged anchor's file was edited but the anchored text is found verbatim within the search budget
 - **THEN** verification reports the anchor as `unchanged`
 
 #### Scenario: Deleted file is reported missing
@@ -134,7 +134,7 @@ A review request that names a batch policy SHALL list and act on the queue witho
 - **THEN** the pass still acts on the items its policy covers
 
 ### Requirement: Keep on a drifted anchor is a reaffirmation
-Resolving an `anchor_changed` item with `keep` SHALL require a fresh `unchanged` or `changed` observation for every drifted anchor and SHALL replace each stored hash with the observed one, recording who reaffirmed and when. The resolution SHALL be refused when an observation is absent or `missing`, leaving the item in the queue. Archive, demote, snooze and supersede SHALL remain available.
+Keeping an `anchor_changed` item SHALL require a fresh `unchanged` or `changed` observation per drifted anchor, replace hashes only for those freshly `changed`, and record who reaffirmed and when. An `unchanged` range SHALL retain its original hashes. An absent or `missing` observation SHALL block resolution and leave the item queued. Archive, demote, snooze and supersede SHALL remain available.
 
 #### Scenario: Reaffirm re-stamps the hash
 - **WHEN** a reviewer resolves an `anchor_changed` item with `keep` and supplies the current hash of the changed file
