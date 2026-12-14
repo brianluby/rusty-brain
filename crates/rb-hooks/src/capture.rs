@@ -808,6 +808,7 @@ async fn verified_preparation(
     }
     let message = render(context.as_deref(), &results);
     let delivered = injected_ids(message.as_deref().unwrap_or_default());
+    overridden.retain(|id| delivered.contains(&id.to_string()));
     check
         .observations
         .retain(|o| delivered.contains(&o.memory_id.to_string()));
@@ -3828,6 +3829,41 @@ mod tests {
         assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
         assert_eq!(stale_labels(&message), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn displaced_stale_preview_keeps_its_prior_delivery_for_later_correction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "changed.rs", false);
+        let id = hit.memory.id.to_string();
+        let context = project_context(std::slice::from_ref(&hit.memory));
+        let mut delivery = rb_tokens::context::ContextDelivery::default();
+        delivery.record(
+            &context,
+            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        );
+        std::fs::remove_file(tmp.path().join("changed.rs")).unwrap();
+        let (mut client, seen, server) = drift_daemon(&tmp.path().join("d.sock"), vec![]).await;
+        let notice = " word".repeat(rb_tokens::INJECTION_BUDGET);
+        let (message, overridden) = verified_preparation(
+            &mut client,
+            Some(tmp.path()),
+            Duration::from_secs(2),
+            None,
+            vec![],
+            vec![hit],
+            Some(&notice),
+        )
+        .await;
+        assert!(injected_ids(&message.unwrap()).is_empty());
+        forget_overridden(&mut delivery, &overridden);
+        let correction = delivery
+            .correction(&Default::default())
+            .expect("the host still has the old preview");
+        assert!(correction.contains(&id));
+        drop(client);
+        server.await.unwrap();
+        assert!(seen.lock().await.is_empty());
     }
 
     #[tokio::test]
