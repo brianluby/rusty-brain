@@ -484,7 +484,8 @@ superseded, archived or marked wrong, the summary comes up in
   with it and the retry links to it. A checkpoint (harnesses without a true
   session end) keeps it, so each later summary is linked as well. A session
   with nothing to summarize stores no links and its read set is discarded.
-  After 24 hours of inactivity, cleanup keeps only the fold counter and prior
-  summary ID until the 30-day request-ID window expires. A resume can then
-  supersede the right summary without retaining old commands or delivery data.
+  After 24 hours of inactivity, cleanup keeps only the fold counter, prior
+  summary ID and read-order counter for a settled fold until the 30-day
+  request-ID window expires. The counter keeps concurrent reads ordered
+  without retaining old read IDs, commands or delivery data.
 

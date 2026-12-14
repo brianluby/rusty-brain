@@ -158,6 +158,8 @@ impl ScratchData {
         Self {
             fold_generation: self.fold_generation,
             prior_summary_id: self.prior_summary_id.clone(),
+            // An in-flight fold still compares new reads against its pre-expiry clock.
+            read_clock: self.read_clock,
             ..Default::default()
         }
     }
@@ -732,7 +734,8 @@ pub(crate) fn prune_stale_in(directory: &std::path::Path) {
         }
         if let Some((data, age)) = scratch.load() {
             let identity = data.fold_identity(age);
-            if identity != ScratchData::default() {
+            // A read clock alone is not a settled fold and cannot pin a file.
+            if identity.fold_generation != 0 || identity.prior_summary_id.is_some() {
                 if data != identity {
                     scratch.write_at(&identity, Some(modified));
                 }
@@ -1223,6 +1226,38 @@ mod tests {
         assert_eq!(resumed.commands, ["new command"]);
         assert_eq!(resumed.prior_summary_id, Some(previous));
         assert!(resumed.context_currentness_unknown && resumed.read_set.is_empty());
+    }
+
+    #[test]
+    fn expiry_during_a_fold_keeps_later_reads_but_prunes_clock_only_files() {
+        for prune in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = Scratch::at(tmp.path().join("scratch-fold.json"));
+            let clock_only = Scratch::at(tmp.path().join("scratch-clock.json"));
+            assert!(s.settle_fold(0, 1, Some(&id()), true));
+            assert!(s.record_reads(ReadChannel::Injected, [id(), id()]));
+            let snapshot = s.read();
+            assert!(clock_only.write(&ScratchData {
+                read_clock: 3,
+                ..Default::default()
+            }));
+            for path in [&s.path, &clock_only.path] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))
+                    .unwrap();
+            }
+            if prune {
+                prune_stale_in(tmp.path());
+                assert!(!clock_only.path.exists());
+            }
+            let late = id();
+            assert!(s.record_reads(ReadChannel::Recalled, [late.clone()]));
+            assert!(s.settle_fold_after(1, 2, Some(&id()), true, snapshot.read_clock));
+            assert_eq!(s.read().link_targets(), [late]);
+        }
     }
 
     #[test]
