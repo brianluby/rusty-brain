@@ -989,12 +989,10 @@ fn map_link_constraint_err(e: rusqlite::Error, link: &MemoryLink) -> Error {
         if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
             || err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         {
-            return Error::InvalidArgument(format!(
-                "a {} link from {} to {} already exists",
-                link.link_type.as_str(),
-                link.source_id,
-                link.target_id
-            ));
+            return Error::InvalidArgument(
+                link.link_type
+                    .duplicate_message(&link.source_id, &link.target_id),
+            );
         }
     }
     Error::Storage(e.to_string())
@@ -5106,7 +5104,7 @@ mod add_link_tests {
         store.add_link(&link).unwrap();
         let err = store.add_link(&link).unwrap_err();
         assert!(
-            matches!(err, Error::InvalidArgument(ref s) if s.contains("already exists")),
+            matches!(err, Error::InvalidArgument(ref s) if s == &format!("a contradicts link from {} to {} already exists", a.id, b.id)),
             "duplicate edge must map to InvalidArgument, got {err:?}"
         );
     }

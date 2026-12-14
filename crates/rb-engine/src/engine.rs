@@ -1421,10 +1421,9 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .iter()
             .any(|l| l.target_id == to && l.link_type == link_type)
         {
-            return Err(rb_types::Error::InvalidArgument(format!(
-                "a {} link from {from} to {to} already exists",
-                link_type.as_str()
-            )));
+            return Err(rb_types::Error::InvalidArgument(
+                link_type.duplicate_message(&from, &to),
+            ));
         }
         self.backend
             .add_link(rb_types::MemoryLink {
@@ -4173,11 +4172,11 @@ mod tests {
             .await
             .unwrap();
         let err = eng
-            .link(a, b, rb_types::LinkType::References, None)
+            .link(a.clone(), b.clone(), rb_types::LinkType::References, None)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("already exists"),
+            matches!(&err, rb_types::Error::InvalidArgument(message) if message == &format!("a references link from {a} to {b} already exists")),
             "duplicate edge must be a clean validation error: {err}"
         );
     }

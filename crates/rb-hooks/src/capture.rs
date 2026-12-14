@@ -711,8 +711,8 @@ async fn session_start_checked(
         client,
         cwd,
         verify_budget,
-        Some(&mut context),
-        mode == InjectionMode::ConstraintsOnly,
+        Some((&mut context, mode)),
+        Vec::new(),
         Vec::new(),
         None,
     )
@@ -733,26 +733,28 @@ async fn session_start_checked(
     }
 }
 
-/// Admit whole entries before doing any IO. A changed label may displace an
-/// entry, but must not bring an unchecked replacement into the second render.
+/// Check admitted entries and previously delivered hits whose files may have
+/// changed independently of the daemon snapshot. Report only final deliveries.
 async fn verified_preparation(
     client: &mut DaemonClient,
     cwd: Option<&Path>,
     budget: Duration,
-    mut context: Option<&mut rb_types::ProjectContext>,
-    constraints_only: bool,
+    stable: Option<(&mut rb_types::ProjectContext, InjectionMode)>,
     mut results: Vec<rb_types::SearchResult>,
+    mut covered: Vec<rb_types::SearchResult>,
     notice: Option<&str>,
 ) -> (Option<String>, std::collections::HashSet<MemoryId>) {
+    let (mut context, mode) = stable.unzip();
+    let constraints_only = mode == Some(InjectionMode::ConstraintsOnly);
     let render = |context: Option<&rb_types::ProjectContext>,
                   results: &[rb_types::SearchResult]| {
         rb_tokens::context::render_preparation(context, constraints_only, results, notice)
     };
     let original = render(context.as_deref(), &results);
-    let (Some(cwd), Some(text)) = (cwd, original.as_deref()) else {
+    let Some(cwd) = cwd else {
         return (original, Default::default());
     };
-    let admitted = injected_ids(text);
+    let admitted = injected_ids(original.as_deref().unwrap_or_default());
     results.retain(|hit| admitted.contains(&hit.memory.id.to_string()));
     let mut ids = Vec::new();
     if let Some(stable) = context.as_deref_mut() {
@@ -763,7 +765,12 @@ async fn verified_preparation(
             stable
                 .stable
                 .iter()
-                .filter(|entry| !results.iter().any(|hit| hit.memory.id == entry.id))
+                .filter(|entry| {
+                    !results
+                        .iter()
+                        .chain(&covered)
+                        .any(|hit| hit.memory.id == entry.id)
+                })
                 .map(|entry| entry.id.clone()),
         );
     }
@@ -772,22 +779,33 @@ async fn verified_preparation(
         return (original, Default::default());
     };
     targets.extend(drift::targets_of(&results));
+    targets.extend(drift::targets_of(&covered));
     if targets.is_empty() {
         return (original, Default::default());
     }
     let Some(mut check) = drift::check(cwd, targets, time_left(deadline)).await else {
         return (original, Default::default());
     };
+    // A changed verdict invalidates the matching delivered fingerprint. Give
+    // these corrections first admission so ordinary hits cannot crowd them out.
+    covered.retain(|hit| {
+        check
+            .verdicts
+            .get(&hit.memory.id)
+            .is_some_and(|stale| *stale != hit.stale)
+    });
+    let mut overridden = context
+        .as_deref_mut()
+        .map(|c| apply_context_verdicts(c, &check))
+        .unwrap_or_default();
+    overridden.extend(covered.iter().map(|hit| hit.memory.id.clone()));
+    results.splice(..0, covered);
     for result in &mut results {
         if let Some(stale) = check.verdicts.get(&result.memory.id) {
             result.stale = *stale;
             result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
         }
     }
-    let overridden = context
-        .as_deref_mut()
-        .map(|c| apply_context_verdicts(c, &check))
-        .unwrap_or_default();
     let message = render(context.as_deref(), &results);
     let delivered = injected_ids(message.as_deref().unwrap_or_default());
     check
@@ -957,19 +975,6 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
-    // Only unchanged previews actually prepared earlier cover query-specific evidence.
-    results.retain(|result| {
-        !context.as_ref().is_some_and(|context| {
-            delivery.entries.iter().any(|(id, fingerprint)| {
-                id == &result.memory.id
-                    && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_of_result(
-                            result,
-                            context.repo_state.as_ref(),
-                        )
-            })
-        })
-    });
     if let Some(reason) = abstained {
         let notice = format_user_prompt_abstain(reason).unwrap_or_default();
         let (header, body) = notice
@@ -983,22 +988,37 @@ async fn prepare_prompt(
         correction.push_str(body);
         results.clear();
     }
+    let (covered, results) = results.into_iter().partition(|hit| {
+        context.as_ref().is_some_and(|context| {
+            delivery.entries.iter().any(|(id, fingerprint)| {
+                id == &hit.memory.id
+                    && *fingerprint
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            hit,
+                            context.repo_state.as_ref(),
+                        )
+            })
+        })
+    });
     let (message, overridden) = verified_preparation(
         client,
         cwd,
         verify_budget,
-        if startup { context.as_mut() } else { None },
-        false,
+        context
+            .as_mut()
+            .filter(|_| startup)
+            .map(|c| (c, InjectionMode::Full)),
         results,
+        covered,
         correction.as_deref(),
     )
     .await;
     if startup {
         if let Some(context) = &context {
             delivery.record(context, message.as_deref().unwrap_or_default());
-            forget_overridden(&mut delivery, &overridden);
         }
     }
+    forget_overridden(&mut delivery, &overridden);
     let result = HookResult {
         system_message: message,
         continue_execution: true,
@@ -1775,7 +1795,11 @@ mod tests {
                     if s.refuse_all_links || s.refused_links.contains(&to) {
                         Response::Error {
                             kind: "invalid_argument".into(),
-                            message: "invalid argument: cannot link to an archived memory".into(),
+                            message: if s.refuse_all_links {
+                                "invalid argument: unrelated record already exists".into()
+                            } else {
+                                "invalid argument: cannot link to an archived memory".into()
+                            },
                         }
                     } else {
                         s.links.push((from, to, link_type));
@@ -2988,7 +3012,9 @@ mod tests {
             &format_session_start(&before, InjectionMode::Full).unwrap(),
         );
         scratch.record_context(ledger);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_times(
                 std::fs::FileTimes::new()
@@ -3736,6 +3762,72 @@ mod tests {
             .await
             .iter()
             .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
+    }
+
+    #[tokio::test]
+    async fn delivered_hit_is_rechecked_when_only_the_anchored_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "untracked.rs", false);
+        let scratch = scratch_at(tmp.path());
+        let context = project_context(&[hit.memory.clone(), sample_note("independent policy", 8)]);
+        let mut delivery = rb_tokens::context::ContextDelivery::default();
+        delivery.record(
+            &context,
+            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        );
+        scratch.record_context(delivery);
+        std::fs::write(tmp.path().join("untracked.rs"), "changed").unwrap();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                recalled(vec![hit.clone()], None),
+            ],
+        )
+        .await;
+        let out = user_prompt_submit_in(
+            Some(&mut client),
+            Some(&scratch),
+            Some("db"),
+            Some(tmp.path()),
+        )
+        .await;
+        let message = out
+            .system_message
+            .expect("changed evidence must override suppression");
+        assert_eq!(stale_labels(&message), 1);
+        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(
+            reported(&seen).await[0].status,
+            rb_types::AnchorStatus::Changed
+        );
+        server.abort();
+
+        // After a local override the host no longer has the daemon's preview.
+        std::fs::write(tmp.path().join("untracked.rs"), "fn original() {}\n").unwrap();
+        let (mut client, _, server) = drift_daemon(
+            &tmp.path().join("back.sock"),
+            vec![
+                Response::ContextResult { context },
+                recalled(vec![hit.clone()], None),
+            ],
+        )
+        .await;
+        let out = user_prompt_submit_in(
+            Some(&mut client),
+            Some(&scratch),
+            Some("db"),
+            Some(tmp.path()),
+        )
+        .await;
+        let message = out
+            .system_message
+            .expect("restored file must clear the stale preview");
+        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(stale_labels(&message), 0);
+        server.abort();
     }
 
     #[tokio::test]

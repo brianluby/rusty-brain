@@ -627,17 +627,9 @@ impl Scratch {
         let tmp = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
-        if write_private_file(&tmp, json.as_bytes()).is_err() {
+        if write_private_file(&tmp, json.as_bytes(), modified).is_err() {
+            let _ = std::fs::remove_file(&tmp);
             return false;
-        }
-        if let Some(time) = modified {
-            if std::fs::File::open(&tmp)
-                .and_then(|file| file.set_modified(time))
-                .is_err()
-            {
-                let _ = std::fs::remove_file(&tmp);
-                return false;
-            }
         }
         if std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -671,23 +663,24 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// Write `bytes` to `path` mode 0600 (unix), truncating. The 0600 is set at
 /// create time and survives the subsequent rename onto the real scratch path,
 /// mirroring rb-store's 0600 DB enforcement.
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    modified: Option<SystemTime>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
+    let mut file = options.write(true).create(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    if let Some(time) = modified {
+        file.set_modified(time)?;
     }
+    Ok(())
 }
 
 /// Head-truncate an entry to [`MAX_ENTRY_CHARS`], UTF-8 safe (boundary taken on
@@ -1214,7 +1207,9 @@ mod tests {
         s.record_context(Default::default());
         s.append(Kind::Command, "expired command");
         s.record_reads(ReadChannel::Injected, [id()]);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))
             .unwrap();
@@ -1241,7 +1236,9 @@ mod tests {
         s.record_reads(ReadChannel::Injected, [id()]);
         let age = |hours| {
             let modified = SystemTime::now() - Duration::from_secs(hours * 3600);
-            std::fs::File::open(&path)
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
                 .unwrap()
                 .set_modified(modified)
                 .unwrap();
@@ -1249,7 +1246,8 @@ mod tests {
         };
         let modified = age(25_u64);
         prune_stale_in(tmp.path());
-        let data = s.read();
+        // Verify physical compaction, not just the read-time projection.
+        let data: ScratchData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(data.prior_summary_id, Some(previous));
         assert_ne!(
             s.fold_request_id("session_end", data.fold_generation),

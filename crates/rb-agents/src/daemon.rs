@@ -288,7 +288,7 @@ impl DaemonClient {
             }
             let fut = self.client.link(
                 from.clone(),
-                target,
+                target.clone(),
                 rb_types::LinkType::DerivedFrom,
                 Some("session read set".to_string()),
             );
@@ -296,7 +296,8 @@ impl DaemonClient {
                 Ok(Ok(())) => linked += 1,
                 // An identical retry can hit either the engine or store duplicate guard.
                 Ok(Err(rb_types::Error::InvalidArgument(message)))
-                    if message.ends_with(" already exists") =>
+                    if message
+                        == rb_types::LinkType::DerivedFrom.duplicate_message(from, &target) =>
                 {
                     linked += 1
                 }
