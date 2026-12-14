@@ -26,15 +26,16 @@ Hooks SHALL record each memory injected at session start or prompt submission an
 - **THEN** it contains only memory ids, channels and surfacing order
 
 ### Requirement: Session summaries link to their read set
-When a session end, checkpoint or pre-compaction fold stores a session summary, it SHALL link the summary to each read-set memory with a `derived_from` link, up to 50 memories, preferring recalled over injected and then most recently surfaced. Members that are archived or that the link rules do not permit SHALL be skipped. The summary's stored content SHALL be unchanged by the read set.
+When a session end, checkpoint or pre-compaction fold stores a summary, the hook SHALL select the first 50 read-set members or all members if fewer, ranking recalled before injected and most recent first within each channel. It SHALL attempt a `derived_from` link to each selected member, skipping archived or otherwise ineligible targets without selecting replacements. The read set SHALL NOT change the summary's content.
 
 #### Scenario: Summary is linked to what the session read
-- **WHEN** a session whose read set is M1, M2 and M3 ends and its summary S is stored
+- **WHEN** a session ends with three eligible read-set members M1, M2 and M3, its summary S is stored, and the daemon remains available throughout linking
 - **THEN** S has `derived_from` links to M1, M2 and M3
 
 #### Scenario: Cap is applied
-- **WHEN** a session's read set has 80 members
-- **THEN** the summary has 50 `derived_from` links and the recalled members are all among them when there are 50 or fewer of those
+- **WHEN** a session's read set has 80 members and linking completes without a timeout or transport failure
+- **THEN** the summary has one `derived_from` link per eligible member among the first 50 in priority order: 50 links if all qualify, fewer if any are skipped
+- **AND** if at most 50 members were recalled, every eligible recalled member is linked
 
 #### Scenario: Unlinkable members are skipped
 - **WHEN** a read-set member was archived before the session ended

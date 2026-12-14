@@ -22,14 +22,14 @@ A file anchor SHALL accept an optional content hash: the SHA-256 of the anchored
 - **THEN** the write is rejected with a validation error and nothing is stored
 
 ### Requirement: Clients hash anchors at capture
-The capture hooks and the CLI SHALL compute the content hash for each file anchor they attach when the file is readable inside the project and no larger than 5 MB. When hashing is not possible, the anchor SHALL be stored unhashed and the capture SHALL still succeed. The daemon SHALL NOT read project files to compute or check a hash.
+For each file anchor they attach, the capture hooks and CLI SHALL hash the file if it is readable, inside the project and no larger than 5 MiB (5,242,880 bytes). For larger files or when hashing is otherwise impossible, they SHALL store the anchor without a hash and allow capture to succeed. The daemon SHALL NOT read project files to compute or check a hash.
 
 #### Scenario: Session summary anchors are hashed
 - **WHEN** a session that edited `src/db.rs` ends and the hook stores its summary
 - **THEN** the summary's file anchor for `src/db.rs` carries the hash of that file's content at session end
 
 #### Scenario: Oversized file is anchored without a hash
-- **WHEN** a capture anchors a 20 MB file
+- **WHEN** a capture anchors a file one byte larger than 5 MiB
 - **THEN** the anchor is stored unhashed and the capture succeeds
 
 ### Requirement: Clients verify hashed anchors and report observations
@@ -85,22 +85,22 @@ At session start in a project namespace the hooks SHALL launch a verification of
 A verification pass SHALL take every hashed file anchor in the namespace as its work list, however many there are, and SHALL verify the anchors that have gone longest without verification first.
 
 #### Scenario: Namespace larger than one listing page
-- **WHEN** a pass runs in a namespace with more hashed anchors than the daemon returns in one reply
-- **THEN** the pass verifies the anchors beyond the first reply as well
+- **WHEN** a background pass runs in a namespace with more hashed anchors than the daemon returns in one reply
+- **THEN** the pass verifies anchors beyond the first reply while its listing and comparison budgets permit and stops within 10 seconds even if anchors remain unverified
 
 #### Scenario: Next pass continues after a pass that stopped early
 - **WHEN** a pass stops at its limit having verified only some anchors, and another pass then runs
 - **THEN** the second pass verifies the anchors the first did not reach before any the first verified
 
 ### Requirement: Staleness uses verified anchors when available
-For a memory with at least one hashed file anchor, recall SHALL decide staleness from the anchor observations when every hashed anchor has an observation taken at the current HEAD with a clean worktree: stale if any is `changed` or `missing`, otherwise current. When such observations are not available, or the memory has no hashed anchor, the existing commit-anchor rule SHALL apply unchanged.
+Recall SHALL use anchor observations only if the memory has at least one hashed file anchor, every hashed anchor was observed at the current HEAD with a clean worktree, and the worktree is still clean. In that case, the memory SHALL be stale if any observation is `changed` or `missing`, otherwise current. In all other cases the existing commit-anchor rule SHALL apply unchanged.
 
 #### Scenario: Unrelated commit does not mark the memory stale
-- **WHEN** HEAD has moved past a memory's commit anchor and all of its hashed file anchors are observed `unchanged` at the current HEAD
+- **WHEN** HEAD has moved past a memory's commit anchor, the memory has at least one hashed file anchor, every hashed file anchor was observed `unchanged` at the current HEAD with a clean worktree, and the worktree is still clean at recall
 - **THEN** recall reports the memory as not stale
 
 #### Scenario: Changed file marks the memory stale
-- **WHEN** one of a memory's hashed file anchors is observed `changed` at the current HEAD
+- **WHEN** every hashed file anchor of a memory was observed at the current HEAD with a clean worktree, at least one was `changed`, and the worktree is still clean at recall
 - **THEN** recall reports the memory as stale with the reason `anchor_changed`
 
 #### Scenario: Outdated observation falls back to the commit rule
