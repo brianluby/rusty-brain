@@ -344,6 +344,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             .await?
         {
             rb_types::KeyedWrite::Replay(original) => Ok((original, true)),
+            rb_types::KeyedWrite::Collapsed(survivor) => Ok((survivor, false)),
             rb_types::KeyedWrite::Stored => {
                 if let Some(emb) = embedding_for_links {
                     if let Err(e) = self.generate_links(&id, emb).await {

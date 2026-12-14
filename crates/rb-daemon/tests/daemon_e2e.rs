@@ -4386,6 +4386,41 @@ async fn choice_key_hook_duplicate_keeps_the_holder_in_either_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_hook_survivor_is_stable_across_concurrent_retries() {
+    let daemon = RunningDaemon::start(2).await;
+    let connect = || {
+        Client::connect_with_identity(
+            &daemon.socket,
+            Namespace::Global,
+            Some(ClientIdentity {
+                source: Some("hook".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut a = connect().await.unwrap();
+    let mut b = connect().await.unwrap();
+    a.set_next_choice_key("http-client".into()).unwrap();
+    let (holder, _) = remember_keyed(&mut a, "original", "use reqwest", &[], 5)
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        remember_keyed(&mut a, "retry", "use reqwest", &[], 5),
+        remember_keyed(&mut b, "retry", "use reqwest", &[], 5)
+    );
+    let (first, first_replay) = one.unwrap();
+    let (second, second_replay) = two.unwrap();
+    assert_ne!(first_replay, second_replay);
+    assert_eq!(first, holder);
+    assert_eq!(second, holder);
+    assert!(
+        matches!(remember_keyed(&mut a,"retry","use curl",&[],5).await, Err(Error::RequestIdReused {memory_id: Some(id),..}) if id == holder)
+    );
+    assert_eq!(a.list(None, 10).await.unwrap().len(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_id_replays_an_identical_write_and_rejects_a_changed_one() {
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("idem".to_string());

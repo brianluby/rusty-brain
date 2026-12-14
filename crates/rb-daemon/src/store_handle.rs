@@ -169,14 +169,6 @@ enum WriteCommand {
         state: rb_types::ObservedRepoState,
         reply: oneshot::Sender<Result<u64>>,
     },
-    /// Point a request id's ledger row at the memory that survived a
-    /// post-write dedup.
-    RepointRequest {
-        namespace: Namespace,
-        request_id: String,
-        memory_id: MemoryId,
-        reply: oneshot::Sender<Result<bool>>,
-    },
     /// Forget request ids past their retention window.
     PruneRequestLedger {
         reply: oneshot::Sender<Result<u64>>,
@@ -1377,25 +1369,6 @@ impl StoreHandle {
         .await
     }
 
-    /// Point `request_id`'s ledger row at `memory_id` (the survivor of a
-    /// post-write dedup), so a replay names the memory the first response
-    /// named.
-    pub async fn repoint_request(
-        &self,
-        namespace: Namespace,
-        request_id: String,
-        memory_id: MemoryId,
-    ) -> Result<bool> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::RepointRequest {
-            namespace,
-            request_id,
-            memory_id,
-            reply,
-        };
-        self.send_write(cmd, rx).await
-    }
-
     /// Forget idempotent-write request ids past their 30-day retention
     /// window (openspec `idempotent-writes`). Returns how many were dropped;
     /// never touches a memory. Runs through the single writer.
@@ -2010,7 +1983,7 @@ fn writer_loop(
                 match result {
                     Ok((outcome, seqs)) => {
                         // A replay wrote nothing, so it publishes nothing.
-                        if let Some((created_seq, archived_seq)) = seqs {
+                        if let Some((created_seq, archived_seq, collapses)) = seqs {
                             publish_change(
                                 &events,
                                 MemoryChanged {
@@ -2026,9 +1999,20 @@ fn writer_loop(
                                     &events,
                                     MemoryChanged {
                                         id: old,
-                                        namespace,
+                                        namespace: namespace.clone(),
                                         kind: ChangeKind::Archived,
                                         seq: Some(archived_seq),
+                                    },
+                                );
+                            }
+                            for collapse in collapses {
+                                publish_change(
+                                    &events,
+                                    MemoryChanged {
+                                        id: collapse.archived,
+                                        namespace: namespace.clone(),
+                                        kind: ChangeKind::Archived,
+                                        seq: Some(collapse.seq),
                                     },
                                 );
                             }
@@ -2067,29 +2051,6 @@ fn writer_loop(
                 );
                 let writer_usable = report.writer_usable;
                 let _ = reply.send(report.result.map(|()| recorded));
-                if !writer_usable {
-                    break;
-                }
-            }
-            WriteCommand::RepointRequest {
-                namespace,
-                request_id,
-                memory_id,
-                reply,
-            } => {
-                let mut updated = false;
-                let report = run_store_op(
-                    &mut store,
-                    &db_path,
-                    embedding_dim,
-                    embedding_model.as_deref(),
-                    |s| {
-                        updated = s.repoint_request(&namespace, &request_id, &memory_id)?;
-                        Ok(())
-                    },
-                );
-                let writer_usable = report.writer_usable;
-                let _ = reply.send(report.result.map(|()| updated));
                 if !writer_usable {
                     break;
                 }

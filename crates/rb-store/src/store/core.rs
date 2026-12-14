@@ -360,41 +360,51 @@ impl SqliteStore {
         planned: bool,
     ) -> Result<Option<DuplicateSupersede>> {
         immediate_tx(&self.conn, || {
-            let old_note = self
-                .get_memory(old)?
-                .ok_or_else(|| Error::NotFound(old.clone()))?;
-            if old_note.namespace != *ns {
-                return Err(Error::NotFound(old.clone()));
-            }
-            let new_note = self
-                .get_memory(new)?
-                .ok_or_else(|| Error::NotFound(new.clone()))?;
-            if new_note.namespace != *ns {
-                return Err(Error::NotFound(new.clone()));
-            }
-            if planned && old_note.choice_key.is_some() {
-                return Err(Error::StalePlan(format!(
-                    "{old} acquired a choice key after consolidation planning"
-                )));
-            }
-            if !self.automatically_equivalent(&old_note, &new_note)? {
-                return Ok(None);
-            }
-            let (archived, survivor) = if must_survive_duplicate(&old_note) {
-                (new, old)
-            } else {
-                (old, new)
-            };
-            self.supersede_in_tx(archived, survivor)?;
-            let seq = self
-                .latest_oplog_seq_for(archived)?
-                .ok_or_else(|| Error::Storage("supersede oplog row is missing".into()))?;
-            Ok(Some(DuplicateSupersede {
-                archived: archived.clone(),
-                survivor: survivor.clone(),
-                seq,
-            }))
+            self.supersede_duplicate_tx_body(ns, old, new, planned)
         })
+    }
+
+    pub(super) fn supersede_duplicate_tx_body(
+        &self,
+        ns: &Namespace,
+        old: &MemoryId,
+        new: &MemoryId,
+        planned: bool,
+    ) -> Result<Option<DuplicateSupersede>> {
+        let old_note = self
+            .get_memory(old)?
+            .ok_or_else(|| Error::NotFound(old.clone()))?;
+        if old_note.namespace != *ns {
+            return Err(Error::NotFound(old.clone()));
+        }
+        let new_note = self
+            .get_memory(new)?
+            .ok_or_else(|| Error::NotFound(new.clone()))?;
+        if new_note.namespace != *ns {
+            return Err(Error::NotFound(new.clone()));
+        }
+        if planned && old_note.choice_key.is_some() {
+            return Err(Error::StalePlan(format!(
+                "{old} acquired a choice key after consolidation planning"
+            )));
+        }
+        if !self.automatically_equivalent(&old_note, &new_note)? {
+            return Ok(None);
+        }
+        let (archived, survivor) = if must_survive_duplicate(&old_note) {
+            (new, old)
+        } else {
+            (old, new)
+        };
+        self.supersede_in_tx(archived, survivor)?;
+        let seq = self
+            .latest_oplog_seq_for(archived)?
+            .ok_or_else(|| Error::Storage("supersede oplog row is missing".into()))?;
+        Ok(Some(DuplicateSupersede {
+            archived: archived.clone(),
+            survivor: survivor.clone(),
+            seq,
+        }))
     }
 
     fn automatically_equivalent(&self, a: &MemoryNote, b: &MemoryNote) -> Result<bool> {

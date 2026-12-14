@@ -13,10 +13,14 @@ use rb_types::{KeyedWrite, RequestKey, RequestRecord, REQUEST_ID_RETENTION_SECS}
 use rusqlite::OptionalExtension;
 
 /// Oplog sequences of a stored keyed write: the insert, and the supersede's
-/// archive when one ran. `None` for a replay (nothing was written).
-pub type KeyedWriteSeqs = Option<(u64, Option<u64>)>;
+/// archive when one ran, and hook collapses. `None` for a replay.
+pub type KeyedWriteSeqs = Option<(u64, Option<u64>, Vec<DuplicateSupersede>)>;
 
 impl SqliteStore {
+    /// Bound candidates for both keyed and ordinary hook writes.
+    pub const HOOK_NEAR_DUP_THRESHOLD: f32 = 0.97;
+    pub const HOOK_NEAR_DUP_LIMIT: usize = 8;
+
     /// The ledger row for `request_id` in `ns`, if the id is still remembered
     /// at `now`. A row past the retention window is treated as forgotten even
     /// before a prune removes it, so an expired id behaves the same whether
@@ -106,6 +110,26 @@ impl SqliteStore {
                     (created, None)
                 }
             };
+            // Readers can answer replays immediately after commit. Never expose an
+            // intermediate id, even if the first caller loses its response.
+            let mut survivor = note.id.clone();
+            let mut collapses = Vec::new();
+            if note.origin_source.as_deref() == Some("hook") && embedding.is_some() {
+                let ns = &note.namespace;
+                for (candidate, _) in self.equivalent_duplicates(
+                    ns,
+                    &note.id,
+                    Self::HOOK_NEAR_DUP_THRESHOLD,
+                    Self::HOOK_NEAR_DUP_LIMIT,
+                )? {
+                    if let Some(receipt) =
+                        self.supersede_duplicate_tx_body(ns, &candidate, &survivor, false)?
+                    {
+                        survivor = receipt.survivor.clone();
+                        collapses.push(receipt);
+                    }
+                }
+            }
             self.conn
                 .execute(
                     "INSERT INTO remember_requests
@@ -114,36 +138,19 @@ impl SqliteStore {
                     rusqlite::params![
                         note.namespace.as_db_string(),
                         key.id,
-                        note.id.to_string(),
+                        survivor.to_string(),
                         key.args_digest,
                         now
                     ],
                 )
                 .map_err(storage_err)?;
-            Ok((KeyedWrite::Stored, Some(seqs)))
+            let outcome = if survivor == note.id {
+                KeyedWrite::Stored
+            } else {
+                KeyedWrite::Collapsed(survivor)
+            };
+            Ok((outcome, Some((seqs.0, seqs.1, collapses))))
         })
-    }
-
-    /// Point the ledger row for `request_id` at `memory_id`. Used when a
-    /// post-write step replaced the memory the request stored (the hook
-    /// near-duplicate collapse keeps an older survivor): a replay must name
-    /// the same memory the first response named, never an archived row.
-    /// Returns whether a row was updated.
-    pub fn repoint_request(
-        &self,
-        ns: &Namespace,
-        request_id: &str,
-        memory_id: &MemoryId,
-    ) -> Result<bool> {
-        let updated = self
-            .conn
-            .execute(
-                "UPDATE remember_requests SET memory_id = ?3
-                 WHERE namespace = ?1 AND request_id = ?2",
-                rusqlite::params![ns.as_db_string(), request_id, memory_id.to_string()],
-            )
-            .map_err(storage_err)?;
-        Ok(updated > 0)
     }
 
     /// Forget request ids first used more than the retention window before
@@ -455,28 +462,33 @@ mod tests {
     }
 
     #[test]
-    fn repointing_makes_a_replay_name_the_surviving_memory() {
+    fn keyed_hook_survivor_is_committed_with_the_ledger() {
         let s = store();
         let ns = Namespace::Project("req".into());
-        let survivor = note(&ns, "kept");
-        s.insert_memory(&survivor, None).unwrap();
-        let written = note(&ns, "kept");
+        let mut written = note(&ns, "kept");
+        written.origin_source = Some("hook".into());
+        let mut survivor = written.clone();
+        survivor.id = MemoryId::new();
+        survivor.human_curated = true;
+        let vector = [1., 0., 0., 0.];
+        s.insert_memory(&survivor, Some(&vector)).unwrap();
         let k = key("r1", "a");
-        s.insert_memory_keyed(&written, None, None, &k, NOW)
-            .unwrap();
-        // A post-write dedup archived `written` in favour of `survivor`.
-        s.archive_memory(&written.id).unwrap();
-        assert!(s.repoint_request(&ns, "r1", &survivor.id).unwrap());
-        let (outcome, _) = s
-            .insert_memory_keyed(&note(&ns, "kept"), None, None, &k, NOW)
-            .unwrap();
-        assert_eq!(outcome, KeyedWrite::Replay(survivor.id.clone()));
-        assert!(!s.repoint_request(&ns, "unknown", &survivor.id).unwrap());
-        assert!(
-            !s.repoint_request(&Namespace::Project("other".into()), "r1", &written.id)
-                .unwrap(),
-            "another namespace cannot repoint this id"
+        let write = || s.insert_memory_keyed(&written, Some(&vector), None, &k, NOW);
+        let before = s.last_oplog_seq().unwrap();
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_ledger BEFORE INSERT ON remember_requests BEGIN SELECT RAISE(ABORT, 'ledger failed'); END").unwrap();
+        assert!(write().is_err());
+        assert_eq!(s.last_oplog_seq().unwrap(), before);
+        assert!(s.request_record(&ns, "r1", NOW).unwrap().is_none());
+        assert!(s.get_memory(&written.id).unwrap().is_none());
+        s.conn.execute_batch("DROP TRIGGER fail_ledger").unwrap();
+        write().unwrap();
+        assert_eq!(
+            s.get_memory(&written.id).unwrap().unwrap().superseded_by,
+            Some(survivor.id.clone())
         );
+        let after = s.last_oplog_seq().unwrap();
+        assert_eq!(write().unwrap(), (KeyedWrite::Replay(survivor.id), None));
+        assert_eq!(s.last_oplog_seq().unwrap(), after);
     }
 
     #[test]
