@@ -208,6 +208,14 @@ async fn run_client(
             .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
         _ => std::time::Duration::MAX,
     };
+    if verify_limit.is_zero() {
+        let report = crate::anchors::VerifyReport {
+            partial: true,
+            ..Default::default()
+        };
+        println!("{}", crate::anchors::render(&report, json));
+        return Ok(());
+    }
     let mut client = client::connect_or_start(
         socket_path,
         db_path,

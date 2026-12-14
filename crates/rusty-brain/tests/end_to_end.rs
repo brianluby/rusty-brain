@@ -1574,6 +1574,36 @@ fn remember_request_id_replays_and_rejects_reuse_through_the_binary() {
 }
 
 #[test]
+fn zero_verification_budget_returns_partial_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("zero.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let output = cli(
+        &cargo_bin("rusty-brain"),
+        &socket,
+        &dir.path().join("rb.db"),
+        dir.path(),
+        "zero",
+    )
+    .args(["anchors", "verify", "--time-limit-ms", "0", "--json"])
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["verified"], 0);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn verification_deadline_includes_a_stalled_handshake() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("stalled.sock");

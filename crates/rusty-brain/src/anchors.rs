@@ -187,7 +187,7 @@ async fn verify_with(
             ..Default::default()
         });
     };
-    let remaining = move || deadline.saturating_duration_since(Instant::now());
+    let mut reconnect = false;
     let list_until = deadline - time_limit / 2;
     let compare_until = deadline - REPORT_RESERVE.min(time_limit / 10);
     let out_of_time = || VerifyReport {
@@ -216,20 +216,9 @@ async fn verify_with(
                 if anchors.is_empty() {
                     return Ok(out_of_time());
                 }
-                // Never send reports over a connection with a half-read reply.
-                drop(client);
-                let connect = rb_proto::Client::connect_with_identity(
-                    socket,
-                    namespace,
-                    Some(crate::client::client_identity("cli")),
-                );
-                let Ok(fresh) = tokio::time::timeout(remaining(), connect).await else {
-                    return Ok(VerifyReport {
-                        anchors: anchors.len(),
-                        ..out_of_time()
-                    });
-                };
-                client = fresh?;
+                // The stream may contain a half-read reply. Reconnect only after
+                // starting comparisons, so a stalled handshake cannot starve them.
+                reconnect = true;
                 break;
             }
         }
@@ -288,13 +277,34 @@ async fn verify_with(
             .flatten();
         let _ = tx.send((tracked, state));
     })?;
+    let reporter = if reconnect {
+        drop(client);
+        let connect = rb_proto::Client::connect_with_identity(
+            socket,
+            namespace,
+            Some(crate::client::client_identity("cli")),
+        );
+        match tokio::time::timeout_at(compare_until.into(), connect).await {
+            Ok(Ok(fresh)) => Some(fresh),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not reconnect to report anchor observations");
+                None
+            }
+            Err(_) => None,
+        }
+    } else {
+        Some(client)
+    };
     let (tracked, state) = match tokio::time::timeout_at(compare_until.into(), rx).await {
         Ok(result) => result.context("verification task failed")?,
         Err(_) => (None, rb_types::ObservedRepoState::default()),
     };
     let (observations, mut report) = collect_observations(count, completed.try_iter());
-    let (observations, unbound) = anchor_verify::split_state_bound(observations, tracked.as_ref());
     report.partial |= partial;
+    let Some(mut client) = reporter else {
+        return Ok(report);
+    };
+    let (observations, unbound) = anchor_verify::split_state_bound(observations, tracked.as_ref());
     let (recorded, complete) = report_until(&observations, REPORT_BATCH, deadline, async |batch| {
         client
             .report_anchor_observations(batch, state.clone())
@@ -600,11 +610,21 @@ mod tests {
         use rb_proto::{
             bounded_framed, read_frame, write_frame, Handshake, HandshakeAck, Request, Response,
         };
-        for (stall_listing, stall_read) in [(false, true), (true, false), (false, false)] {
+        #[derive(Clone, Copy, Debug)]
+        enum Stall {
+            Read,
+            Listing,
+            Report,
+            Reconnect,
+            Refused,
+        }
+        use Stall::*;
+        for stall in [Read, Listing, Report, Reconnect, Refused] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("rb.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let anchor = hashed(dir.path(), "one", "content");
+            std::fs::write(dir.path().join("one"), "changed").unwrap();
             let second = hashed(dir.path(), "two", "content");
             let server = tokio::spawn(async move {
                 loop {
@@ -628,18 +648,26 @@ mod tests {
                             Request::HashedAnchors { offset: 0, .. } => Response::HashedAnchors {
                                 anchors: vec![anchor.clone()],
                             },
-                            Request::HashedAnchors { offset: 1, .. } if stall_read => {
+                            Request::HashedAnchors { offset: 1, .. } if matches!(stall, Read) => {
                                 Response::HashedAnchors {
                                     anchors: vec![second.clone()],
                                 }
                             }
-                            Request::HashedAnchors { .. } if stall_listing => continue,
+                            Request::HashedAnchors { .. } if matches!(stall, Listing) => continue,
+                            Request::HashedAnchors { .. }
+                                if matches!(stall, Reconnect | Refused) =>
+                            {
+                                if matches!(stall, Refused) {
+                                    drop(listener);
+                                }
+                                return std::future::pending::<()>().await;
+                            }
                             Request::HashedAnchors { .. } => {
                                 Response::HashedAnchors { anchors: vec![] }
                             }
                             Request::ReportAnchorObservations { observations, .. } => {
                                 assert_eq!(observations[0].memory_id, anchor.memory_id);
-                                if !stall_listing && !stall_read {
+                                if matches!(stall, Report) {
                                     continue;
                                 }
                                 Response::AnchorObservationsRecorded { recorded: 1 }
@@ -673,12 +701,16 @@ mod tests {
                 .expect("no reporting grace beyond the pass deadline")
                 .unwrap();
             assert!(report.partial);
-            if stall_read {
+            if matches!(stall, Read) {
                 assert!(PassLock::acquire(dir.path(), "global").unwrap().is_none());
             }
             drop(release);
-            assert_eq!(report.recorded, u64::from(stall_listing || stall_read));
-            assert_eq!(report.verified, 1);
+            assert_eq!(
+                report.recorded,
+                u64::from(matches!(stall, Listing | Read)),
+                "{stall:?}"
+            );
+            assert_eq!((report.verified, report.changed), (1, 1), "{stall:?}");
             server.abort();
         }
     }
