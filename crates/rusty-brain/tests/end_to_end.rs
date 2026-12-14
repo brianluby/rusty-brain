@@ -1574,6 +1574,34 @@ fn remember_request_id_replays_and_rejects_reuse_through_the_binary() {
 }
 
 #[test]
+fn verification_deadline_includes_a_stalled_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("stalled.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let start = Instant::now();
+    let output = cli(
+        &cargo_bin("rusty-brain"),
+        &socket,
+        &dir.path().join("rb.db"),
+        dir.path(),
+        "deadline",
+    )
+    .args(["anchors", "verify", "--time-limit-ms", "250"])
+    .output()
+    .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "waited for the normal startup deadline"
+    );
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("handshake") && message.contains("deadline"),
+        "{message}"
+    );
+}
+
+#[test]
 fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime").join("rb.sock");

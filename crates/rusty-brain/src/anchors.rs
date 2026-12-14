@@ -91,18 +91,27 @@ pub fn verify_until(
     root: &Path,
     mut expired: impl FnMut() -> bool,
 ) -> (Vec<AnchorObservation>, VerifyReport) {
+    collect_observations(
+        anchors.len(),
+        anchors
+            .iter()
+            .take_while(|_| !expired())
+            .map(|a| anchor_verify::verify_anchor(root, &a.memory_id, &a.anchor)),
+    )
+}
+
+fn collect_observations(
+    count: usize,
+    completed: impl Iterator<Item = Option<AnchorObservation>>,
+) -> (Vec<AnchorObservation>, VerifyReport) {
     let mut report = VerifyReport {
-        anchors: anchors.len(),
+        anchors: count,
         ..Default::default()
     };
     let mut observations = Vec::new();
-    for hashed in anchors {
-        if expired() {
-            report.partial = true;
-            break;
-        }
+    for observation in completed {
         report.verified += 1;
-        match anchor_verify::verify_anchor(root, &hashed.memory_id, &hashed.anchor) {
+        match observation {
             Some(observation) => {
                 match observation.status {
                     AnchorStatus::Unchanged => report.unchanged += 1,
@@ -114,6 +123,7 @@ pub fn verify_until(
             None => report.unreadable += 1,
         }
     }
+    report.partial = report.verified < count;
     (observations, report)
 }
 
@@ -137,12 +147,35 @@ pub async fn verify_namespace(
 
 /// [`verify_namespace`] with the work-list page size given.
 pub async fn verify_namespace_paged(
+    client: rb_proto::Client,
+    cwd: &Path,
+    socket: &Path,
+    namespace: rb_types::Namespace,
+    time_limit: Duration,
+    page_size: usize,
+) -> anyhow::Result<VerifyReport> {
+    verify_with(
+        client,
+        cwd,
+        socket,
+        namespace,
+        time_limit,
+        page_size,
+        anchor_verify::verify_anchor,
+    )
+    .await
+}
+
+async fn verify_with(
     mut client: rb_proto::Client,
     cwd: &Path,
     socket: &Path,
     namespace: rb_types::Namespace,
     time_limit: Duration,
     page_size: usize,
+    mut compare: impl FnMut(&Path, &rb_types::MemoryId, &rb_types::MemoryAnchor) -> Option<AnchorObservation>
+        + Send
+        + 'static,
 ) -> anyhow::Result<VerifyReport> {
     let deadline = Instant::now() + time_limit;
     let lock_dir = socket.parent().unwrap_or(Path::new("."));
@@ -214,14 +247,23 @@ pub async fn verify_namespace_paged(
     let lock = std::sync::Arc::new(lock);
     let worker_lock = lock.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let (progress, completed) = std::sync::mpsc::channel();
     std::thread::Builder::new().spawn(move || {
         let _lock = worker_lock;
         let git_timeout =
             || Duration::from_secs(2).min(compare_until.saturating_duration_since(Instant::now()));
         let root = anchor_verify::project_root(&cwd, git_timeout());
         let before = anchor_verify::repo_snapshot(&root, git_timeout());
-        let (observations, report) =
-            verify_until(&anchors, &root, || Instant::now() >= compare_until);
+        // Publish each comparison before the next potentially blocking read.
+        for anchor in anchors {
+            if Instant::now() >= compare_until {
+                break;
+            }
+            let observation = compare(&root, &anchor.memory_id, &anchor.anchor);
+            if progress.send(observation).is_err() {
+                return;
+            }
+        }
         // The observations describe the files as they were DURING the scan.
         // They may be labelled with a repository state only if that state
         // was the same before and after; a checkout that moved underneath
@@ -244,17 +286,14 @@ pub async fn verify_namespace_paged(
         let tracked = (state.head_commit.is_some() && Instant::now() < compare_until)
             .then(|| anchor_verify::tracked_files(&root, git_timeout()))
             .flatten();
-        let (observations, unbound) =
-            anchor_verify::split_state_bound(observations, tracked.as_ref());
-        let _ = tx.send((observations, unbound, report, state));
+        let _ = tx.send((tracked, state));
     })?;
-    let Ok(result) = tokio::time::timeout(remaining(), rx).await else {
-        return Ok(VerifyReport {
-            anchors: count,
-            ..out_of_time()
-        });
+    let (tracked, state) = match tokio::time::timeout_at(compare_until.into(), rx).await {
+        Ok(result) => result.context("verification task failed")?,
+        Err(_) => (None, rb_types::ObservedRepoState::default()),
     };
-    let (observations, unbound, mut report, state) = result.context("verification task failed")?;
+    let (observations, mut report) = collect_observations(count, completed.try_iter());
+    let (observations, unbound) = anchor_verify::split_state_bound(observations, tracked.as_ref());
     report.partial |= partial;
     let (recorded, complete) = report_until(&observations, REPORT_BATCH, deadline, async |batch| {
         client
@@ -561,11 +600,12 @@ mod tests {
         use rb_proto::{
             bounded_framed, read_frame, write_frame, Handshake, HandshakeAck, Request, Response,
         };
-        for stall_listing in [true, false] {
+        for (stall_listing, stall_read) in [(false, true), (true, false), (false, false)] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("rb.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let anchor = hashed(dir.path(), "one", "content");
+            let second = hashed(dir.path(), "two", "content");
             let server = tokio::spawn(async move {
                 loop {
                     let (stream, _) = listener.accept().await.unwrap();
@@ -588,13 +628,18 @@ mod tests {
                             Request::HashedAnchors { offset: 0, .. } => Response::HashedAnchors {
                                 anchors: vec![anchor.clone()],
                             },
+                            Request::HashedAnchors { offset: 1, .. } if stall_read => {
+                                Response::HashedAnchors {
+                                    anchors: vec![second.clone()],
+                                }
+                            }
                             Request::HashedAnchors { .. } if stall_listing => continue,
                             Request::HashedAnchors { .. } => {
                                 Response::HashedAnchors { anchors: vec![] }
                             }
                             Request::ReportAnchorObservations { observations, .. } => {
                                 assert_eq!(observations[0].memory_id, anchor.memory_id);
-                                if !stall_listing {
+                                if !stall_listing && !stall_read {
                                     continue;
                                 }
                                 Response::AnchorObservationsRecorded { recorded: 1 }
@@ -608,20 +653,31 @@ mod tests {
             let client = rb_proto::Client::connect(&socket, rb_types::Namespace::Global)
                 .await
                 .unwrap();
-            let pass = verify_namespace_paged(
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let pass = verify_with(
                 client,
                 dir.path(),
                 &socket,
                 rb_types::Namespace::Global,
                 Duration::from_millis(600),
                 1,
+                move |root, id, anchor| {
+                    if anchor.value == "two" {
+                        let _ = blocked.recv();
+                    }
+                    anchor_verify::verify_anchor(root, id, anchor)
+                },
             );
             let report = tokio::time::timeout(Duration::from_secs(1), pass)
                 .await
                 .expect("no reporting grace beyond the pass deadline")
                 .unwrap();
             assert!(report.partial);
-            assert_eq!(report.recorded, u64::from(stall_listing));
+            if stall_read {
+                assert!(PassLock::acquire(dir.path(), "global").unwrap().is_none());
+            }
+            drop(release);
+            assert_eq!(report.recorded, u64::from(stall_listing || stall_read));
             assert_eq!(report.verified, 1);
             server.abort();
         }

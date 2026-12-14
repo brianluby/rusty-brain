@@ -151,6 +151,17 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl ScratchData {
+    fn fold_identity(&self, age: u64) -> Self {
+        if age > rb_types::REQUEST_ID_RETENTION_SECS as u64 {
+            return Self::default();
+        }
+        Self {
+            fold_generation: self.fold_generation,
+            prior_summary_id: self.prior_summary_id.clone(),
+            ..Default::default()
+        }
+    }
+
     /// The read-set memories a summary is linked to: at most
     /// [`MAX_READ_LINKS`], recalled before injected, and within each the
     /// most recently surfaced first.
@@ -429,26 +440,42 @@ impl Scratch {
         })
     }
 
-    /// Read the scratch (empty on any error — fail-open).
+    /// A busy cleanup lock must never make an expired payload usable again.
     pub fn read(&self) -> ScratchData {
-        if !std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.is_file()) {
+        let Some((data, age)) = self.load() else {
             return ScratchData::default();
+        };
+        if age > STALE_TTL_SECONDS {
+            data.fold_identity(age)
+        } else {
+            data
+        }
+    }
+
+    fn load(&self) -> Option<(ScratchData, u64)> {
+        if !self.path.symlink_metadata().ok()?.is_file() {
+            return None;
         }
         use std::io::Read as _;
-        match std::fs::File::open(&self.path).and_then(|file| {
-            let mut text = String::new();
-            file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
-            if text.len() > 4 * 1024 * 1024 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "scratch too large",
-                ));
-            }
-            Ok(text)
-        }) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => ScratchData::default(),
-        }
+        std::fs::File::open(&self.path)
+            .and_then(|file| {
+                let age = file
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut text = String::new();
+                file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+                if text.len() > 4 * 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "scratch too large",
+                    ));
+                }
+                Ok((serde_json::from_str(&text).unwrap_or_default(), age))
+            })
+            .ok()
     }
 
     /// Reset the scratch after SessionEnd folds it: drop the buffered
@@ -710,14 +737,9 @@ pub(crate) fn prune_stale_in(directory: &std::path::Path) {
         if !meta.is_file() || meta.modified().ok() != Some(modified) {
             continue;
         }
-        if age <= rb_types::REQUEST_ID_RETENTION_SECS as u64 {
-            let data = scratch.read();
-            if data.fold_generation != 0 || data.prior_summary_id.is_some() {
-                let identity = ScratchData {
-                    fold_generation: data.fold_generation,
-                    prior_summary_id: data.prior_summary_id.clone(),
-                    ..Default::default()
-                };
+        if let Some((data, age)) = scratch.load() {
+            let identity = data.fold_identity(age);
+            if identity != ScratchData::default() {
                 if data != identity {
                     scratch.write_at(&identity, Some(modified));
                 }
@@ -1180,6 +1202,32 @@ mod tests {
         scratch.mark_folded(Some("summary-2"));
         assert_eq!(scratch.read().facts, before);
         assert!(scratch.read().is_empty());
+    }
+
+    #[test]
+    fn busy_pruning_cannot_resurrect_an_expired_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch-contended.json");
+        let s = Scratch::at(path.clone());
+        let previous = id();
+        assert!(s.settle_fold(0, 1, Some(&previous), true));
+        s.record_context(Default::default());
+        s.append(Kind::Command, "expired command");
+        s.record_reads(ReadChannel::Injected, [id()]);
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        let held = s.lock().unwrap();
+        prune_stale_in(tmp.path());
+        drop(held);
+        assert!(s.read().commands.is_empty());
+        s.mark_resumed();
+        s.append(Kind::Command, "new command");
+        let resumed = s.read();
+        assert_eq!(resumed.commands, ["new command"]);
+        assert_eq!(resumed.prior_summary_id, Some(previous));
+        assert!(resumed.context_currentness_unknown && resumed.read_set.is_empty());
     }
 
     #[test]
