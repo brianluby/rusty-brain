@@ -55,7 +55,7 @@ contract_version = 5
 "crates/rb-types/src/query.rs::RecallFilter" = "44b2106667d6c5207608fb3b93246366ae2f4d03bc9b203217fdd445225e1c85"
 "crates/rb-types/src/query.rs::SearchQuery" = "09cf14ba050d24ee74a6757b4b30eb8dd9baa81b6df9e5c1f50340f2b402197b"
 "crates/rb-types/src/query.rs::SearchResult" = "c503f23d054ab72fc1e3d3872afc6a61a8b72a2f7991ed3927bad54079b44d80"
-"crates/rb-types/src/request.rs::KeyedWrite" = "5a7dd5771311d9b73557bdf605cf4744dc268959cd148fa2b1b82bcff7cb6273"
+"crates/rb-types/src/request.rs::KeyedWrite" = "56b286b8aab68c6d7e98e2d468d73bd25aa781fcd337099c72d73e717cd933d3"
 "crates/rb-types/src/request.rs::RequestKey" = "791348bfc3f2033313b354ce6b63372d58029c385a9938706c63081f22578bf8"
 "crates/rb-types/src/request.rs::RequestRecord" = "5f2307aa6e8c9135bce704a9bfa6b05dcc2c13c06e778ad9060abd134fdda237"
 "crates/rb-types/src/retention.rs::ForgetCandidate" = "05a732f57b5fd9a4dbe8b5836f2c21a23b527fc5b94f199cfdb034949263c518"
@@ -265,3 +265,8 @@ note = "Recording-time list and history: optional as_of cursor and archived_at, 
 contract_version = 5
 intent = "breaking"
 note = "CONTRACT_VERSION 4 -> 5: reject peers that silently drop choice keys or filters. Adds choice_key_conflict, paged choices and migration 019 for active-holder uniqueness."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Internal non-serialized KeyedWrite::Collapsed carries the final hook survivor. No frame or database layout changes."
