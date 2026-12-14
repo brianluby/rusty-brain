@@ -1395,7 +1395,10 @@ async fn fold_session_summary(
             // refold collided too. Move past this generation but KEEP the
             // buffer: nothing observed is dropped, and the next fold stores
             // it under a fresh id.
-            KeyedCapture::AlreadyCaptured(_) => {
+            KeyedCapture::AlreadyCaptured(latest) => {
+                if let Some(id) = latest {
+                    prior_summary_id = Some(id.to_string());
+                }
                 scratch.settle_fold(
                     folded_generation,
                     generation + 1,
@@ -1431,7 +1434,7 @@ async fn link_read_set(client: &mut DaemonClient, summary: &MemoryId, data: &Scr
         .link_derived_from(summary, targets, READ_SET_LINK_BUDGET)
         .await;
     if linked < wanted {
-        tracing::debug!(
+        tracing::warn!(
             linked,
             wanted,
             "session summary stored; some read-set members were not linked"
@@ -3954,6 +3957,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn second_fold_collision_keeps_latest_predecessor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
+        let scratch = scratch_at(tmp.path());
+        for command in ["cargo build", "cargo test", "cargo clippy"] {
+            scratch.append(scratch::Kind::Command, command);
+            let before = scratch.read();
+            session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+            if command != "cargo clippy" {
+                scratch.write(&before); // committed, response lost
+            }
+        }
+        assert!(!scratch.read().is_empty());
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 3);
+        assert_eq!(observed.remembers[2].1.as_ref(), Some(&observed.issued[1]));
+        assert!(observed.remembers[2].0.contains("cargo clippy"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_reused_id_without_the_first_memory_keeps_every_observation() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut client, state, server) = keyed_mock(tmp.path()).await;
@@ -4851,8 +4876,21 @@ mod tests {
         let (mut client, state, server, scratch) =
             read_set_session(tmp.path(), &[MemoryId::new(), MemoryId::new()], &[]).await;
         state.lock().await.refuse_all_links = true;
+        let log = tmp.path().join("warnings.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let out = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
         assert!(out.continue_execution);
+        let warning = std::fs::read_to_string(log).unwrap();
+        assert!(
+            warning.contains("linked=0") && warning.contains("wanted=2"),
+            "{warning}"
+        );
 
         let observed = state.lock().await;
         assert_eq!(observed.remembers.len(), 1);
