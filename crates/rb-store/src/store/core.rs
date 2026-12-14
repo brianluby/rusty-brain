@@ -147,7 +147,7 @@ impl SqliteStore {
         threshold: f32,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        self.near_duplicates_inner(ns, id, threshold, limit, false)
+        self.near_duplicates_inner(ns, id, threshold, limit, None)
     }
 
     pub(super) fn near_duplicates_inner(
@@ -156,7 +156,7 @@ impl SqliteStore {
         id: &MemoryId,
         threshold: f32,
         limit: usize,
-        for_merge: bool,
+        merge_filter: Option<&str>,
     ) -> Result<Vec<(MemoryId, f32)>> {
         // Load the anchor's stored embedding blob. No row => nothing to compare.
         let blob: Option<Vec<u8>> = match self.conn.query_row(
@@ -199,14 +199,18 @@ impl SqliteStore {
         let ns_str = ns.as_db_string();
         // Review must exclude keyed neighbors before top-k. As in vector_search_eligible,
         // vec0's TEXT-PK IN set must contain only IDs that have vectors.
-        let sql = if for_merge {
-            "SELECT memory_id, distance FROM memory_vectors
+        let merge_sql;
+        let sql = if let Some(filter) = merge_filter {
+            merge_sql = format!(
+                "SELECT memory_id, distance FROM memory_vectors
              WHERE embedding MATCH ?1 AND namespace = ?2
                AND memory_id IN (
                  SELECT m.memory_id FROM memories m
                  JOIN memory_vectors v ON v.memory_id = m.memory_id
-                 WHERE m.namespace = ?2 AND m.archived_at IS NULL AND m.choice_key IS NULL)
+                 WHERE m.namespace = ?2 AND m.archived_at IS NULL AND m.choice_key IS NULL{filter})
              ORDER BY distance LIMIT ?3"
+            );
+            &merge_sql
         } else {
             "SELECT memory_id, distance FROM memory_vectors
              WHERE embedding MATCH ?1 AND namespace = ?2
@@ -237,7 +241,7 @@ impl SqliteStore {
             let active: bool = match self.conn.query_row(
                 "SELECT 1 FROM memories WHERE memory_id = ?1 AND namespace = ?2
                  AND archived_at IS NULL AND (NOT ?3 OR choice_key IS NULL)",
-                rusqlite::params![cand_str, ns_str, for_merge],
+                rusqlite::params![cand_str, ns_str, merge_filter.is_some()],
                 |_| Ok(true),
             ) {
                 Ok(found) => found,
