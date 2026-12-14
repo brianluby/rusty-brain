@@ -656,6 +656,7 @@ fn listed_memory_ids(text: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn format_session_start(context: &rb_types::ProjectContext, mode: InjectionMode) -> Option<String> {
     rb_tokens::context::render_project_context(context, mode == InjectionMode::ConstraintsOnly)
 }
@@ -706,32 +707,16 @@ async fn session_start_checked(
     let Some(mut context) = client.context().await else {
         return continue_only();
     };
-    // Verify only what is about to be injected. The context entries carry no
-    // anchors, so their hashed anchors are fetched in one request.
-    let check = match cwd {
-        Some(cwd) => {
-            let ids = context
-                .stable
-                .iter()
-                .map(|entry| entry.id.clone())
-                .collect();
-            // One deadline covers the anchor fetch and the file comparison:
-            // a daemon that stalls on the fetch costs the budget, not its
-            // full request timeout.
-            let deadline = Instant::now() + verify_budget;
-            match client.hashed_anchors_for(ids, verify_budget).await {
-                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
-                None => None,
-            }
-        }
-        None => None,
-    };
-    let overridden = check
-        .as_ref()
-        .map(|check| apply_context_verdicts(&mut context, check))
-        .unwrap_or_default();
-    let message = format_session_start(&context, mode);
-    report_injection_observations(client, check).await;
+    let (message, overridden) = verified_preparation(
+        client,
+        cwd,
+        verify_budget,
+        Some((&mut context, mode)),
+        Vec::new(),
+        Vec::new(),
+        None,
+    )
+    .await;
     if let Some(scratch) = scratch {
         let mut delivery = rb_tokens::context::ContextDelivery::default();
         if let Some(message) = &message {
@@ -746,6 +731,89 @@ async fn session_start_checked(
         continue_execution: true,
         injection_event: InjectionEvent::SessionStart,
     }
+}
+
+/// Check admitted entries and previously delivered hits whose files may have
+/// changed independently of the daemon snapshot. Report only final deliveries.
+async fn verified_preparation(
+    client: &mut DaemonClient,
+    cwd: Option<&Path>,
+    budget: Duration,
+    stable: Option<(&mut rb_types::ProjectContext, InjectionMode)>,
+    mut results: Vec<rb_types::SearchResult>,
+    mut covered: Vec<rb_types::SearchResult>,
+    notice: Option<&str>,
+) -> (Option<String>, std::collections::HashSet<MemoryId>) {
+    let (mut context, mode) = stable.unzip();
+    let constraints_only = mode == Some(InjectionMode::ConstraintsOnly);
+    let render = |context: Option<&rb_types::ProjectContext>,
+                  results: &[rb_types::SearchResult]| {
+        rb_tokens::context::render_preparation(context, constraints_only, results, notice)
+    };
+    let original = render(context.as_deref(), &results);
+    let Some(cwd) = cwd else {
+        return (original, Default::default());
+    };
+    let admitted = injected_ids(original.as_deref().unwrap_or_default());
+    results.retain(|hit| admitted.contains(&hit.memory.id.to_string()));
+    let mut ids = Vec::new();
+    if let Some(stable) = context.as_deref_mut() {
+        stable
+            .stable
+            .retain(|entry| admitted.contains(&entry.id.to_string()));
+        ids.extend(
+            stable
+                .stable
+                .iter()
+                .filter(|entry| {
+                    !results
+                        .iter()
+                        .chain(&covered)
+                        .any(|hit| hit.memory.id == entry.id)
+                })
+                .map(|entry| entry.id.clone()),
+        );
+    }
+    let deadline = Instant::now() + budget;
+    let Some(mut targets) = client.hashed_anchors_for(ids, time_left(deadline)).await else {
+        return (original, Default::default());
+    };
+    targets.extend(drift::targets_of(&results));
+    targets.extend(drift::targets_of(&covered));
+    if targets.is_empty() {
+        return (original, Default::default());
+    }
+    let Some(mut check) = drift::check(cwd, targets, time_left(deadline)).await else {
+        return (original, Default::default());
+    };
+    // A changed verdict invalidates the matching delivered fingerprint. Give
+    // these corrections first admission so ordinary hits cannot crowd them out.
+    covered.retain(|hit| {
+        check
+            .verdicts
+            .get(&hit.memory.id)
+            .is_some_and(|stale| *stale != hit.stale)
+    });
+    let mut overridden = context
+        .as_deref_mut()
+        .map(|c| apply_context_verdicts(c, &check))
+        .unwrap_or_default();
+    overridden.extend(covered.iter().map(|hit| hit.memory.id.clone()));
+    results.splice(..0, covered);
+    for result in &mut results {
+        if let Some(stale) = check.verdicts.get(&result.memory.id) {
+            result.stale = *stale;
+            result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
+        }
+    }
+    let message = render(context.as_deref(), &results);
+    let delivered = injected_ids(message.as_deref().unwrap_or_default());
+    overridden.retain(|id| delivered.contains(&id.to_string()));
+    check
+        .observations
+        .retain(|o| delivered.contains(&o.memory_id.to_string()));
+    report_injection_observations(client, check, deadline).await;
+    (message, overridden)
 }
 
 /// Time left until `deadline`, zero once it has passed.
@@ -795,17 +863,16 @@ fn forget_overridden(
 /// ones. Must be the LAST use of `client`.
 async fn report_injection_observations(
     client: &mut DaemonClient,
-    check: Option<drift::InjectionCheck>,
+    check: drift::InjectionCheck,
+    deadline: Instant,
 ) {
-    let Some(check) = check else {
-        return;
-    };
-    client
-        .report_anchor_observations_no_reply(
+    if Instant::now() < deadline {
+        let send = client.report_anchor_observations_no_reply(
             check.observations,
             rb_types::ObservedRepoState::default(),
-        )
-        .await;
+        );
+        let _ = tokio::time::timeout_at(deadline.into(), send).await;
+    }
 }
 
 /// UserPromptSubmit flow (W3.2(a) deterministic recall): recall memories
@@ -909,69 +976,6 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
-    // Injection-time anchor check (openspec `anchor-drift`): compare the
-    // hashed file anchors of what is about to be injected with the working
-    // tree, so `[stale]` reflects the files as they are now. Recalled
-    // memories carry their anchors; stable context entries (rendered only at
-    // startup) need theirs fetched. No answer in time leaves the daemon's
-    // verdicts untouched.
-    let check = match cwd {
-        Some(cwd) => {
-            // One deadline covers the anchor fetch and the file comparison
-            // (see `session_start_checked`).
-            let deadline = Instant::now() + verify_budget;
-            let mut targets = Some(drift::targets_of(&results));
-            if startup {
-                if let Some(context) = &context {
-                    let ids = context
-                        .stable
-                        .iter()
-                        .map(|entry| entry.id.clone())
-                        .filter(|id| !results.iter().any(|result| &result.memory.id == id))
-                        .collect();
-                    // No answer for the context entries means no answer at
-                    // all: the check is all-or-nothing.
-                    targets = match client.hashed_anchors_for(ids, verify_budget).await {
-                        Some(fetched) => targets.map(|mut targets| {
-                            targets.extend(fetched);
-                            targets
-                        }),
-                        None => None,
-                    };
-                }
-            }
-            match targets {
-                Some(targets) => drift::check(cwd, targets, time_left(deadline)).await,
-                None => None,
-            }
-        }
-        None => None,
-    };
-    if let Some(check) = &check {
-        for result in &mut results {
-            if let Some(stale) = check.verdicts.get(&result.memory.id) {
-                result.stale = *stale;
-                result.stale_reason = stale.then_some(rb_types::StaleReason::AnchorChanged);
-            }
-        }
-    }
-    let overridden = match (&check, context.as_mut()) {
-        (Some(check), Some(context)) if startup => apply_context_verdicts(context, check),
-        _ => Default::default(),
-    };
-    // Only unchanged previews actually prepared earlier cover query-specific evidence.
-    results.retain(|result| {
-        !context.as_ref().is_some_and(|context| {
-            delivery.entries.iter().any(|(id, fingerprint)| {
-                id == &result.memory.id
-                    && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_of_result(
-                            result,
-                            context.repo_state.as_ref(),
-                        )
-            })
-        })
-    });
     if let Some(reason) = abstained {
         let notice = format_user_prompt_abstain(reason).unwrap_or_default();
         let (header, body) = notice
@@ -985,19 +989,37 @@ async fn prepare_prompt(
         correction.push_str(body);
         results.clear();
     }
-    let message = rb_tokens::context::render_preparation(
-        if startup { context.as_ref() } else { None },
-        false,
-        &results,
+    let (covered, results) = results.into_iter().partition(|hit| {
+        context.as_ref().is_some_and(|context| {
+            delivery.entries.iter().any(|(id, fingerprint)| {
+                id == &hit.memory.id
+                    && *fingerprint
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            hit,
+                            context.repo_state.as_ref(),
+                        )
+            })
+        })
+    });
+    let (message, overridden) = verified_preparation(
+        client,
+        cwd,
+        verify_budget,
+        context
+            .as_mut()
+            .filter(|_| startup)
+            .map(|c| (c, InjectionMode::Full)),
+        results,
+        covered,
         correction.as_deref(),
-    );
+    )
+    .await;
     if startup {
         if let Some(context) = &context {
             delivery.record(context, message.as_deref().unwrap_or_default());
-            forget_overridden(&mut delivery, &overridden);
         }
     }
-    report_injection_observations(client, check).await;
+    forget_overridden(&mut delivery, &overridden);
     let result = HookResult {
         system_message: message,
         continue_execution: true,
@@ -1395,7 +1417,10 @@ async fn fold_session_summary(
             // refold collided too. Move past this generation but KEEP the
             // buffer: nothing observed is dropped, and the next fold stores
             // it under a fresh id.
-            KeyedCapture::AlreadyCaptured(_) => {
+            KeyedCapture::AlreadyCaptured(latest) => {
+                if let Some(id) = latest {
+                    prior_summary_id = Some(id.to_string());
+                }
                 scratch.settle_fold(
                     folded_generation,
                     generation + 1,
@@ -1431,7 +1456,7 @@ async fn link_read_set(client: &mut DaemonClient, summary: &MemoryId, data: &Scr
         .link_derived_from(summary, targets, READ_SET_LINK_BUDGET)
         .await;
     if linked < wanted {
-        tracing::debug!(
+        tracing::warn!(
             linked,
             wanted,
             "session summary stored; some read-set members were not linked"
@@ -1771,7 +1796,11 @@ mod tests {
                     if s.refuse_all_links || s.refused_links.contains(&to) {
                         Response::Error {
                             kind: "invalid_argument".into(),
-                            message: "invalid argument: cannot link to an archived memory".into(),
+                            message: if s.refuse_all_links {
+                                "invalid argument: unrelated record already exists".into()
+                            } else {
+                                "invalid argument: cannot link to an archived memory".into()
+                            },
                         }
                     } else {
                         s.links.push((from, to, link_type));
@@ -2984,7 +3013,9 @@ mod tests {
             &format_session_start(&before, InjectionMode::Full).unwrap(),
         );
         scratch.record_context(ledger);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_times(
                 std::fs::FileTimes::new()
@@ -3653,12 +3684,301 @@ mod tests {
         hit
     }
 
+    // Test verdicts independently of Git startup latency on busy runners.
+    // The overrun and stalled-fetch tests exercise the deadline separately.
+    const VERDICT_TEST_BUDGET: Duration = Duration::from_secs(5);
+
+    async fn drift_prompt(
+        client: &mut DaemonClient,
+        scratch: Option<&Scratch>,
+        cwd: &Path,
+    ) -> HookResult {
+        prepare_prompt(
+            Some(client),
+            scratch,
+            Some("pool"),
+            false,
+            InjectionEvent::UserPromptSubmit,
+            Some(cwd),
+            VERDICT_TEST_BUDGET,
+        )
+        .await
+    }
+
+    async fn drift_start(client: &mut DaemonClient, cwd: &Path) -> HookResult {
+        session_start_checked(
+            Some(client),
+            None,
+            Some("startup"),
+            Some(cwd),
+            VERDICT_TEST_BUDGET,
+        )
+        .await
+    }
+
     /// How many `[stale]` labels a message carries beyond the fixed preamble.
     fn stale_labels(message: &str) -> usize {
         let preamble = rb_tokens::context::UNTRUSTED_PREAMBLE
             .matches("[stale]")
             .count();
         message.matches("[stale]").count().saturating_sub(preamble)
+    }
+
+    #[tokio::test]
+    async fn injection_admission_excludes_non_constraints_and_over_budget_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut context = project_context(&[
+            sample_note("decision", 9),
+            sample_note("too long", 9),
+            sample_note("keep", 9),
+        ]);
+        context.stable[1].memory_type = MemoryType::Constraint;
+        context.stable[1].subject = "x".repeat(8000);
+        context.stable[2].memory_type = MemoryType::Constraint;
+        let id = context.stable[2].id.clone();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult { context },
+                Response::HashedAnchors { anchors: vec![] },
+            ],
+        )
+        .await;
+        let out =
+            session_start_in(Some(&mut client), None, Some("compact"), Some(tmp.path())).await;
+        assert_eq!(
+            injected_ids(&out.system_message.unwrap()),
+            vec![id.to_string()]
+        );
+        assert!(
+            matches!(&seen.lock().await[1],Request::HashedAnchors{memory_ids,..} if memory_ids == &[id])
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn injection_admission_does_not_report_an_entry_displaced_by_a_stale_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let mut context = project_context(std::slice::from_ref(&hit.memory));
+        // Fill the last whole-entry slot without depending on a tokenizer's exact count.
+        let mut size = 0..rb_tokens::INJECTION_BUDGET + 1;
+        while size.end - size.start > 1 {
+            let n = (size.start + size.end) / 2;
+            context.stable[0].subject = " word".repeat(n);
+            if format_session_start(&context, InjectionMode::Full).is_some() {
+                size.start = n;
+            } else {
+                size.end = n;
+            }
+        }
+        context.stable[0].subject = " word".repeat(size.start);
+        assert!(format_session_start(&context, InjectionMode::Full).is_some());
+        std::fs::write(tmp.path().join("db.rs"), "changed").unwrap();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult { context },
+                Response::HashedAnchors {
+                    anchors: drift::targets_of(&[hit]),
+                },
+            ],
+        )
+        .await;
+        let out = drift_start(&mut client, tmp.path()).await;
+        assert!(out.system_message.is_none());
+        drop(client);
+        server.await.unwrap();
+        assert!(!seen
+            .lock()
+            .await
+            .iter()
+            .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
+    }
+
+    #[tokio::test]
+    async fn delivered_hit_is_rechecked_when_only_the_anchored_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "untracked.rs", false);
+        let scratch = scratch_at(tmp.path());
+        let context = project_context(&[hit.memory.clone(), sample_note("independent policy", 8)]);
+        let mut delivery = rb_tokens::context::ContextDelivery::default();
+        delivery.record(
+            &context,
+            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        );
+        scratch.record_context(delivery);
+        std::fs::write(tmp.path().join("untracked.rs"), "changed").unwrap();
+        let (mut client, seen, server) = drift_daemon(
+            &tmp.path().join("d.sock"),
+            vec![
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                recalled(vec![hit.clone()], None),
+            ],
+        )
+        .await;
+        let out = drift_prompt(&mut client, Some(&scratch), tmp.path()).await;
+        let message = out
+            .system_message
+            .expect("changed evidence must override suppression");
+        assert_eq!(stale_labels(&message), 1);
+        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(
+            reported(&seen).await[0].status,
+            rb_types::AnchorStatus::Changed
+        );
+        server.abort();
+
+        // After a local override the host no longer has the daemon's preview.
+        std::fs::write(tmp.path().join("untracked.rs"), "fn original() {}\n").unwrap();
+        let (mut client, _, server) = drift_daemon(
+            &tmp.path().join("back.sock"),
+            vec![
+                Response::ContextResult { context },
+                recalled(vec![hit.clone()], None),
+            ],
+        )
+        .await;
+        let out = drift_prompt(&mut client, Some(&scratch), tmp.path()).await;
+        let message = out
+            .system_message
+            .expect("restored file must clear the stale preview");
+        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(stale_labels(&message), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn displaced_stale_preview_keeps_its_prior_delivery_for_later_correction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "changed.rs", false);
+        let id = hit.memory.id.to_string();
+        let context = project_context(std::slice::from_ref(&hit.memory));
+        let mut delivery = rb_tokens::context::ContextDelivery::default();
+        delivery.record(
+            &context,
+            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        );
+        std::fs::remove_file(tmp.path().join("changed.rs")).unwrap();
+        let (mut client, seen, server) = drift_daemon(&tmp.path().join("d.sock"), vec![]).await;
+        let notice = " word".repeat(rb_tokens::INJECTION_BUDGET);
+        let (message, overridden) = verified_preparation(
+            &mut client,
+            Some(tmp.path()),
+            Duration::from_secs(2),
+            None,
+            vec![],
+            vec![hit],
+            Some(&notice),
+        )
+        .await;
+        assert!(injected_ids(&message.unwrap()).is_empty());
+        forget_overridden(&mut delivery, &overridden);
+        let correction = delivery
+            .correction(&Default::default())
+            .expect("the host still has the old preview");
+        assert!(correction.contains(&id));
+        drop(client);
+        server.await.unwrap();
+        assert!(seen.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn injection_admission_skips_abstained_and_already_delivered_hits() {
+        for abstain in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let hit = anchored_hit(tmp.path(), "db.rs", false);
+            let scratch = scratch_at(tmp.path());
+            let mut script = Vec::new();
+            if !abstain {
+                let context = project_context(std::slice::from_ref(&hit.memory));
+                let mut delivery = rb_tokens::context::ContextDelivery::default();
+                delivery.record(
+                    &context,
+                    &format_session_start(&context, InjectionMode::Full).unwrap(),
+                );
+                scratch.record_context(delivery);
+                script.push(Response::ContextResult { context });
+            }
+            script.push(recalled(
+                vec![hit],
+                abstain.then_some(rb_types::AbstainReason::BelowThreshold),
+            ));
+            let (mut client, seen, server) = drift_daemon(&tmp.path().join("d.sock"), script).await;
+            let out = user_prompt_submit_in(
+                Some(&mut client),
+                Some(&scratch),
+                Some("db"),
+                Some(tmp.path()),
+            )
+            .await;
+            assert!(injected_ids(out.system_message.as_deref().unwrap_or_default()).is_empty());
+            drop(client);
+            server.await.unwrap();
+            assert!(!seen
+                .lock()
+                .await
+                .iter()
+                .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn injection_admission_bounds_a_stalled_observation_send() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("blocked.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = rb_proto::bounded_framed(stream);
+            read_frame::<_, Handshake>(&mut framed).await.unwrap();
+            write_frame(
+                &mut framed,
+                &HandshakeAck {
+                    contract_version: CONTRACT_VERSION,
+                    ok: true,
+                    message: None,
+                    capabilities: vec![rb_proto::CAP_ANCHORS.into()],
+                },
+            )
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut client = DaemonClient::connect(
+            &socket,
+            Namespace::Global,
+            Duration::from_secs(5),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        let mut observation = rb_config::anchor_verify::verify_anchor(
+            tmp.path(),
+            &hit.memory.id,
+            &hit.memory.anchors[0],
+        )
+        .unwrap();
+        observation.path = "x".repeat(900_000);
+        let check = drift::InjectionCheck {
+            observations: vec![observation],
+            ..Default::default()
+        };
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            report_injection_observations(
+                &mut client,
+                check,
+                Instant::now() + drift::INJECTION_VERIFY_BUDGET,
+            ),
+        )
+        .await
+        .expect("reporting blocked the hook");
+        server.abort();
     }
 
     #[tokio::test]
@@ -3672,8 +3992,7 @@ mod tests {
         )
         .await;
 
-        let out =
-            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
         assert!(out.continue_execution);
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(
@@ -3697,8 +4016,7 @@ mod tests {
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
 
-        let out =
-            user_prompt_submit_in(Some(&mut client), None, Some("pool"), Some(tmp.path())).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(stale_labels(&message), 0, "{message}");
         let observations = reported(&seen).await;
@@ -3763,8 +4081,7 @@ mod tests {
         // Unchanged file: no label.
         let (mut client, _seen, server) =
             drift_daemon(&tmp.path().join("a.sock"), script(context.clone())).await;
-        let out =
-            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        let out = drift_start(&mut client, tmp.path()).await;
         assert_eq!(stale_labels(&out.system_message.unwrap()), 0);
         server.abort();
 
@@ -3772,8 +4089,7 @@ mod tests {
         std::fs::write(tmp.path().join("db.rs"), "fn renamed() {}\n").unwrap();
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("b.sock"), script(context)).await;
-        let out =
-            session_start_in(Some(&mut client), None, Some("startup"), Some(tmp.path())).await;
+        let out = drift_start(&mut client, tmp.path()).await;
         assert_eq!(stale_labels(&out.system_message.unwrap()), 1);
         assert_eq!(reported(&seen).await.len(), 1);
         assert!(seen.lock().await.iter().any(|request| matches!(
@@ -3950,6 +4266,28 @@ mod tests {
             "the next fold will supersede the replacement"
         );
         assert_eq!(settled.fold_generation, 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn second_fold_collision_keeps_latest_predecessor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, state, server) = keyed_mock(tmp.path()).await;
+        let scratch = scratch_at(tmp.path());
+        for command in ["cargo build", "cargo test", "cargo clippy"] {
+            scratch.append(scratch::Kind::Command, command);
+            let before = scratch.read();
+            session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+            if command != "cargo clippy" {
+                scratch.write(&before); // committed, response lost
+            }
+        }
+        assert!(!scratch.read().is_empty());
+        session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let observed = state.lock().await;
+        assert_eq!(observed.remembers.len(), 3);
+        assert_eq!(observed.remembers[2].1.as_ref(), Some(&observed.issued[1]));
+        assert!(observed.remembers[2].0.contains("cargo clippy"));
         server.abort();
     }
 
@@ -4851,8 +5189,21 @@ mod tests {
         let (mut client, state, server, scratch) =
             read_set_session(tmp.path(), &[MemoryId::new(), MemoryId::new()], &[]).await;
         state.lock().await.refuse_all_links = true;
+        let log = tmp.path().join("warnings.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let out = session_end(Some(&mut client), Some(&scratch), tmp.path(), None).await;
         assert!(out.continue_execution);
+        let warning = std::fs::read_to_string(log).unwrap();
+        assert!(
+            warning.contains("linked=0") && warning.contains("wanted=2"),
+            "{warning}"
+        );
 
         let observed = state.lock().await;
         assert_eq!(observed.remembers.len(), 1);

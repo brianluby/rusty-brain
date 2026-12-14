@@ -1198,16 +1198,24 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let stderr = Stdio::from(collector.stdin.take().unwrap());
-        let child = Command::new("/bin/sh")
-            .args(["-c", "(sleep 1) & exit 7"])
+        // Keep the inherited writer open until startup returns, independent of
+        // scheduler latency. The watchdog only prevents a broken test hanging.
+        let writer = std::os::fd::OwnedFd::from(collector.stdin.take().unwrap());
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
+            .stderr(writer.try_clone().unwrap())
             .spawn()
             .unwrap();
+        child.wait().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            let released = held.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+            released
+        });
         let deadline = Instant::now() + Duration::from_millis(80);
-        let started = std::time::Instant::now();
         let error = connect_or_start_until(
             |_| async {
                 ConnectAttempt::<()>::SocketFailure(Error::from_io(&io::Error::from(
@@ -1228,9 +1236,11 @@ mod tests {
         )
         .await
         .unwrap_err();
+        release
+            .send(())
+            .expect("startup blocked waiting for stderr EOF");
+        watchdog.join().unwrap().unwrap();
         fs::remove_dir_all(log_root).unwrap();
-
-        assert!(started.elapsed() < Duration::from_millis(500));
         assert!(error
             .to_string()
             .contains("child exited before readiness (exit code 7)"));
@@ -1538,6 +1548,8 @@ mod tests {
         prune_startup_logs(directory.path()).unwrap();
         assert!(!abandoned.exists());
         assert!(active.exists());
+        // A parallel fork may briefly retain the descriptor after drop.
+        guard.unlock().unwrap();
         drop(guard);
         prune_startup_logs(directory.path()).unwrap();
         assert!(!active.exists());

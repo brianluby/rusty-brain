@@ -199,13 +199,30 @@ async fn run_client(
     }
     let self_exe = std::env::current_exe().context("locating own executable")?;
     let ns_str = namespace.as_db_string();
+    let started = std::time::Instant::now();
+    let verify_limit = match &command {
+        Command::Anchors {
+            command: crate::cli::AnchorsCommand::Verify { time_limit_ms },
+        } => time_limit_ms
+            .map(std::time::Duration::from_millis)
+            .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
+        _ => std::time::Duration::MAX,
+    };
+    if verify_limit.is_zero() {
+        let report = crate::anchors::VerifyReport {
+            partial: true,
+            ..Default::default()
+        };
+        println!("{}", crate::anchors::render(&report, json));
+        return Ok(());
+    }
     let mut client = client::connect_or_start(
         socket_path,
         db_path,
-        namespace,
+        namespace.clone(),
         self_exe,
         Some(client::client_identity("cli")),
-        startup_timeout,
+        startup_timeout.min(verify_limit),
     )
     .await
     .context("connecting to daemon")?;
@@ -315,24 +332,14 @@ async fn run_client(
             let output = export::format_export(&snapshot.memories, &ns_str, format)?;
             println!("{output}");
         }
-        Command::Anchors {
-            command: crate::cli::AnchorsCommand::Verify { time_limit_ms },
-        } => {
+        Command::Anchors { .. } => {
             let cwd = std::env::current_dir().context("resolving the current directory")?;
-            // The lock lives beside the daemon socket: one runtime dir per
-            // user, shared by every process that could start a pass.
-            let lock_dir = socket_path
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir);
             let report = crate::anchors::verify_namespace(
-                &mut client,
+                client,
                 &cwd,
-                &lock_dir,
-                &ns_str,
-                time_limit_ms
-                    .map(std::time::Duration::from_millis)
-                    .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
+                socket_path,
+                namespace,
+                verify_limit.saturating_sub(started.elapsed()),
             )
             .await?;
             println!("{}", crate::anchors::render(&report, json));

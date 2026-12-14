@@ -34,6 +34,14 @@ impl LinkType {
         !matches!(self, LinkType::DerivedFrom)
     }
 
+    /// Shared by both duplicate checks and hook replays on the v5 invalid_argument wire path.
+    pub fn duplicate_message(self, from: &crate::MemoryId, to: &crate::MemoryId) -> String {
+        format!(
+            "a {} link from {from} to {to} already exists",
+            self.as_str()
+        )
+    }
+
     /// Stable db string. MUST stay in lockstep with the SQL CHECK constraint.
     pub fn as_str(&self) -> &'static str {
         match self {

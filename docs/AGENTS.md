@@ -477,10 +477,15 @@ superseded, archived or marked wrong, the summary comes up in
 - **Recording and linking are best-effort.** Writers retry a busy lock for
   100 ms, extending only while this session's scratch changes, up to 500 ms
   total. A timeout or failed write skips that update, never writes unlocked,
-  and does not fail the hook. A failed link leaves the stored summary in place.
+  and does not fail the hook. Incomplete linking leaves the stored summary in
+  place and logs a warning with the linked and requested counts only.
 - **Lifetime.** The read set is removed when the session end is stored. If
   that write fails and the scratch is kept for a retry, the read set is kept
   with it and the retry links to it. A checkpoint (harnesses without a true
   session end) keeps it, so each later summary is linked as well. A session
   with nothing to summarize stores no links and its read set is discarded.
+  After 24 hours of inactivity, cleanup keeps only the fold counter, prior
+  summary ID and read-order counter for a settled fold until the 30-day
+  request-ID window expires. The counter keeps concurrent reads ordered
+  without retaining old read IDs, commands or delivery data.
 

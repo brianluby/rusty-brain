@@ -5,6 +5,19 @@ All notable changes to rusty-brain are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed — Rust callers of verification and idempotent writes
+
+- `anchors::verify_namespace` and `verify_namespace_paged` now take ownership
+  of the client. Pass the socket path instead of its parent, and the same
+  `Namespace` used for the handshake instead of a string. A timed-out page
+  can leave an unread reply, so the verifier reconnects before reporting.
+- `SqliteStore::insert_memory_keyed` now commits hook deduplication with the
+  request ledger. Remove post-write `repoint_request` calls. Handle
+  `KeyedWrite::Collapsed(id)` as a first write returning the protected survivor,
+  not a replay. The optional change receipt is now `(created, superseded,
+  collapses)`; publish the additional retirements in order. The daemon wire
+  format and database schema are unchanged.
+
 ### Added — LongMemEval oracle turn-level comparison with mind (kanban 103)
 
 - Report only: `docs/eval/2026-10-18-mind-longmemeval-comparison.md` compares

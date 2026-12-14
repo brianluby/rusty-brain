@@ -147,7 +147,7 @@ impl SqliteStore {
         threshold: f32,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        self.near_duplicates_inner(ns, id, threshold, limit, false)
+        self.near_duplicates_inner(ns, id, threshold, limit, None)
     }
 
     pub(super) fn near_duplicates_inner(
@@ -156,7 +156,7 @@ impl SqliteStore {
         id: &MemoryId,
         threshold: f32,
         limit: usize,
-        for_merge: bool,
+        merge_filter: Option<&str>,
     ) -> Result<Vec<(MemoryId, f32)>> {
         // Load the anchor's stored embedding blob. No row => nothing to compare.
         let blob: Option<Vec<u8>> = match self.conn.query_row(
@@ -199,14 +199,18 @@ impl SqliteStore {
         let ns_str = ns.as_db_string();
         // Review must exclude keyed neighbors before top-k. As in vector_search_eligible,
         // vec0's TEXT-PK IN set must contain only IDs that have vectors.
-        let sql = if for_merge {
-            "SELECT memory_id, distance FROM memory_vectors
+        let merge_sql;
+        let sql = if let Some(filter) = merge_filter {
+            merge_sql = format!(
+                "SELECT memory_id, distance FROM memory_vectors
              WHERE embedding MATCH ?1 AND namespace = ?2
                AND memory_id IN (
                  SELECT m.memory_id FROM memories m
                  JOIN memory_vectors v ON v.memory_id = m.memory_id
-                 WHERE m.namespace = ?2 AND m.archived_at IS NULL AND m.choice_key IS NULL)
+                 WHERE m.namespace = ?2 AND m.archived_at IS NULL AND m.choice_key IS NULL{filter})
              ORDER BY distance LIMIT ?3"
+            );
+            &merge_sql
         } else {
             "SELECT memory_id, distance FROM memory_vectors
              WHERE embedding MATCH ?1 AND namespace = ?2
@@ -237,7 +241,7 @@ impl SqliteStore {
             let active: bool = match self.conn.query_row(
                 "SELECT 1 FROM memories WHERE memory_id = ?1 AND namespace = ?2
                  AND archived_at IS NULL AND (NOT ?3 OR choice_key IS NULL)",
-                rusqlite::params![cand_str, ns_str, for_merge],
+                rusqlite::params![cand_str, ns_str, merge_filter.is_some()],
                 |_| Ok(true),
             ) {
                 Ok(found) => found,
@@ -356,41 +360,51 @@ impl SqliteStore {
         planned: bool,
     ) -> Result<Option<DuplicateSupersede>> {
         immediate_tx(&self.conn, || {
-            let old_note = self
-                .get_memory(old)?
-                .ok_or_else(|| Error::NotFound(old.clone()))?;
-            if old_note.namespace != *ns {
-                return Err(Error::NotFound(old.clone()));
-            }
-            let new_note = self
-                .get_memory(new)?
-                .ok_or_else(|| Error::NotFound(new.clone()))?;
-            if new_note.namespace != *ns {
-                return Err(Error::NotFound(new.clone()));
-            }
-            if planned && old_note.choice_key.is_some() {
-                return Err(Error::StalePlan(format!(
-                    "{old} acquired a choice key after consolidation planning"
-                )));
-            }
-            if !self.automatically_equivalent(&old_note, &new_note)? {
-                return Ok(None);
-            }
-            let (archived, survivor) = if must_survive_duplicate(&old_note) {
-                (new, old)
-            } else {
-                (old, new)
-            };
-            self.supersede_in_tx(archived, survivor)?;
-            let seq = self
-                .latest_oplog_seq_for(archived)?
-                .ok_or_else(|| Error::Storage("supersede oplog row is missing".into()))?;
-            Ok(Some(DuplicateSupersede {
-                archived: archived.clone(),
-                survivor: survivor.clone(),
-                seq,
-            }))
+            self.supersede_duplicate_tx_body(ns, old, new, planned)
         })
+    }
+
+    pub(super) fn supersede_duplicate_tx_body(
+        &self,
+        ns: &Namespace,
+        old: &MemoryId,
+        new: &MemoryId,
+        planned: bool,
+    ) -> Result<Option<DuplicateSupersede>> {
+        let old_note = self
+            .get_memory(old)?
+            .ok_or_else(|| Error::NotFound(old.clone()))?;
+        if old_note.namespace != *ns {
+            return Err(Error::NotFound(old.clone()));
+        }
+        let new_note = self
+            .get_memory(new)?
+            .ok_or_else(|| Error::NotFound(new.clone()))?;
+        if new_note.namespace != *ns {
+            return Err(Error::NotFound(new.clone()));
+        }
+        if planned && old_note.choice_key.is_some() {
+            return Err(Error::StalePlan(format!(
+                "{old} acquired a choice key after consolidation planning"
+            )));
+        }
+        if !self.automatically_equivalent(&old_note, &new_note)? {
+            return Ok(None);
+        }
+        let (archived, survivor) = if must_survive_duplicate(&old_note) {
+            (new, old)
+        } else {
+            (old, new)
+        };
+        self.supersede_in_tx(archived, survivor)?;
+        let seq = self
+            .latest_oplog_seq_for(archived)?
+            .ok_or_else(|| Error::Storage("supersede oplog row is missing".into()))?;
+        Ok(Some(DuplicateSupersede {
+            archived: archived.clone(),
+            survivor: survivor.clone(),
+            seq,
+        }))
     }
 
     fn automatically_equivalent(&self, a: &MemoryNote, b: &MemoryNote) -> Result<bool> {
@@ -415,6 +429,7 @@ impl SqliteStore {
             || a.origin_host != b.origin_host
             || a.origin_agent != b.origin_agent
             || a.session_id.is_some() != b.session_id.is_some()
+            || self.pair_has_pending_evidence(&a.namespace, &a.id, &b.id)?
         {
             return Ok(false);
         }
@@ -974,12 +989,10 @@ fn map_link_constraint_err(e: rusqlite::Error, link: &MemoryLink) -> Error {
         if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
             || err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         {
-            return Error::InvalidArgument(format!(
-                "a {} link from {} to {} already exists",
-                link.link_type.as_str(),
-                link.source_id,
-                link.target_id
-            ));
+            return Error::InvalidArgument(
+                link.link_type
+                    .duplicate_message(&link.source_id, &link.target_id),
+            );
         }
     }
     Error::Storage(e.to_string())
@@ -5091,7 +5104,7 @@ mod add_link_tests {
         store.add_link(&link).unwrap();
         let err = store.add_link(&link).unwrap_err();
         assert!(
-            matches!(err, Error::InvalidArgument(ref s) if s.contains("already exists")),
+            matches!(err, Error::InvalidArgument(ref s) if s == &format!("a contradicts link from {} to {} already exists", a.id, b.id)),
             "duplicate edge must map to InvalidArgument, got {err:?}"
         );
     }

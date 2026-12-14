@@ -151,6 +151,19 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl ScratchData {
+    fn fold_identity(&self, age: u64) -> Self {
+        if age > rb_types::REQUEST_ID_RETENTION_SECS as u64 {
+            return Self::default();
+        }
+        Self {
+            fold_generation: self.fold_generation,
+            prior_summary_id: self.prior_summary_id.clone(),
+            // An in-flight fold still compares new reads against its pre-expiry clock.
+            read_clock: self.read_clock,
+            ..Default::default()
+        }
+    }
+
     /// The read-set memories a summary is linked to: at most
     /// [`MAX_READ_LINKS`], recalled before injected, and within each the
     /// most recently surfaced first.
@@ -429,26 +442,42 @@ impl Scratch {
         })
     }
 
-    /// Read the scratch (empty on any error — fail-open).
+    /// A busy cleanup lock must never make an expired payload usable again.
     pub fn read(&self) -> ScratchData {
-        if !std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.is_file()) {
+        let Some((data, age)) = self.load() else {
             return ScratchData::default();
+        };
+        if age > STALE_TTL_SECONDS {
+            data.fold_identity(age)
+        } else {
+            data
+        }
+    }
+
+    fn load(&self) -> Option<(ScratchData, u64)> {
+        if !self.path.symlink_metadata().ok()?.is_file() {
+            return None;
         }
         use std::io::Read as _;
-        match std::fs::File::open(&self.path).and_then(|file| {
-            let mut text = String::new();
-            file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
-            if text.len() > 4 * 1024 * 1024 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "scratch too large",
-                ));
-            }
-            Ok(text)
-        }) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => ScratchData::default(),
-        }
+        std::fs::File::open(&self.path)
+            .and_then(|file| {
+                let age = file
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .unwrap_or_default()
+                    .as_secs();
+                let mut text = String::new();
+                file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+                if text.len() > 4 * 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "scratch too large",
+                    ));
+                }
+                Ok((serde_json::from_str(&text).unwrap_or_default(), age))
+            })
+            .ok()
     }
 
     /// Reset the scratch after SessionEnd folds it: drop the buffered
@@ -585,6 +614,10 @@ impl Scratch {
     /// names file permissions (0600) as THE backstop for secrets that slip
     /// redaction, and the rename preserves the temp file's 0600 mode.
     pub(crate) fn write(&self, data: &ScratchData) -> bool {
+        self.write_at(data, None)
+    }
+
+    fn write_at(&self, data: &ScratchData, modified: Option<SystemTime>) -> bool {
         if let Some(parent) = self.path.parent() {
             if create_private_dir(parent).is_err() {
                 return false;
@@ -596,7 +629,8 @@ impl Scratch {
         let tmp = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
-        if write_private_file(&tmp, json.as_bytes()).is_err() {
+        if write_private_file(&tmp, json.as_bytes(), modified).is_err() {
+            let _ = std::fs::remove_file(&tmp);
             return false;
         }
         if std::fs::rename(&tmp, &self.path).is_err() {
@@ -631,23 +665,24 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// Write `bytes` to `path` mode 0600 (unix), truncating. The 0600 is set at
 /// create time and survives the subsequent rename onto the real scratch path,
 /// mirroring rb-store's 0600 DB enforcement.
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    modified: Option<SystemTime>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
-        use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(bytes)
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
+    let mut file = options.write(true).create(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    if let Some(time) = modified {
+        file.set_modified(time)?;
     }
+    Ok(())
 }
 
 /// Head-truncate an entry to [`MAX_ENTRY_CHARS`], UTF-8 safe (boundary taken on
@@ -659,10 +694,8 @@ fn truncate(value: &str) -> String {
     }
 }
 
-/// Opportunistically delete scratch files untouched for longer than the stale
-/// TTL — abandoned/crashed sessions whose SessionEnd never fired. Best-effort:
-/// any error (no cache dir, unreadable entry) is ignored. Keyed on file mtime,
-/// so even a corrupt scratch is reclaimed.
+/// Drop stale capture data, retaining only settled fold identity while a request
+/// can still replay. Compaction must not refresh the expiration clock.
 pub fn prune_stale() {
     prune_stale_in(&cache::cache_dir());
 }
@@ -680,15 +713,36 @@ pub(crate) fn prune_stale_in(directory: &std::path::Path) {
         if !name.starts_with("scratch-") || !name.ends_with(".json") {
             continue;
         }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age.as_secs() > STALE_TTL_SECONDS);
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let age = now.duration_since(modified).unwrap_or_default().as_secs();
+        if age <= STALE_TTL_SECONDS {
+            continue;
         }
+        let scratch = Scratch {
+            path: entry.path(),
+            session: String::new(),
+        };
+        let Some(_lock) = scratch.lock() else { return };
+        // A writer may have replaced the file between enumeration and locking.
+        let Ok(meta) = scratch.path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.modified().ok() != Some(modified) {
+            continue;
+        }
+        if let Some((data, age)) = scratch.load() {
+            let identity = data.fold_identity(age);
+            // A read clock alone is not a settled fold and cannot pin a file.
+            if identity.fold_generation != 0 || identity.prior_summary_id.is_some() {
+                if data != identity {
+                    scratch.write_at(&identity, Some(modified));
+                }
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(scratch.path);
     }
 }
 
@@ -1144,6 +1198,101 @@ mod tests {
         scratch.mark_folded(Some("summary-2"));
         assert_eq!(scratch.read().facts, before);
         assert!(scratch.read().is_empty());
+    }
+
+    #[test]
+    fn busy_pruning_cannot_resurrect_an_expired_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch-contended.json");
+        let s = Scratch::at(path.clone());
+        let previous = id();
+        assert!(s.settle_fold(0, 1, Some(&previous), true));
+        s.record_context(Default::default());
+        s.append(Kind::Command, "expired command");
+        s.record_reads(ReadChannel::Injected, [id()]);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        let held = s.lock().unwrap();
+        prune_stale_in(tmp.path());
+        drop(held);
+        assert!(s.read().commands.is_empty());
+        s.mark_resumed();
+        s.append(Kind::Command, "new command");
+        let resumed = s.read();
+        assert_eq!(resumed.commands, ["new command"]);
+        assert_eq!(resumed.prior_summary_id, Some(previous));
+        assert!(resumed.context_currentness_unknown && resumed.read_set.is_empty());
+    }
+
+    #[test]
+    fn expiry_during_a_fold_keeps_later_reads_but_prunes_clock_only_files() {
+        for prune in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let s = Scratch::at(tmp.path().join("scratch-fold.json"));
+            let clock_only = Scratch::at(tmp.path().join("scratch-clock.json"));
+            assert!(s.settle_fold(0, 1, Some(&id()), true));
+            assert!(s.record_reads(ReadChannel::Injected, [id(), id()]));
+            let snapshot = s.read();
+            assert!(clock_only.write(&ScratchData {
+                read_clock: 3,
+                ..Default::default()
+            }));
+            for path in [&s.path, &clock_only.path] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(25 * 3600))
+                    .unwrap();
+            }
+            if prune {
+                prune_stale_in(tmp.path());
+                assert!(!clock_only.path.exists());
+            }
+            let late = id();
+            assert!(s.record_reads(ReadChannel::Recalled, [late.clone()]));
+            assert!(s.settle_fold_after(1, 2, Some(&id()), true, snapshot.read_clock));
+            assert_eq!(s.read().link_targets(), [late]);
+        }
+    }
+
+    #[test]
+    fn aged_fold_identity_survives_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch-resumed.json");
+        let s = Scratch::at(path.clone());
+        let previous = id();
+        assert!(s.settle_fold(0, 1, Some(&previous), true));
+        s.append(Kind::Command, "private command");
+        s.record_reads(ReadChannel::Injected, [id()]);
+        let age = |hours| {
+            let modified = SystemTime::now() - Duration::from_secs(hours * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            modified
+        };
+        let modified = age(25_u64);
+        prune_stale_in(tmp.path());
+        // Verify physical compaction, not just the read-time projection.
+        let data: ScratchData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data.prior_summary_id, Some(previous));
+        assert_ne!(
+            s.fold_request_id("session_end", data.fold_generation),
+            s.fold_request_id("session_end", 0)
+        );
+        assert!(data.commands.is_empty() && data.read_set.is_empty() && !data.context_known);
+        assert!(path.metadata().unwrap().modified().unwrap() <= modified + Duration::from_secs(1));
+        age(31_u64 * 24);
+        prune_stale_in(tmp.path());
+        assert!(!path.exists());
     }
 
     #[test]

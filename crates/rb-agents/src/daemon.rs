@@ -267,7 +267,7 @@ impl DaemonClient {
     /// whole. A target the daemon refuses (archived, missing, already
     /// linked) is skipped and the rest continue. A timeout or a transport
     /// failure stops the run, because the connection may still carry a late
-    /// reply. Returns how many links were created.
+    /// reply. Returns how many requested edges were created or already present.
     pub async fn link_derived_from(
         &mut self,
         from: &MemoryId,
@@ -288,12 +288,19 @@ impl DaemonClient {
             }
             let fut = self.client.link(
                 from.clone(),
-                target,
+                target.clone(),
                 rb_types::LinkType::DerivedFrom,
                 Some("session read set".to_string()),
             );
             match tokio::time::timeout(wait, fut).await {
                 Ok(Ok(())) => linked += 1,
+                // An identical retry can hit either the engine or store duplicate guard.
+                Ok(Err(rb_types::Error::InvalidArgument(message)))
+                    if message
+                        == rb_types::LinkType::DerivedFrom.duplicate_message(from, &target) =>
+                {
+                    linked += 1
+                }
                 // A transport failure leaves the connection in an unknown
                 // state: stop.
                 Ok(Err(
@@ -305,7 +312,7 @@ impl DaemonClient {
                     break;
                 }
                 // Any other error is the daemon's answer for this one target
-                // (archived, missing, already linked): skip it. A missing
+                // (archived or missing): skip it. A missing
                 // memory arrives as a storage-kind error on this side of the
                 // wire, so the kind cannot be narrowed further.
                 Ok(Err(e)) => {
@@ -729,12 +736,12 @@ mod tests {
         let mut expected = vec![source.clone(), other.clone()];
         expected.sort_by_key(ToString::to_string);
         assert_eq!(targets, expected);
-        // Linking again (a replayed fold) adds nothing and breaks nothing.
+        // An existing link satisfies a replay; it is not a degraded capture.
         assert_eq!(
             client
                 .link_derived_from(&summary, vec![source.clone()], Duration::from_secs(5))
                 .await,
-            0
+            1
         );
         // No time left: nothing is sent.
         assert_eq!(

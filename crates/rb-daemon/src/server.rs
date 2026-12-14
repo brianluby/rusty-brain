@@ -39,13 +39,6 @@ const MAX_DEPTH: u8 = 8;
 const REEMBED_DEFAULT_LIMIT: usize = 1000;
 /// Hard cap on a single re-embed pass to bound writer-thread work per request.
 const REEMBED_MAX_LIMIT: usize = 10_000;
-/// Candidate cosine bound for automatic hook deduplication. Similarity is not
-/// equivalence: the store also requires exact authored fields and compatible
-/// safety metadata, rechecked atomically before retiring a row. Only hook-source
-/// writes and candidates enter this path; user/cli/mcp/job rows stay untouched.
-const HOOK_NEAR_DUP_THRESHOLD: f32 = 0.97;
-/// Max existing hook near-dups absorbed per write (bounds the extra reads).
-const HOOK_NEAR_DUP_LIMIT: usize = 8;
 /// Default window for the stats aggregate when a `Stats` request omits one.
 const STATS_DEFAULT_WINDOW_DAYS: u32 = 30;
 /// Hard cap on the stats window so a client cannot force an unbounded scan.
@@ -1360,8 +1353,8 @@ where
         .equivalent_duplicates(
             namespace.clone(),
             new_id.clone(),
-            HOOK_NEAR_DUP_THRESHOLD,
-            HOOK_NEAR_DUP_LIMIT,
+            rb_store::SqliteStore::HOOK_NEAR_DUP_THRESHOLD,
+            rb_store::SqliteStore::HOOK_NEAR_DUP_LIMIT,
         )
         .await
     {
@@ -2213,7 +2206,8 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
-            let keyed_request_id = request_key.as_ref().map(|key| key.id.clone());
+            let unkeyed_hook =
+                request_key.is_none() && provenance.origin_source.as_deref() == Some("hook");
             let remembered = match (request_key, supersedes) {
                 (Some(key), supersedes) => {
                     engine
@@ -2235,24 +2229,9 @@ where
                 // memory id and skips the post-write hook dedup.
                 Ok((id, true)) => Response::Remembered { id, replay: true },
                 Ok((mut id, false)) => {
-                    // The store rechecks eligibility and keeps the sole protected holder.
-                    if provenance.origin_source.as_deref() == Some("hook") {
-                        let written = id.clone();
+                    // Request-ID writes already settled their survivor in the ledger transaction.
+                    if unkeyed_hook {
                         id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
-                        // The collapse kept an older memory and archived the
-                        // one this request wrote. The ledger must name the
-                        // survivor, so a retry returns the same id as this
-                        // response and never an archived row.
-                        if id != written {
-                            if let Some(request_id) = keyed_request_id {
-                                if let Err(e) = job_store
-                                    .repoint_request(namespace.clone(), request_id, id.clone())
-                                    .await
-                                {
-                                    tracing::warn!(error = %e, "request ledger repoint failed");
-                                }
-                            }
-                        }
                     }
                     Response::Remembered { id, replay: false }
                 }
@@ -2823,7 +2802,7 @@ mod tests {
                     similarity >= 0.95,
                     "non-equivalent facts must actually cross the consolidation cosine gate"
                 );
-                if eager && similarity >= HOOK_NEAR_DUP_THRESHOLD {
+                if eager && similarity >= rb_store::SqliteStore::HOOK_NEAR_DUP_THRESHOLD {
                     eager_near_pairs += 1;
                 }
                 store
