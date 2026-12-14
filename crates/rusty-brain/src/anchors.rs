@@ -22,10 +22,6 @@ const REPORT_BATCH: usize = 500;
 /// Time held back from the comparison loop so that what was compared can
 /// still be reported inside the limit.
 const REPORT_RESERVE: Duration = Duration::from_secs(1);
-/// Shortest time allowed for reporting as a whole. A pass that reaches the
-/// reporting step with less than this left before its limit gets this much,
-/// once, for every report request together; it never restarts per request.
-const REPORT_GRACE: Duration = Duration::from_secs(5);
 
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -130,82 +126,100 @@ pub fn verify_until(
 /// longest-unverified anchors first, so the next pass starts with what this
 /// one did not reach.
 pub async fn verify_namespace(
-    client: &mut rb_proto::Client,
+    client: rb_proto::Client,
     cwd: &Path,
-    lock_dir: &Path,
-    namespace: &str,
+    socket: &Path,
+    namespace: rb_types::Namespace,
     time_limit: Duration,
 ) -> anyhow::Result<VerifyReport> {
-    verify_namespace_paged(client, cwd, lock_dir, namespace, time_limit, ANCHOR_PAGE).await
+    verify_namespace_paged(client, cwd, socket, namespace, time_limit, ANCHOR_PAGE).await
 }
 
 /// [`verify_namespace`] with the work-list page size given.
 pub async fn verify_namespace_paged(
-    client: &mut rb_proto::Client,
+    mut client: rb_proto::Client,
     cwd: &Path,
-    lock_dir: &Path,
-    namespace: &str,
+    socket: &Path,
+    namespace: rb_types::Namespace,
     time_limit: Duration,
     page_size: usize,
 ) -> anyhow::Result<VerifyReport> {
-    // Held until this function returns, which is after the blocking
-    // comparison task has finished and the results are reported.
-    let Some(_lock) =
-        PassLock::acquire(lock_dir, namespace).context("taking the verification lock")?
+    let deadline = Instant::now() + time_limit;
+    let lock_dir = socket.parent().unwrap_or(Path::new("."));
+    let Some(lock) = PassLock::acquire(lock_dir, &namespace.as_db_string())
+        .context("taking the verification lock")?
     else {
         return Ok(VerifyReport {
             already_running: true,
             ..Default::default()
         });
     };
-    let deadline = Instant::now() + time_limit;
     let remaining = move || deadline.saturating_duration_since(Instant::now());
+    let list_until = deadline - time_limit / 2;
+    let compare_until = deadline - REPORT_RESERVE.min(time_limit / 10);
     let out_of_time = || VerifyReport {
         partial: true,
         ..Default::default()
     };
 
-    // The whole work list is read before anything is reported: reporting
-    // reorders the list (verified anchors move to the back), so pages read
-    // afterwards would skip anchors.
+    // Collect an ordered prefix before reporting (reports reorder the list).
+    // Reserve half the pass for comparing and reporting even on large stores.
     let mut anchors = Vec::new();
-    loop {
+    let mut partial = true;
+    while Instant::now() < list_until {
         let page = client.hashed_anchors(page_size, anchors.len());
-        match tokio::time::timeout(remaining(), page).await {
+        match tokio::time::timeout_at(list_until.into(), page).await {
             Ok(listed) => {
                 let listed = listed.context("listing hashed anchors")?;
                 // The daemon may cap a page below the size asked for, so
                 // only an empty page ends the list.
                 if listed.is_empty() {
+                    partial = false;
                     break;
                 }
                 anchors.extend(listed);
             }
-            // The connection may hold a half-read reply; nothing was
-            // compared, so there is nothing to report on it either.
             Err(_) => {
-                return Ok(VerifyReport {
-                    anchors: anchors.len(),
-                    ..out_of_time()
-                })
+                if anchors.is_empty() {
+                    return Ok(out_of_time());
+                }
+                // Never send reports over a connection with a half-read reply.
+                drop(client);
+                let connect = rb_proto::Client::connect_with_identity(
+                    socket,
+                    namespace,
+                    Some(crate::client::client_identity("cli")),
+                );
+                let Ok(fresh) = tokio::time::timeout(remaining(), connect).await else {
+                    return Ok(VerifyReport {
+                        anchors: anchors.len(),
+                        ..out_of_time()
+                    });
+                };
+                client = fresh?;
+                break;
             }
         }
     }
-    if remaining().is_zero() {
+    let count = anchors.len();
+    if count == 0 {
         return Ok(VerifyReport {
-            anchors: anchors.len(),
-            ..out_of_time()
+            partial,
+            ..Default::default()
         });
     }
-
     let cwd = cwd.to_path_buf();
-    let (observations, unbound, mut report, state) = tokio::task::spawn_blocking(move || {
-        let git_timeout = || Duration::from_secs(2).min(remaining());
+    // A blocking file read cannot be cancelled. Keep exclusivity even if the
+    // caller times out, without making runtime shutdown wait on the read.
+    let lock = std::sync::Arc::new(lock);
+    let worker_lock = lock.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _lock = worker_lock;
+        let git_timeout =
+            || Duration::from_secs(2).min(compare_until.saturating_duration_since(Instant::now()));
         let root = anchor_verify::project_root(&cwd, git_timeout());
         let before = anchor_verify::repo_snapshot(&root, git_timeout());
-        let compare_until = deadline
-            .checked_sub(REPORT_RESERVE.min(time_limit / 10))
-            .unwrap_or(deadline);
         let (observations, report) =
             verify_until(&anchors, &root, || Instant::now() >= compare_until);
         // The observations describe the files as they were DURING the scan.
@@ -213,7 +227,9 @@ pub async fn verify_namespace_paged(
         // was the same before and after; a checkout that moved underneath
         // the scan leaves them with no state, so they are never trusted for
         // recall staleness.
-        let after = anchor_verify::repo_snapshot(&root, Duration::from_secs(2));
+        let after = (Instant::now() < compare_until)
+            .then(|| anchor_verify::repo_snapshot(&root, git_timeout()))
+            .flatten();
         let state = match (before, after) {
             (Some(before), Some(after)) if before == after => rb_types::ObservedRepoState {
                 head_commit: after.head,
@@ -225,38 +241,30 @@ pub async fn verify_namespace_paged(
         // can change while HEAD and the worktree status stay the same, so
         // its observation is reported with no state and never trusted for
         // recall staleness.
-        let tracked = state
-            .head_commit
-            .is_some()
-            .then(|| anchor_verify::tracked_files(&root, Duration::from_secs(2)))
+        let tracked = (state.head_commit.is_some() && Instant::now() < compare_until)
+            .then(|| anchor_verify::tracked_files(&root, git_timeout()))
             .flatten();
         let (observations, unbound) =
             anchor_verify::split_state_bound(observations, tracked.as_ref());
-        (observations, unbound, report, state)
+        let _ = tx.send((observations, unbound, report, state));
+    })?;
+    let Ok(result) = tokio::time::timeout(remaining(), rx).await else {
+        return Ok(VerifyReport {
+            anchors: count,
+            ..out_of_time()
+        });
+    };
+    let (observations, unbound, mut report, state) = result.context("verification task failed")?;
+    report.partial |= partial;
+    let (recorded, complete) = report_until(&observations, REPORT_BATCH, deadline, async |batch| {
+        client
+            .report_anchor_observations(batch, state.clone())
+            .await
     })
-    .await
-    .context("verification task failed")?;
-
-    // Whatever was compared is reported, even when the limit cut the pass
-    // short. All report requests share one deadline: the pass limit, or one
-    // grace period from now when less than that is left. A daemon that is
-    // slow on every request therefore cannot hold the pass (and the
-    // namespace lock) open batch after batch.
-    let report_deadline = deadline.max(Instant::now() + REPORT_GRACE);
-    let (recorded, complete) = report_until(
-        &observations,
-        REPORT_BATCH,
-        report_deadline,
-        async |batch| {
-            client
-                .report_anchor_observations(batch, state.clone())
-                .await
-        },
-    )
     .await
     .context("reporting anchor observations")?;
     let (recorded_unbound, complete_unbound) =
-        report_until(&unbound, REPORT_BATCH, report_deadline, async |batch| {
+        report_until(&unbound, REPORT_BATCH, deadline, async |batch| {
             client
                 .report_anchor_observations(batch, rb_types::ObservedRepoState::default())
                 .await
@@ -351,10 +359,7 @@ fn observe_drift(
         };
         match anchor_verify::verify_anchor(root, &stored.memory_id, &stored.anchor) {
             Some(observation) if observation.status == AnchorStatus::Missing => {
-                anyhow::bail!(
-                    "{name} is missing; archive the memory, or supersede it with one \
-                     anchored to the right file"
-                )
+                anyhow::bail!("{name} is missing; archive, supersede or re-anchor the memory")
             }
             Some(observation) => fresh.push(observation),
             None => anyhow::bail!("{name} cannot be read from {}", root.display()),
@@ -471,7 +476,11 @@ mod tests {
         let missing = observe_drift(root, &anchors, &drift_item(&[&edited, &gone])).unwrap_err();
         let message = missing.to_string();
         assert!(message.contains("gone.rs is missing"), "{message}");
-        assert!(message.contains("archive") && message.contains("supersede"));
+        assert!(
+            message.contains("archive")
+                && message.contains("supersede")
+                && message.contains("re-anchor")
+        );
 
         // A file that cannot be read (here: over the hashing size limit) is
         // an unknown, never reported as drift or as fine.
@@ -545,6 +554,77 @@ mod tests {
         // The first anchors in the list (longest unverified) went first.
         assert_eq!(observations[0].path, "f0.rs");
         assert_eq!(observations[1].path, "f1.rs");
+    }
+
+    #[tokio::test]
+    async fn verification_deadline_keeps_a_prefix_and_bounds_slow_reports() {
+        use rb_proto::{
+            bounded_framed, read_frame, write_frame, Handshake, HandshakeAck, Request, Response,
+        };
+        for stall_listing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("rb.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let anchor = hashed(dir.path(), "one", "content");
+            let server = tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut framed = bounded_framed(stream);
+                    let hello: Handshake = read_frame(&mut framed).await.unwrap();
+                    assert_eq!(hello.namespace, rb_types::Namespace::Global);
+                    write_frame(
+                        &mut framed,
+                        &HandshakeAck {
+                            contract_version: rb_proto::CONTRACT_VERSION,
+                            ok: true,
+                            message: None,
+                            capabilities: vec![rb_proto::CAP_ANCHORS.into()],
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    while let Ok(request) = read_frame::<_, Request>(&mut framed).await {
+                        let reply = match request {
+                            Request::HashedAnchors { offset: 0, .. } => Response::HashedAnchors {
+                                anchors: vec![anchor.clone()],
+                            },
+                            Request::HashedAnchors { .. } if stall_listing => continue,
+                            Request::HashedAnchors { .. } => {
+                                Response::HashedAnchors { anchors: vec![] }
+                            }
+                            Request::ReportAnchorObservations { observations, .. } => {
+                                assert_eq!(observations[0].memory_id, anchor.memory_id);
+                                if !stall_listing {
+                                    continue;
+                                }
+                                Response::AnchorObservationsRecorded { recorded: 1 }
+                            }
+                            _ => unreachable!(),
+                        };
+                        write_frame(&mut framed, &reply).await.unwrap();
+                    }
+                }
+            });
+            let client = rb_proto::Client::connect(&socket, rb_types::Namespace::Global)
+                .await
+                .unwrap();
+            let pass = verify_namespace_paged(
+                client,
+                dir.path(),
+                &socket,
+                rb_types::Namespace::Global,
+                Duration::from_millis(600),
+                1,
+            );
+            let report = tokio::time::timeout(Duration::from_secs(1), pass)
+                .await
+                .expect("no reporting grace beyond the pass deadline")
+                .unwrap();
+            assert!(report.partial);
+            assert_eq!(report.recorded, u64::from(stall_listing));
+            assert_eq!(report.verified, 1);
+            server.abort();
+        }
     }
 
     #[tokio::test]

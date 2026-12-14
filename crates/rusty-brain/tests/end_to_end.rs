@@ -1664,15 +1664,15 @@ fn file_anchors_are_hashed_at_capture_and_verified_through_the_binary() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut client =
-                rb_proto::Client::connect(&socket, rb_types::Namespace::Project("anchors".into()))
-                    .await
-                    .unwrap();
+            let namespace = rb_types::Namespace::Project("anchors".into());
+            let client = rb_proto::Client::connect(&socket, namespace.clone())
+                .await
+                .unwrap();
             rusty_brain::anchors::verify_namespace_paged(
-                &mut client,
+                client,
                 &project,
-                socket.parent().unwrap(),
-                "project:anchors",
+                &socket,
+                namespace,
                 Duration::from_secs(10),
                 1,
             )
