@@ -1538,6 +1538,8 @@ mod tests {
         prune_startup_logs(directory.path()).unwrap();
         assert!(!abandoned.exists());
         assert!(active.exists());
+        // A parallel fork may briefly retain the descriptor after drop.
+        guard.unlock().unwrap();
         drop(guard);
         prune_startup_logs(directory.path()).unwrap();
         assert!(!active.exists());
