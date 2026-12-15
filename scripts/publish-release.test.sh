@@ -82,7 +82,7 @@ for err in 'HTTP 401: Bad credentials' 'HTTP 403: Resource not accessible by int
 done
 
 # 3. Successful but malformed or wrong-shaped listings are never treated as "no release".
-for bad in '' '{}' '[]' '[{}]' 'null'; do
+for bad in '' '{}' '[]' '[{}]' 'null' '[[{}]]' '[[null]]' '[[{"tag_name":""}]]'; do
   MOCK_RELEASES="$bad" expect_err "malformed-listing ($bad)" "unexpected release listing"
   expect_no_writes malformed-listing
 done
@@ -118,15 +118,28 @@ expect_no_writes starter
 assets "$(asset a.tar.gz uploaded null)"
 expect_err no-digest "a.tar.gz has no digest"
 expect_no_writes no-digest
-for bad in '' '{}' '[]'; do
+for bad in '' '{}' '[]' '[[{}]]' '[[null]]'; do
   MOCK_ASSETS="$bad" expect_err "malformed-assets ($bad)" "unexpected asset listing"
   expect_no_writes malformed-assets
 done
 
-# 9. Ambiguous: more than one release claims the tag.
+# 9. An upload URL for another host, repository or release is never used.
+for url in https://example.invalid/repos/o/r/releases/7/assets https://uploads.github.com/repos/x/y/releases/7/assets \
+           https://uploads.github.com/repos/o/r/releases/8/assets; do
+  releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":false,\"upload_url\":\"$url{?name,label}\"}"
+  expect_err "foreign-upload-url ($url)" "no usable upload URL"
+  expect_no_writes foreign-upload-url
+done
+
+# 9b. Ambiguous: more than one release claims the tag.
 releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":true,$U},{\"id\":8,\"tag_name\":\"v1.2.3\",\"draft\":false,$U}"
 expect_err ambiguous "2 releases match tag v1.2.3"
 expect_calls ambiguous "$LIST"
+
+# 9c. A digest conflict explains how to resume safely after a full rerun.
+releases "$EXISTING"
+assets "$(asset a.tar.gz uploaded "\"$OTHER\"")"
+expect_err rerun-hint "Re-run failed jobs"
 
 # 10. Upload failure (including a concurrent same-name upload) stops at the first failed write.
 releases "$EXISTING"
@@ -144,5 +157,13 @@ if (cd "$WORKDIR" && "$SCRIPT" --repo o/r --tag v1.2.3 -- --clobber.tar.gz) > "$
   fail "option-like: a leading-dash file name must be rejected"
 fi
 grep -qF 'must not start with -' "$WORKDIR/out" || fail "option-like: wrong failure reason"
+# gh release create reads FILE#LABEL as a different file plus a label.
+printf 'x' > "$WORKDIR/dist/a.tar.gz#label"
+: > "$WORKDIR/calls"
+if (cd "$WORKDIR" && "$SCRIPT" --repo o/r --tag v1.2.3 'dist/a.tar.gz#label') > "$WORKDIR/out" 2>&1; then
+  fail "hash-name: a path containing # must be rejected"
+fi
+grep -qF 'must not contain #' "$WORKDIR/out" || fail "hash-name: wrong failure reason"
+[ ! -s "$WORKDIR/calls" ] || fail "hash-name: gh must not be called"
 
 echo "PASS: publish-release self-test"
