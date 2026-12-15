@@ -103,6 +103,8 @@ jobs:
         run: cargo run -p rb-contract-guard -- check
       - name: Test release preflight
         run: scripts/release-preflight.test.sh
+      - name: Test release publication against a mocked GitHub CLI
+        run: scripts/publish-release.test.sh
 
   deny:
     name: cargo-deny
