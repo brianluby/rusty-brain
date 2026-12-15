@@ -1834,16 +1834,16 @@ mod tests {
 
     #[test]
     fn redact_replaces_aws_access_keys() {
-        let out = redact("creds: AKIAABCDEFGHIJKLMNOP region us-east-1");
-        assert!(!out.contains("AKIAABCDEFGHIJKLMNOP"), "got {out}");
+        let out = redact("creds: AKIAIOSFODNN7EXAMPLE region us-east-1");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "got {out}");
         assert!(out.contains("[REDACTED:aws-key]"));
         assert!(out.contains("us-east-1"), "non-secret text survives");
     }
 
     #[test]
     fn redact_replaces_authorization_headers_and_bearer_tokens() {
-        let out = redact("curl -H 'Authorization: Bearer sk-live-deadbeef' https://x");
-        assert!(!out.contains("sk-live-deadbeef"), "got {out}");
+        let out = redact("Authorization: Bearer example-token");
+        assert!(!out.contains("example-token"), "got {out}");
         assert!(out.contains("[REDACTED:"));
 
         let out = redact("sent bearer abc.def-ghi to the api");
@@ -2482,13 +2482,13 @@ mod tests {
         post_tool_use(
             Some(&scratch),
             "Bash",
-            &serde_json::json!({"command": "export AWS_SECRET_KEY=AKIAABCDEFGHIJKLMNOP"}),
+            &serde_json::json!({"command": "export AWS_SECRET_KEY=AKIAIOSFODNN7EXAMPLE"}),
             &serde_json::json!("ok"),
         )
         .await;
         let recorded = &scratch.read().commands[0];
         assert!(
-            !recorded.contains("AKIAABCDEFGHIJKLMNOP"),
+            !recorded.contains("AKIAIOSFODNN7EXAMPLE"),
             "secret must be redacted before reaching the scratch file: {recorded}"
         );
         assert!(recorded.contains("[REDACTED:"), "got {recorded}");

@@ -507,7 +507,7 @@ self_test() {
   fi
   # scrub: home rewrite + each secret class, and idempotence.
   local s1 s2
-  s1="$(printf 'path=/Users/realuser/.codex tok=Bearer abcd1234efgh key=sk-ABCDEFGH12345678 aws=AKIAABCDEFGH1234 api_key=supersecretvalue' | scrub /Users/realuser)"
+  s1="$(printf 'path=/Users/realuser/.codex tok=Bearer abcd1234efgh key=sk-EXAMPLE123 aws=AKIAIOSFODNN7EXAMPLE api_key=example-only' | scrub /Users/realuser)"
   check "scrub rewrites home"        "1" "$(printf '%s' "$s1" | grep -cF '/Users/user/.codex')"
   check "scrub keeps no real home"   "0" "$(printf '%s' "$s1" | grep -cF '/Users/realuser')"
   # Slash-stripped home (e.g. opencode's relativePath "Users/<name>/...") must be
@@ -530,11 +530,11 @@ self_test() {
   check "scrub leaks no sk-proj body" "0" "$(printf 'tok=sk-proj-ABCDEFGH12345678' | scrub '' | grep -cF '12345678')"
   # JSON `"key":"value"` form (the actual hook-payload shape) must redact too.
   local sj
-  sj="$(printf '{"api_key":"supersecretvalue123","AWS_SECRET_ACCESS_KEY":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYrealSECRET","GH_TOKEN":"ghp_ABCDEFGHIJKLMNOP01234"}' | scrub '')"
+  sj="$(printf '{"api_key":"example-api","AWS_SECRET_ACCESS_KEY":"example-aws","GH_TOKEN":"example-gh"}' | scrub '')"
   check "scrub redacts json api_key"  "1" "$(printf '%s' "$sj" | grep -cF '"api_key":"<redacted>"')"
   check "scrub redacts json aws secret" "1" "$(printf '%s' "$sj" | grep -cF '"AWS_SECRET_ACCESS_KEY":"<redacted>"')"
   check "scrub redacts json gh token" "1" "$(printf '%s' "$sj" | grep -cF '"GH_TOKEN":"<redacted>"')"
-  check "scrub leaks no json secret"  "0" "$(printf '%s' "$sj" | grep -cE 'supersecretvalue|realSECRET|ghp_ABCDEF')"
+  check "scrub leaks no json secret"  "0" "$(printf '%s' "$sj" | grep -cF 'example-')"
   check "scrub json is idempotent"    "$sj" "$(printf '%s' "$sj" | scrub '')"
   # Multiple home args: both the throwaway and the operator's real home rewrite.
   local sh

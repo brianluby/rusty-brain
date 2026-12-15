@@ -1,0 +1,48 @@
+# Owner-approved pilot adoption 2026-11-21 (Veans #13). R1 pin 1.100.0;
+# R2(a) three supported targets, Intel-mac path stays unowned; R3 local excluded;
+# R6 arm64-linux included per draft; R8 shipped deliverables only.
+schema_version = 1
+repository = "brianluby/rusty-brain"
+# R1: match rust-toolchain.toml and all CI toolchain inputs.
+toolchain = "1.100.0"
+manifest = "Cargo.toml"
+
+# Ticket #13 deliverables: rusty-brain / rb-hooks / rb-install. These are
+# exactly the packages the existing release.yml builds and packages:
+#   cargo build --release --locked --target <t> -p rusty-brain -p rb-hooks -p rb-install
+# Binary target names differ from package names (verified via cargo metadata).
+#
+# Targets: the existing release matrix ALSO ships x86_64-apple-darwin
+# (macos-15-intel), which Armorer v0.1 does NOT support (src/config.rs TARGETS).
+# R2(a): preserve the Intel-mac release path outside Armorer.
+[[deliverables]]
+id = "rusty-brain"
+profile = "service" # daemon + CLI; `rusty-brain serve` runs the memory daemon in foreground
+package = "rusty-brain"
+binary = "rusty-brain"
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+feature_set = "default"
+
+[[deliverables]]
+id = "rb-hooks"
+profile = "cli" # per-event capture hook, fail-open, invoked by agent CLIs
+package = "rb-hooks"
+binary = "rusty-brain-hooks"
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+feature_set = "default"
+
+[[deliverables]]
+id = "rb-install"
+profile = "cli" # merge/uninstall/status engine wiring agent CLIs to the hook
+package = "rb-install"
+binary = "rusty-brain-install"
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+feature_set = "default"
+
+[feature_sets.default]
+default_features = true
+features = [] # none of the three deliverable packages declare default features
+
+[policy]
+license_file = "LICENSE"
+attestations = "required"

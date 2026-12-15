@@ -440,7 +440,7 @@ mod tests {
         let other = Namespace::Project("unrelated".into());
         let moved = Namespace::Project("renamed".into());
         let id = seed(&store, &ns,
-            "Exception: recovery uses credential AKIAABCDEFGHIJKLMNOP only in the isolated legacy bridge.");
+            "Exception: recovery uses credential AKIAIOSFODNN7EXAMPLE only in the isolated legacy bridge.");
         let before = store.corpus_snapshot(&ns).unwrap();
         let original = store.get_memory(&id).unwrap().unwrap();
         seed(&store, &other, "unrelated activity");
@@ -452,7 +452,7 @@ mod tests {
         store.scrub().unwrap();
         let after = store.corpus_snapshot(&ns).unwrap();
         let scrubbed = store.get_memory(&id).unwrap().unwrap();
-        assert!(!scrubbed.content.contains("AKIAABCDEFGHIJKLMNOP"));
+        assert!(!scrubbed.content.contains("AKIAIOSFODNN7EXAMPLE"));
         assert_eq!(scrubbed.updated_at, original.updated_at);
         assert_eq!(after.last_write_epoch_s, before.last_write_epoch_s);
         assert_eq!(after.memories, before.memories);

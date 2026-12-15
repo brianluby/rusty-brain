@@ -526,7 +526,7 @@ fn omp_shutdown_folds_inline_goals_and_decisions_redacted_before_store() {
         }}),
         serde_json::json!({"message": {
             "role": "assistant",
-            "content": [{"type": "text", "text": "We decided to use SQLite; key AKIAABCDEFGHIJKLMNOP"}],
+            "content": [{"type": "text", "text": "We decided to use SQLite; key AKIAIOSFODNN7EXAMPLE"}],
         }}),
         serde_json::json!({"message": {
             "role": "toolResult",
@@ -552,7 +552,7 @@ fn omp_shutdown_folds_inline_goals_and_decisions_redacted_before_store() {
     assert!(summary.contains("Add a café search index"), "{summary}");
     assert!(summary.contains("We decided to use SQLite"), "{summary}");
     assert!(summary.contains("[REDACTED:"), "{summary}");
-    for excluded in ["hunter2", "AKIAABCDEFGHIJKLMNOP", "tool-output-poison"] {
+    for excluded in ["hunter2", "AKIAIOSFODNN7EXAMPLE", "tool-output-poison"] {
         assert!(!summary.contains(excluded), "{excluded} leaked: {summary}");
     }
     assert_eq!(observed.identity_agent.as_deref(), Some("omp"));
@@ -834,8 +834,8 @@ fn planted_secrets_never_reach_the_folded_remember_payload() {
     let post = concat!(
         r#"{"hook_event_name":"PostToolUse","cwd":"/tmp/rb-it-secret-xyz","session_id":"s1","#,
         r#""tool_name":"Bash","tool_input":{"command":"deploy --password=hunter2 && echo keepme"},"#,
-        r#""tool_response":{"is_error":true,"stderr":"key AKIAABCDEFGHIJKLMNOP\nAuthorization: Bearer sk-live-deadbeef\n"#,
-        r#"GITHUB_TOKEN=ghp_secret123\n-----BEGIN RSA PRIVATE KEY-----\nMIIfakekeymaterial\n-----END RSA PRIVATE KEY-----\ndone"}}"#
+        r#""tool_response":{"is_error":true,"stderr":"key AKIAIOSFODNN7EXAMPLE\nAuthorization: Bearer sk-live-deadbeef\n"#,
+        r#"GITHUB_TOKEN=ghp_example\n-----BEGIN RSA PRIVATE KEY-----\nfake-pem-body\n-----END RSA PRIVATE KEY-----\ndone"}}"#
     );
     let session_end = r#"{"hook_event_name":"SessionEnd","cwd":"/tmp/rb-it-secret-xyz","session_id":"s1","reason":"other"}"#;
     let (observed, _stdout) = observe_sequence_against_mock_daemon(
@@ -854,10 +854,10 @@ fn planted_secrets_never_reach_the_folded_remember_payload() {
     );
     for secret in [
         "hunter2",
-        "AKIAABCDEFGHIJKLMNOP",
+        "AKIAIOSFODNN7EXAMPLE",
         "sk-live-deadbeef",
-        "ghp_secret123",
-        "MIIfakekeymaterial",
+        "ghp_example",
+        "fake-pem-body",
     ] {
         assert!(
             !payload.contains(secret),
