@@ -61,7 +61,7 @@
 
 ## 7. Integration checks
 
-- [ ] 7.1 Run an end-to-end scenario on a temp repo: capture a session, edit an anchored file, verify, reaffirm, supersede a memory the summary derived from, and confirm the summary is flagged; verify the scripted scenario passes in CI
+- [x] 7.1 Run an end-to-end scenario on a temp repo: capture a session, edit an anchored file, verify, reaffirm, supersede a memory the summary derived from, and confirm the summary is flagged; verify the scripted scenario passes in CI
 - [x] 7.2 Run the full workspace test suite, clippy and fmt, plus the golden and held-out replays, and verify all pass with no ranking change
 
 ## Workflow follow-up
