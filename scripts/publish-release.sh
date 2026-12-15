@@ -5,13 +5,15 @@
 #   scripts/publish-release.sh --repo OWNER/REPO --tag vX.Y.Z FILE...
 #
 # - No release for the tag: `gh release create --verify-tag --generate-notes`.
-# - Existing release (draft or published): metadata, notes, prerelease and
-#   draft status are left untouched; only assets missing by name are uploaded.
+# - Existing release (draft or published): the tag must still exist; metadata,
+#   notes, prerelease and draft status are left untouched; only assets missing
+#   by name are uploaded, to that exact release ID.
 # - A same-name asset is accepted only when its GitHub sha256 digest matches
 #   the local file; any mismatch, incomplete upload or missing digest fails
 #   before anything is written.
-# - Any lookup failure (auth, permission, network, API) fails the run; only a
-#   successful listing without the tag counts as a missing release.
+# - Any lookup failure (auth, permission, network, API) or unexpected response
+#   fails the run; only a well-formed listing without the tag counts as a
+#   missing release.
 set -euo pipefail
 
 die() { echo "publish-release: $*" >&2; exit 1; }
@@ -27,34 +29,49 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$repo" ] && [ -n "$tag" ] && [ $# -gt 0 ] || die "usage: --repo OWNER/REPO --tag TAG FILE..."
-for f in "$@"; do [ -f "$f" ] || die "missing artifact $f"; done
+for f in "$@"; do
+  case "$f" in -*) die "artifact path $f must not start with - (it could be read as an option or stdin)" ;; esac
+  [ -f "$f" ] || die "missing artifact $f"
+done
 dupes="$(for f in "$@"; do basename -- "$f"; done | sort | uniq -d)"
 [ -z "$dupes" ] || die "duplicate asset names: $dupes"
+
+# `gh api --paginate --slurp` yields one array per page; anything else is not a listing.
+PAGES='type == "array" and length > 0 and all(.[]; type == "array")'
 
 # Drafts are listed too (contents: write), so a prepared draft is found by tag.
 releases="$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")" \
   || die "could not look up releases for $repo; refusing to guess whether $tag exists"
-ids="$(jq -r --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | map(.id) | .[]' <<<"$releases")" \
-  || die "unexpected release listing for $repo"
-count="$(grep -c . <<<"$ids" || true)"
+matches="$(jq -ce --arg tag "$tag" "if $PAGES then [.[][] | select(.tag_name == \$tag)] else error end" \
+  <<<"$releases" 2>/dev/null)" || die "unexpected release listing for $repo"
+count="$(jq length <<<"$matches")"
 
 if [ "$count" = 0 ]; then
   echo "No release for $tag; creating it."
   # gh creates a draft, uploads, then publishes; a concurrent creator makes this fail, and a rerun resumes below.
-  exec gh release create "$tag" --repo "$repo" --verify-tag --generate-notes "$@"
+  exec gh release create --repo "$repo" --verify-tag --generate-notes -- "$tag" "$@"
 fi
 [ "$count" = 1 ] || die "$count releases match tag $tag; resolve manually"
 
-release_id="$ids"
-draft="$(jq -r --arg tag "$tag" '[.[][] | select(.tag_name == $tag)][0].draft' <<<"$releases")"
+release_id="$(jq -r '.[0].id' <<<"$matches")"
+upload_url="$(jq -r '.[0].upload_url // "" | sub("\\{.*$"; "")' <<<"$matches")"
+case "$release_id" in ''|*[!0-9]*) die "release for $tag has no valid id" ;; esac
+case "$upload_url" in
+  https://*/releases/"$release_id"/assets) ;;
+  *) die "release $release_id has no usable upload URL" ;;
+esac
+# A draft can hold a pending tag that was never pushed, or the tag may have been deleted since preflight.
+gh api "repos/$repo/git/ref/tags/$tag" >/dev/null \
+  || die "could not verify tag $tag exists in $repo"
+
 assets="$(gh api --paginate --slurp "repos/$repo/releases/$release_id/assets?per_page=100")" \
   || die "could not list assets of release $release_id"
+jq -e "$PAGES" <<<"$assets" >/dev/null 2>&1 || die "unexpected asset listing for release $release_id"
 
 missing=()
 for f in "$@"; do
   name="$(basename -- "$f")"
-  existing="$(jq -c --arg n "$name" '[.[][] | select(.name == $n)][0] // empty' <<<"$assets")" \
-    || die "unexpected asset listing for release $release_id"
+  existing="$(jq -c --arg n "$name" '[.[][] | select(.name == $n)][0] // empty' <<<"$assets")"
   if [ -z "$existing" ]; then missing+=("$f"); continue; fi
   state="$(jq -r .state <<<"$existing")"
   [ "$state" = uploaded ] || die "$name is in state $state on release $tag; inspect it manually"
@@ -65,11 +82,15 @@ for f in "$@"; do
   echo "Keeping $name (digest matches)."
 done
 
-[ "$draft" = true ] && echo "Release $tag is a draft; leaving its draft status unchanged."
+[ "$(jq -r '.[0].draft' <<<"$matches")" = true ] && echo "Release $tag is a draft; leaving its draft status unchanged."
 if [ ${#missing[@]} -eq 0 ]; then
   echo "Release $tag already has every asset; nothing to publish."
   exit 0
 fi
-echo "Uploading ${#missing[@]} missing asset(s) to existing release $tag."
-# No --clobber: a concurrent upload of the same name fails instead of replacing it.
-gh release upload "$tag" --repo "$repo" "${missing[@]}"
+echo "Uploading ${#missing[@]} missing asset(s) to existing release $tag (id $release_id)."
+for f in "${missing[@]}"; do
+  name="$(jq -rn --arg n "$(basename -- "$f")" '$n | @uri')"
+  # POST to the inspected release ID never replaces: a same-name asset (e.g. a concurrent upload) is a 422.
+  gh api --method POST -H "Content-Type: application/octet-stream" --input "$f" \
+    "$upload_url?name=$name" >/dev/null || die "upload of $f to release $release_id failed"
+done

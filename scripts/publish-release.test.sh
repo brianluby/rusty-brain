@@ -6,21 +6,27 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 SCRIPT="$ROOT/scripts/publish-release.sh"
+UPLOAD='https://uploads.github.com/repos/o/r/releases/7/assets?name='
 
 mkdir -p "$WORKDIR/bin" "$WORKDIR/dist"
 cat > "$WORKDIR/bin/gh" <<'MOCK'
 #!/usr/bin/env bash
-# Records every call; serves fixtures; fails like the real CLI on request.
+# Records every call; serves fixtures only for the exact expected requests.
 printf '%s\n' "$*" >> "$MOCK_DIR/calls"
 case "$*" in
   *--clobber*) echo "mock: --clobber is forbidden" >&2; exit 97 ;;
   "api --paginate --slurp repos/o/r/releases?per_page=100")
     if [ -n "${MOCK_LOOKUP_FAIL:-}" ]; then echo "$MOCK_LOOKUP_FAIL" >&2; exit 1; fi
-    cat "$MOCK_DIR/releases.json" ;;
-  "api --paginate --slurp repos/o/r/releases/"*"/assets?per_page=100")
-    cat "$MOCK_DIR/assets.json" ;;
-  "release create "*|"release upload "*)
-    if [ -n "${MOCK_WRITE_FAIL:-}" ]; then echo "$MOCK_WRITE_FAIL" >&2; exit 1; fi ;;
+    printf '%s' "$MOCK_RELEASES" ;;
+  "api repos/o/r/git/ref/tags/v1.2.3")
+    if [ -n "${MOCK_TAG_FAIL:-}" ]; then echo "$MOCK_TAG_FAIL" >&2; exit 1; fi
+    echo '{"ref":"refs/tags/v1.2.3"}' ;;
+  "api --paginate --slurp repos/o/r/releases/7/assets?per_page=100")
+    printf '%s' "$MOCK_ASSETS" ;;
+  "release create --repo o/r --verify-tag --generate-notes -- v1.2.3 "*|\
+  "api --method POST -H Content-Type: application/octet-stream --input dist/"*" https://uploads.github.com/repos/o/r/releases/7/assets?name="*)
+    if [ -n "${MOCK_WRITE_FAIL:-}" ]; then echo "$MOCK_WRITE_FAIL" >&2; exit 1; fi
+    echo '{}' ;;
   *) echo "mock: unexpected gh call: $*" >&2; exit 98 ;;
 esac
 MOCK
@@ -31,7 +37,7 @@ printf 'a' > "$WORKDIR/dist/a.tar.gz"
 printf 'b' > "$WORKDIR/dist/b.tar.gz"
 printf 'sums' > "$WORKDIR/dist/SHA256SUMS"
 digest() { echo "sha256:$(sha256sum "$WORKDIR/dist/$1" | cut -d' ' -f1)"; }
-A="$(digest a.tar.gz)"
+A="$(digest a.tar.gz)" B="$(digest b.tar.gz)" S="$(digest SHA256SUMS)"
 OTHER="sha256:$(printf x | sha256sum | cut -d' ' -f1)"
 
 run() {
@@ -45,64 +51,98 @@ expect_err() {
   if run; then fail "$1: expected failure"; fi
   grep -qF "$2" "$WORKDIR/out" || fail "$1: wrong failure reason"
 }
-expect_no_writes() {
-  if grep -qE '^release (create|upload|edit|delete)|^api .*-X|^api .*--method' "$WORKDIR/calls"; then
-    fail "$1: unexpected write"
-  fi
+expect_calls() { # exact, ordered gh call sequence
+  label="$1"; shift
+  printf '%s\n' "$@" | diff - "$WORKDIR/calls" >/dev/null || fail "$label: unexpected gh call sequence"
 }
+expect_no_writes() {
+  if grep -qE '^release |--method' "$WORKDIR/calls"; then fail "$1: unexpected write"; fi
+}
+LIST='api --paginate --slurp repos/o/r/releases?per_page=100'
+TAG='api repos/o/r/git/ref/tags/v1.2.3'
+ASSETS='api --paginate --slurp repos/o/r/releases/7/assets?per_page=100'
+put() { echo "api --method POST -H Content-Type: application/octet-stream --input dist/$1 ${UPLOAD}$1"; }
 # Pages of releases; the target tag can sit on any page.
-releases() { printf '[[{"id":1,"tag_name":"v1.2.2","draft":false}],[%s]]\n' "$1" > "$WORKDIR/releases.json"; }
-assets() { printf '[[%s]]\n' "$1" > "$WORKDIR/assets.json"; }
+releases() { export MOCK_RELEASES="[[{\"id\":1,\"tag_name\":\"v1.2.2\",\"draft\":false}],[$1]]"; }
+assets() { export MOCK_ASSETS="[[$1]]"; }
 asset() { printf '{"name":"%s","state":"%s","digest":%s}' "$1" "$2" "$3"; }
+U='"upload_url":"https://uploads.github.com/repos/o/r/releases/7/assets{?name,label}"'
+EXISTING="{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":false,$U}"
 
 # 1. Missing release: create it once, with tag verification and generated notes.
 releases '{"id":2,"tag_name":"v1.0.0","draft":false}'
 expect_ok missing-release
-[ "$(grep -c . "$WORKDIR/calls")" = 2 ] || fail "missing-release: expected lookup + create only"
-grep -qxF 'release create v1.2.3 --repo o/r --verify-tag --generate-notes dist/a.tar.gz dist/b.tar.gz dist/SHA256SUMS' \
-  "$WORKDIR/calls" || fail "missing-release: create call"
+expect_calls missing-release "$LIST" \
+  'release create --repo o/r --verify-tag --generate-notes -- v1.2.3 dist/a.tar.gz dist/b.tar.gz dist/SHA256SUMS'
 
 # 2. Lookup failures (auth, permission, network) are never treated as a missing release.
 for err in 'HTTP 401: Bad credentials' 'HTTP 403: Resource not accessible by integration' 'error connecting to api.github.com'; do
   MOCK_LOOKUP_FAIL="$err" expect_err "lookup-failure ($err)" "could not look up releases"
-  expect_no_writes lookup-failure
+  expect_calls lookup-failure "$LIST"
 done
 
-# 3. Existing release with every asset already published identically: no-op.
-releases '{"id":7,"tag_name":"v1.2.3","draft":false}'
-assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset b.tar.gz uploaded "\"$(digest b.tar.gz)\""),$(asset SHA256SUMS uploaded "\"$(digest SHA256SUMS)\"")"
-expect_ok all-present
-expect_no_writes all-present
+# 3. Successful but malformed or wrong-shaped listings are never treated as "no release".
+for bad in '' '{}' '[]' '[{}]' 'null'; do
+  MOCK_RELEASES="$bad" expect_err "malformed-listing ($bad)" "unexpected release listing"
+  expect_no_writes malformed-listing
+done
 
-# 4. Existing draft with partial publication: upload only what is missing; never edit or delete.
-releases '{"id":7,"tag_name":"v1.2.3","draft":true}'
+# 4. Existing release with every asset already published identically: read-only no-op.
+releases "$EXISTING"
+assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset b.tar.gz uploaded "\"$B\""),$(asset SHA256SUMS uploaded "\"$S\"")"
+expect_ok all-present
+expect_calls all-present "$LIST" "$TAG" "$ASSETS"
+
+# 5. The tag must still exist for an existing (possibly draft) release; any lookup error fails closed.
+for err in 'HTTP 404: Not Found' 'HTTP 401: Bad credentials'; do
+  MOCK_TAG_FAIL="$err" expect_err "tag-missing ($err)" "could not verify tag v1.2.3"
+  expect_calls tag-missing "$LIST" "$TAG"
+done
+
+# 6. Partial publication on a draft: upload only what is missing, bound to the inspected release ID.
+releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":true,$U}"
 assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset unrelated.txt uploaded "\"$OTHER\"")"
 expect_ok partial
-grep -qxF 'release upload v1.2.3 --repo o/r dist/b.tar.gz dist/SHA256SUMS' "$WORKDIR/calls" \
-  || fail "partial: expected upload of missing assets only"
-[ "$(grep -c '^release ' "$WORKDIR/calls")" = 1 ] || fail "partial: expected exactly one write"
+expect_calls partial "$LIST" "$TAG" "$ASSETS" "$(put b.tar.gz)" "$(put SHA256SUMS)"
 
-# 5. Same-name asset with different content: fail before uploading anything.
-assets "$(asset a.tar.gz uploaded "\"$OTHER\"")"
-expect_err conflict "a.tar.gz already exists with different content"
-expect_no_writes conflict
+# 7. Same-name asset with different content, even after a missing one: fail before any write.
+releases "$EXISTING"
+assets "$(asset SHA256SUMS uploaded "\"$OTHER\"")"
+expect_err later-conflict "SHA256SUMS already exists with different content"
+expect_calls later-conflict "$LIST" "$TAG" "$ASSETS"
 
-# 6. Incomplete (starter) or unverifiable assets: fail rather than delete or overwrite.
+# 8. Incomplete (starter) or unverifiable assets: fail rather than delete or overwrite.
 assets "$(asset a.tar.gz starter "\"$A\"")"
 expect_err starter "a.tar.gz is in state starter"
 expect_no_writes starter
 assets "$(asset a.tar.gz uploaded null)"
 expect_err no-digest "a.tar.gz has no digest"
 expect_no_writes no-digest
+for bad in '' '{}' '[]'; do
+  MOCK_ASSETS="$bad" expect_err "malformed-assets ($bad)" "unexpected asset listing"
+  expect_no_writes malformed-assets
+done
 
-# 7. Ambiguous: more than one release claims the tag.
-releases '{"id":7,"tag_name":"v1.2.3","draft":true},{"id":8,"tag_name":"v1.2.3","draft":false}'
+# 9. Ambiguous: more than one release claims the tag.
+releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":true,$U},{\"id\":8,\"tag_name\":\"v1.2.3\",\"draft\":false,$U}"
 expect_err ambiguous "2 releases match tag v1.2.3"
-expect_no_writes ambiguous
+expect_calls ambiguous "$LIST"
 
-# 8. Upload failure surfaces as a failed run (rerun resumes from the digest check).
-releases '{"id":7,"tag_name":"v1.2.3","draft":false}'
+# 10. Upload failure (including a concurrent same-name upload) stops at the first failed write.
+releases "$EXISTING"
 assets ''
-MOCK_WRITE_FAIL='HTTP 502: Bad Gateway' expect_err upload-failure "HTTP 502"
+MOCK_WRITE_FAIL='HTTP 422: Validation Failed (already_exists)' expect_err upload-failure "already_exists"
+expect_calls upload-failure "$LIST" "$TAG" "$ASSETS" "$(put a.tar.gz)"
+
+# 11. Option-like file names are never forwarded to gh as options.
+releases ''
+: > "$WORKDIR/calls"
+(cd "$WORKDIR" && "$SCRIPT" --repo o/r --tag v1.2.3 dist/a.tar.gz) > "$WORKDIR/out" 2>&1 || fail "option-like: create failed"
+expect_calls option-like "$LIST" 'release create --repo o/r --verify-tag --generate-notes -- v1.2.3 dist/a.tar.gz'
+printf 'x' > "$WORKDIR/--clobber.tar.gz"
+if (cd "$WORKDIR" && "$SCRIPT" --repo o/r --tag v1.2.3 -- --clobber.tar.gz) > "$WORKDIR/out" 2>&1; then
+  fail "option-like: a leading-dash file name must be rejected"
+fi
+grep -qF 'must not start with -' "$WORKDIR/out" || fail "option-like: wrong failure reason"
 
 echo "PASS: publish-release self-test"
