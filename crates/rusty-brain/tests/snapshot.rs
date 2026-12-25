@@ -299,6 +299,50 @@ fn complete_export_and_recovery_do_not_use_bounded_list() {
 }
 
 #[test]
+fn recovery_rejects_orphan_sidecars_and_portable_tag_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let target = dir.path().join("target.db");
+    let store = SqliteStore::open_with_model(&source, 512, "deterministic").unwrap();
+    store
+        .insert_memory(&note("alpha", "recover me".into()), None)
+        .unwrap();
+    let backup = json(cli(&source, "alpha").arg("backup"));
+    let path = backup["path"].as_str().unwrap();
+    let restore = || {
+        let mut cmd = cli(&target, "alpha");
+        cmd.args(["restore", "--recovery", path]);
+        cmd
+    };
+    let out = restore().args(["--tags", "extra"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("--tags") && error.contains("--recovery"),
+        "{error}"
+    );
+    assert!(!target.exists());
+    for name in ["target.db-wal", "target.db-shm"] {
+        let sidecar = dir.path().join(name);
+        fs::write(&sidecar, b"untouched").unwrap();
+        for preview in [true, false] {
+            let mut cmd = restore();
+            if preview {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success());
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains("orphan sidecar"), "{error}");
+            assert!(!target.exists());
+            assert_eq!(fs::read(&sidecar).unwrap(), b"untouched");
+        }
+        fs::remove_file(sidecar).unwrap();
+    }
+    assert_eq!(json(&mut restore())["new"], 1);
+}
+
+#[test]
 fn interrupted_recovery_leaves_no_partial_target_and_allows_retry() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.db");

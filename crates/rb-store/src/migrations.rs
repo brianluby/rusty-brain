@@ -652,12 +652,20 @@ mod tests {
         )
         .unwrap();
         // The constraints of the old table still hold.
-        for bad in [
-            "INSERT INTO memory_links VALUES ('a','c','depends_on',1.0,'',1,1.0)",
-            "INSERT INTO memory_links VALUES ('a','c','extends',1.5,'',1,1.0)",
-            "INSERT INTO memory_links VALUES ('a','b','extends',1.0,'',1,1.0)",
+        use rusqlite::ffi::{SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_PRIMARYKEY};
+        for (target, kind, strength, expected) in [
+            ("c", "depends_on", 1.0, SQLITE_CONSTRAINT_CHECK),
+            ("c", "extends", 1.5, SQLITE_CONSTRAINT_CHECK),
+            ("b", "extends", 1.0, SQLITE_CONSTRAINT_PRIMARYKEY),
         ] {
-            assert!(c.execute(bad, []).is_err(), "{bad}");
+            let err = c
+                .execute(
+                    "INSERT INTO memory_links (source_id, target_id, link_type, strength,
+                 reason, created_at, base_strength) VALUES ('a',?1,?2,?3,'',1,1.0)",
+                    rusqlite::params![target, kind, strength],
+                )
+                .unwrap_err();
+            assert_eq!(err.sqlite_error().unwrap().extended_code, expected, "{err}");
         }
         let index_columns: Vec<String> = c
             .prepare(

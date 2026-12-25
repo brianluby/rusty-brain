@@ -631,6 +631,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unkeyed_receipts_preserve_curated_supersession_guards() {
+        let backend = MockBackend::default();
+        let mut old = MemoryNote::new(Namespace::Global, "original".into(), MemoryType::Insight, 5);
+        old.human_curated = true;
+        let id = old.id.clone();
+        assert_eq!(
+            backend
+                .write_with_receipt(old, None, None, None)
+                .await
+                .unwrap(),
+            rb_types::KeyedWrite::Stored
+        );
+        let new = MemoryNote::new(
+            Namespace::Global,
+            "replacement".into(),
+            MemoryType::Insight,
+            5,
+        );
+        let replacement = new.id.clone();
+        assert!(matches!(
+            backend
+                .write_with_receipt(new.clone(), None, Some((id.clone(), false)), None)
+                .await,
+            Err(rb_types::Error::StalePlan(_))
+        ));
+        assert!(backend
+            .get(Namespace::Global, replacement.clone())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            backend
+                .write_with_receipt(new, None, Some((id.clone(), true)), None)
+                .await
+                .unwrap(),
+            rb_types::KeyedWrite::Stored
+        );
+        assert_eq!(
+            backend
+                .get(Namespace::Global, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded_by,
+            Some(replacement)
+        );
+    }
+
+    #[tokio::test]
     async fn mock_backend_round_trips_write_and_get() {
         let backend = MockBackend::default();
         let note = MemoryNote::new(

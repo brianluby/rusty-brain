@@ -153,6 +153,23 @@ types and migrations from source and checks the compatibility snapshot in CI.
   authentication boundary; admin and streaming operations remain unavailable
   over HTTP v1.
 
+### Rust API migration for memory recovery and capture
+
+The v5 wire contract is distinct from the Rust source API. When updating a
+custom backend or a direct crate consumer:
+
+- Replace `MemoryBackend::write_keyed` with `write_with_receipt`. `Some(key)`
+  requires atomic ledger handling; `None` is an unkeyed capture. A collapsed
+  write returns `KeyedWrite::Collapsed` with the actual survivor, not a replay.
+- Use `rb_types::WalCheckpointOutcome` instead of `rb_proto::ScrubCheckpoint`
+  or `rb_store::WalCheckpointOutcome`. The serialized `busy`, `log_frames`
+  and `checkpointed_frames` fields are unchanged.
+- Iterate `RetentionSweepEffects::committed` as `(memory_id, oplog_position)`
+  pairs instead of `archived_ids` or `purged_ids`. The sweep mode identifies
+  the operation. Publish each change at its own position.
+- `HookEvent::PostToolUse` now includes `tool_call_id`. Pass `None` if the
+  host supplies no usable handle. A handle is not evidence of a successful read.
+
 ## The single-writer daemon
 
 All persistence goes through one daemon process. Exactly one OS thread owns the write

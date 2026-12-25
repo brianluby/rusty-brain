@@ -613,19 +613,35 @@ fn link_failure_log_discloses_only_counts() {
 #[test]
 fn summary_admission_skips_unavailable_and_injected_only_history() {
     let project = tempfile::tempdir().unwrap();
-    let event = |line: serde_json::Value| {
+    let event = |transcript: String| {
         serde_json::json!({
             "type": "session_shutdown", "session_id": "admission", "cwd": project.path(),
-            "transcript_jsonl": line.to_string(),
+            "transcript_jsonl": transcript,
         })
         .to_string()
     };
+    let message = |origin: &str, role: &str, content: &str| {
+        let header = serde_json::json!({"capture_window": {
+            "version": 1, "adapter": "omp", "session_id": "admission", "coverage": "partial",
+            "incomplete": true, "reason": "bounded", "selected_entries": 1
+        }});
+        let entry = serde_json::json!({
+            "type": "message", "capture_order": 0, "capture_origin": origin, "content_complete": true,
+            "message": {"role": role, "content": content}
+        });
+        event(format!("{header}\n{entry}"))
+    };
     let events = [
-        event(serde_json::json!({"capture_window":{"adapter":"omp","incomplete":true}})),
         event(
-            serde_json::json!({"message":{"role":"user","content":"<system-reminder>Decision: copied</system-reminder>"}}),
+            serde_json::json!({"capture_window":{"adapter":"omp","incomplete":true}}).to_string(),
         ),
-        event(serde_json::json!({"message":{"role":"assistant","content":"All tests passed"}})),
+        message(
+            "human",
+            "user",
+            "<system-reminder>Decision: copied</system-reminder>",
+        ),
+        message("assistant", "assistant", "All tests passed"),
+        message("human", "user", "Add a search index"),
     ];
     let (observed, stdout) = observe_sequence_collecting_remembers(
         &events.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -636,7 +652,10 @@ fn summary_admission_skips_unavailable_and_injected_only_history() {
         serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["continue"],
         true
     );
-    assert!(observed.remembers.is_empty(), "{:?}", observed.remembers);
+    assert_eq!(observed.remembers.len(), 1, "{:?}", observed.remembers);
+    let summary = &observed.remembers[0].content;
+    assert!(summary.contains("Add a search index"), "{summary}");
+    assert!(!summary.contains("copied") && !summary.contains("All tests passed"));
 }
 
 #[test]

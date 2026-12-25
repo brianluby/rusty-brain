@@ -186,6 +186,39 @@ mod tests {
     }
 
     #[test]
+    fn only_main_session_tool_events_carry_bounded_call_ids() {
+        let mut raw = serde_json::json!({
+            "hook_event_name":"PostToolUse", "tool_name":"Read", "session_id":"main",
+            "sessionId":"main", "agent_id":null, "isSidechain":false,
+            "tool_use_id":"a".repeat(128)
+        });
+        assert!(matches!(cli().parse_input(&raw).event,
+            HookEvent::PostToolUse { tool_call_id: Some(id), .. } if id == "a".repeat(128)));
+        for (field, value) in [
+            ("agent_id", serde_json::json!("child")),
+            ("isSidechain", serde_json::json!(true)),
+            ("sessionId", serde_json::json!("other")),
+        ] {
+            let mut foreign = raw.clone();
+            foreign[field] = value;
+            assert!(
+                matches!(cli().parse_input(&foreign).event, HookEvent::Other(_)),
+                "{field}"
+            );
+        }
+        for invalid in ["", "call id", "é", &"a".repeat(129)] {
+            raw["tool_use_id"] = serde_json::json!(invalid);
+            assert!(matches!(
+                cli().parse_input(&raw).event,
+                HookEvent::PostToolUse {
+                    tool_call_id: None,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn parses_stop_with_last_assistant_message() {
         let raw = serde_json::json!({
             "hook_event_name": "Stop",

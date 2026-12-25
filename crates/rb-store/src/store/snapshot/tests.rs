@@ -98,6 +98,13 @@ fn vector_absence_and_invalid_archive_state_are_not_silent() {
     let target = SqliteStore::open_with_model(&path, 4, "test").unwrap();
     assert_eq!(
         target
+            .namespace_stats(&Namespace::Global, 30, "test", "v2-composite", 1, None)
+            .unwrap()
+            .reembed_pending,
+        1
+    );
+    assert_eq!(
+        target
             .memories_for_reembed("test", "v2-composite", 1)
             .unwrap()
             .len(),
