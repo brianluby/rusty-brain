@@ -47,7 +47,7 @@ impl Default for SimilarityLinker {
     /// vectors `L2 <= 0.6` is exactly `cosine distance <= 0.6^2/2 = 0.18` —
     /// so link creation stays at parity for normalized embeddings. The same
     /// constant gates rb-store's one-shot revalidation of pre-rebuild
-    /// `reason = 'similar'` links.
+    /// links marked as generated similarity hints.
     fn default() -> Self {
         Self {
             max_links: 5,

@@ -449,53 +449,6 @@ pub fn render_import_batches(batches: &[BatchInfo], json: bool) -> String {
     out.trim_end().to_string()
 }
 
-/// Render a backup result (path written, memory count, pruned count).
-pub fn render_backup_result(
-    path: &std::path::Path,
-    count: usize,
-    pruned: usize,
-    json: bool,
-) -> String {
-    if json {
-        serde_json::json!({
-            "path": path.display().to_string(),
-            "memories": count,
-            "pruned": pruned,
-        })
-        .to_string()
-    } else {
-        let mut out = format!("Backup written: {} ({} memories)", path.display(), count);
-        if pruned > 0 {
-            out.push_str(&format!(", pruned {pruned} old backup(s)"));
-        }
-        out
-    }
-}
-
-/// Render existing backups (human: one line per file; json: array).
-pub fn render_backup_list(backups: &[(std::path::PathBuf, u64)], json: bool) -> String {
-    if json {
-        let items: Vec<_> = backups
-            .iter()
-            .map(|(p, sz)| {
-                serde_json::json!({
-                    "path": p.display().to_string(),
-                    "bytes": sz,
-                })
-            })
-            .collect();
-        serde_json::json!({"backups": items}).to_string()
-    } else if backups.is_empty() {
-        "No backups found.".to_string()
-    } else {
-        let mut out = String::from("Backups:\n");
-        for (path, size) in backups {
-            out.push_str(&format!("- {} ({})\n", path.display(), format_size(*size)));
-        }
-        out.trim_end().to_string()
-    }
-}
-
 /// Render a restore dry-run plan.
 pub fn render_restore_plan(items: &[ImportItem], json: bool) -> String {
     if json {
@@ -539,16 +492,6 @@ pub fn render_restore_plan(items: &[ImportItem], json: bool) -> String {
             ));
         }
         out.trim_end().to_string()
-    }
-}
-
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -1128,7 +1071,12 @@ pub fn render_forget_plan(plan: &rb_types::ForgetPlan, json: bool) -> String {
         rb_types::ForgetMode::Hard => "PURGE",
     };
     if plan.candidates.is_empty() {
-        return format!("forget dry-run: nothing eligible to {action}.");
+        let guidance = if plan.mode == rb_types::ForgetMode::Hard {
+            " No cleanup attempted. To retry cleanup only: rusty-brain forget --retry-cleanup"
+        } else {
+            ""
+        };
+        return format!("forget dry-run: nothing eligible to {action}.{guidance}");
     }
     let mut out = format!(
         "forget dry-run: one pass would {action} {} of {} eligible\n",
@@ -1162,8 +1110,69 @@ pub fn render_forget_plan(plan: &rb_types::ForgetPlan, json: bool) -> String {
     out.trim_end().to_string()
 }
 
-/// Render a forget execution outcome. JSON: the raw `ForgetOutcome`.
+pub const CLEANUP_REMEDIATION: &str = "close long-lived database readers, then run `rusty-brain forget --retry-cleanup`; do not repeat a purge to retry cleanup";
+
+pub fn render_cleanup(
+    checkpoint: Option<rb_types::WalCheckpointOutcome>,
+    error: Option<&str>,
+    sweep: Option<&rb_types::ForgetOutcome>,
+    json: bool,
+) -> String {
+    let risk = error.is_some() || checkpoint.is_none_or(|row| !row.complete(false));
+    let warning = "plaintext may remain in the WAL";
+    if json {
+        let mut value = serde_json::json!({
+            "wal_checkpoint": checkpoint,
+            "wal_checkpoint_error": error,
+            "plaintext_may_remain_in_wal": risk,
+            "warning": risk.then_some(warning),
+            "remediation": risk.then_some(CLEANUP_REMEDIATION),
+        });
+        if let Some(outcome) = sweep {
+            value["mode"] = serde_json::json!(outcome.mode);
+            value["archived"] = outcome.archived.into();
+            value["purged"] = outcome.purged.into();
+            value["skipped"] = outcome.skipped.into();
+            value["total_eligible"] = outcome.total_eligible.into();
+            value["remaining"] = outcome.remaining.into();
+            value["failure"] = serde_json::json!(outcome.failure);
+        }
+        return value.to_string();
+    }
+    let status = if checkpoint.is_some_and(|row| row.busy) {
+        "busy"
+    } else if risk {
+        "unverified"
+    } else {
+        "complete"
+    };
+    let mut out = format!("wal_checkpoint={status}");
+    if let Some(row) = checkpoint {
+        out.push_str(&format!(
+            " log_frames={} checkpointed_frames={}",
+            row.log_frames, row.checkpointed_frames
+        ));
+    }
+    if let Some(error) = error {
+        out.push_str(&format!(" ({error})"));
+    }
+    if risk {
+        out.push_str(&format!("\nwarning: {warning}; {CLEANUP_REMEDIATION}"));
+    }
+    out
+}
+
+/// Committed counts precede the separate cleanup receipt for a hard pass.
 pub fn render_forget_outcome(outcome: &rb_types::ForgetOutcome, json: bool) -> String {
+    let hard = outcome.mode == rb_types::ForgetMode::Hard;
+    if hard && json {
+        return render_cleanup(
+            outcome.wal_checkpoint,
+            outcome.wal_checkpoint_error.as_deref(),
+            Some(outcome),
+            true,
+        );
+    }
     if json {
         return serde_json::to_string_pretty(outcome).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "failed to render forget outcome JSON");
@@ -1180,10 +1189,15 @@ pub fn render_forget_outcome(outcome: &rb_types::ForgetOutcome, json: bool) -> S
         outcome.remaining
     );
     if let Some(failure) = &outcome.failure {
-        // A partial pass is loud: the counts above DID commit durably, and
-        // the pass is re-runnable once the cause is fixed.
-        out.push_str(&format!(
-            "\nFAILED partway (completed work kept): {failure}"
+        out.push_str(&format!("\nFAILED (committed counts above): {failure}"));
+    }
+    if hard {
+        out.push('\n');
+        out.push_str(&render_cleanup(
+            outcome.wal_checkpoint,
+            outcome.wal_checkpoint_error.as_deref(),
+            None,
+            false,
         ));
     }
     out
@@ -1233,6 +1247,7 @@ pub fn render_review_item(item: &rb_types::ReviewItem, position: usize, total: u
     for dependency in &item.dependencies {
         let event = match dependency.event {
             rb_types::DependencyEventKind::Superseded => "superseded",
+            rb_types::DependencyEventKind::Archived if dependency.purged => "purged",
             rb_types::DependencyEventKind::Archived => "archived",
             rb_types::DependencyEventKind::MarkedWrong => "marked wrong",
         };
@@ -1726,6 +1741,15 @@ mod tests {
         assert!(human.contains("abstained"), "human refusal: {human}");
         // And distinct from the plain empty-state wording.
         assert_ne!(human, render_recall(&[], false));
+        assert!(!human.contains("retry"));
+        let outage = rb_types::AbstainReason::DegradedBackend;
+        let json = render_recall_abstained(&outage, true);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({"abstained":"degraded_backend", "results":[]})
+        );
+        let human = render_recall_abstained(&outage, false);
+        assert!(human.contains("degraded_backend") && human.contains("retry"));
     }
     #[test]
     fn json_recall_is_parseable_array() {
@@ -1952,6 +1976,7 @@ mod tests {
             namespace: "project:rusty-brain".to_string(),
             window_days: 30,
             db_path: "/tmp/rb.db".to_string(),
+            db_file_identity: Some((1, 42)),
             live: 42,
             archived: 3,
             vectors: 42,
@@ -2049,6 +2074,7 @@ mod tests {
         item.dependencies = vec![rb_types::DependencyEvent {
             id: dependency.clone(),
             event: rb_types::DependencyEventKind::MarkedWrong,
+            purged: false,
             at: 1_700_000_000,
             summary: "the old decision, key sk-abc123def456ghi789jkl012mno".to_string(),
             seq: 12,
@@ -2069,6 +2095,14 @@ mod tests {
         assert!(!out.contains("sk-abc123"), "summaries are redacted: {out}");
         let json = render_review_plan(&plan, true);
         assert!(json.contains("\"marked_wrong\""), "{json}");
+        assert!(!json.contains("purged"));
+        let event = &mut plan.items[0].dependencies[0];
+        event.summary.clear();
+        event.event = rb_types::DependencyEventKind::Archived;
+        event.purged = true;
+        assert!(render_review_plan(&plan, false).contains("(purged "));
+        let json = render_review_plan(&plan, true);
+        assert!(json.contains("\"purged\": true"));
         assert!(!json.contains("sk-abc123"), "{json}");
     }
 
@@ -2261,6 +2295,16 @@ mod tests {
     }
 
     #[test]
+    fn forget_empty_confirmation_preview_is_not_a_cleanup_receipt() {
+        let plan = rb_types::ForgetPlan {
+            mode: rb_types::ForgetMode::Hard,
+            ..Default::default()
+        };
+        let text = render_forget_plan(&plan, false);
+        assert!(text.contains("No cleanup attempted") && text.contains("--retry-cleanup"));
+    }
+
+    #[test]
     fn forget_outcome_failure_is_rendered_in_both_modes() {
         // PR #60 review (HIGH): a partial pass must be visible — the counts
         // that committed AND the failure that stopped it.
@@ -2272,8 +2316,10 @@ mod tests {
             total_eligible: 5,
             remaining: 3,
             failure: Some("purge of abc failed: injected".to_string()),
+            ..Default::default()
         };
         let human = render_forget_outcome(&outcome, false);
+        assert!(human.contains("unverified") && human.contains("--retry-cleanup"));
         assert!(human.contains("purged=2"), "{human}");
         assert!(human.contains("skipped=1"), "{human}");
         assert!(
@@ -2298,6 +2344,7 @@ mod tests {
             total_eligible: 3,
             remaining: 1,
             failure: None,
+            ..Default::default()
         };
         let out = render_forget_outcome(&outcome, false);
         assert!(out.contains("hard"), "{out}");

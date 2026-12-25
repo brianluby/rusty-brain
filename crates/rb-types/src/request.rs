@@ -98,6 +98,8 @@ impl RequestRecord {
 pub enum KeyedWrite {
     /// First use: the memory and its ledger row were stored.
     Stored,
+    /// First use retained an existing protected hook memory.
+    Collapsed(MemoryId),
     /// The id was already used with identical arguments; nothing was written.
     Replay(MemoryId),
 }

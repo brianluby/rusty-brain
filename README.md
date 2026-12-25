@@ -279,13 +279,50 @@ rusty-brain backup
 rusty-brain backup --retention 5 --format json
 rusty-brain backup --list
 
-# restore from a JSON export (deduplicates unkeyed content, re-embeds under current model)
-rusty-brain restore backup-20260702T210230.123456789.json
-echo "$JSON" | rusty-brain restore -
+# Portable v1 interchange, not disaster recovery
+rusty-brain export --format json > notes.json
+rusty-brain restore notes.json --dry-run
+rusty-brain restore notes.json
+
+# Recover a trusted JSON backup in its original namespace (daemon stopped)
+rusty-brain restore --recovery "$BACKUP" --dry-run
+rusty-brain restore --recovery "$BACKUP"
 
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+**Choose the right copy.** `export` reads the active records in one local
+SQLite snapshot, without the daemon's ordinary list or message-size limits.
+Markdown is for reading and CSV is metadata only. `restore FILE` (or `-`)
+imports portable v1 JSON up to 256 MiB through normal redaction and storage.
+It creates new identities, not original history. It rejects ambiguous or
+restricted evidence it cannot safely carry, skips retired rows and reports
+named-choice collisions individually. A legacy file cannot establish that
+an older exporter captured the entire database.
+
+**Use `backup` for recovery.** By default it writes a private v2 JSON file
+beside the configured database, under `backups/`. It includes archived and
+restricted records. Keep the printed path. Its checksum detects damage, not
+forgery. `--retention N` requires N ≥ 1 and rotates only the same database,
+namespace and format after successful publication. Without it nothing is
+pruned. `--list` distinguishes old unscoped files even after database loss.
+Only the JSON backup is recoverable; non-JSON backups are portable views.
+If a daemon is running, use a matching version: the CLI checks that its open
+database is the same file the daemon admitted, even after a path replacement.
+If the daemon cannot report that identity, stop it or upgrade and restart it.
+`backup --list` can still locate copies when a database symlink points to a
+missing file, provided the link and target directory remain in place.
+
+Stop the daemon and any clients that auto-start it. Set `RUSTY_BRAIN_DB` to
+the desired local target and select the original namespace. Use a trusted
+regular file owned by you (`chmod 600`), not stdin or a symlink. Preview
+before applying. Recovery adds missing records in one transaction, skips
+identical state and rejects conflicts, foreign relationships or incompatible
+models rather than replacing the store. Missing vectors remain pending for
+`reembed`. Restart with `rusty-brain serve` and the original embedding
+configuration. Normal startup upgrades existing databases; older binaries
+cannot restore v2. Backups are plaintext: protect and retire them separately.
 
 **Choice keys** require protocol v5. Upgrade the CLI, hooks, and daemon together
 and restart the daemon and any long-running MCP clients. Version 4 peers are
@@ -377,7 +414,7 @@ first memory was produced using the second. It never affects recall ranking.
 rusty-brain link <summary-id> <decision-id> --type derived_from
 ```
 
-When a memory is superseded, archived or marked `wrong`, the memories that
+When a memory is superseded, archived, hard-purged or marked `wrong`, the memories that
 depend on it appear in `rusty-brain review` as `dependency retired or
 disputed`, naming the dependency and what happened to it. Until someone
 reviews them, `recall` and `context` show them with `[dependency-review]`
@@ -388,9 +425,52 @@ again. Only direct dependents are flagged: a memory that depends on a flagged
 one is listed only if the flagged one is itself retired or marked wrong.
 `--policy` passes never touch these items.
 
+A purge removes the link but leaves a warning with the source ID, time and
+position, never its text. It appears as `purged` (`"event":"archived","purged":true`
+in JSON), even after a previous archive was acknowledged. Snooze hides the item,
+not the warning in recall or context. Resolve the warning separately before
+merging either member. Keep acknowledges only the events shown. An independently
+written summary is neither rewritten nor deleted when its source disappears.
+
 The hooks create `derived_from` links themselves: a session's summary is
 linked to the memories that session was shown or looked up (ids only are
 tracked; see [Session read set](docs/AGENTS.md#session-read-set)).
+
+**Forgetting and WAL cleanup.** Configure `[retention]` and preview the current
+namespace first. Execution needs `enabled = true`; hard purge also needs
+`max_age_days` and confirmation (`--yes` for automation). The daemon's own
+user can purge, scrub or retry cleanup. Scheduled retention only archives.
+
+```bash
+rusty-brain forget --dry-run
+rusty-brain forget --apply
+rusty-brain forget --hard --dry-run
+rusty-brain forget --hard --yes --json   # irreversible: one bounded batch
+rusty-brain forget --retry-cleanup --json
+```
+
+| Operation | Changed for fresh reads | What remains |
+| --- | --- | --- |
+| Archive | Hidden from active searches; vector removed | Row, full-text backing data, links and history |
+| Hard purge | Removes row, full-text entry, vector, links, anchors, observations, feedback and original per-memory log | Purge marker, ID-only lifecycle references and warnings, audit metadata and request IDs/digests until ledger expiry |
+| Scrub | Redacts detected matches in active and archived content, summary, context, keywords and tags; drops changed active vectors | Other fields including paths, identities and link reasons; undetected secrets may remain |
+
+`purged` is committed even when cleanup fails; `remaining` counts candidate work,
+not residual plaintext. A busy or unverified WAL checkpoint exits nonzero on
+hard forget and retry. Close long-lived readers and use `forget --retry-cleanup`
+for **only** the database-wide checkpoint, even after restart without a policy.
+An empty confirmation preview does not checkpoint. Never repeat a purge to fix
+cleanup: it could delete another batch. If the reply is lost, inspect history
+before any more deletions. Upgrade the daemon first if cleanup is unsupported.
+For scrub warnings, rerun `scrub` even with no edits. Run `reembed` until no
+work remains, including pre-upgrade pending rows that may still have old vectors.
+
+A completed checkpoint describes this WAL at that instant, not forensic erasure.
+Old read snapshots, full-text segment slack, free pages, filesystem or SSD
+copies, other memories, logs, exports and older backups may retain plaintext.
+Take a fresh backup and rotate affected artifacts separately. Restoring an older
+backup into an empty store can bring deleted content back; a live purge marker
+prevents that resurrection in a populated store.
 
 A `--request-id` is 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`
 and `:`. It is scoped to the namespace and honored for 30 days. Repeating a
@@ -406,6 +486,15 @@ negative feedback and secret redaction still apply. JSON export/restore preserve
 the marker for new rows; restoring duplicate content never overwrites an existing
 row's curation choice. Protection is not authorization, verified truth or a recall
 eligibility/ranking boost. Upgrade and restart the daemon to enforce it.
+
+Hook suppression, consolidation and `review --policy auto-merge-dups` use similarity
+only to find candidates. Automatic matches require identical authored fields,
+confidence, trust and origin (including session). Decisions, chain tips, authored
+or uncertain links and pending evidence stay separate even when snoozed.
+One curated or choice-keyed ordinary record can survive a hook or consolidation
+match; policy review never retires either protection. A new survivor has history,
+so it cannot absorb another match. Bounded scans can miss eligible pairs.
+Use bare `review` for uncertain candidates or `remember --supersedes` for a correction.
 
 For explicit how-to records, use the existing `bug_fix`/`code_pattern` types and
 the [qualified procedural-memory format](docs/AGENTS.md#explicit-procedural-memories).
@@ -633,7 +722,7 @@ model = "llama3"             # both base_url and model required to activate
 
 [search]
 fusion = "linear"            # or "rrf" (Reciprocal Rank Fusion) for recall ranking
-abstain_threshold = 0.22     # calibrated abstention bar (0.0 disables the gate)
+abstain_threshold = 0.22     # Linear default when omitted; 0.0 disables only this gate
 
 [write_gate]                 # per-namespace write policy; the gate is on by
 min_anchors = 0              # default for namespaces without their own entry
@@ -644,6 +733,13 @@ min_anchors = 1
 enabled = true               # master opt-in; `bind` alone does NOT enable
 bind = "127.0.0.1:7777"      # literal loopback ip:port only; non-loopback fails closed
 ```
+
+Restart the daemon after changing `[search]`. With no file, section or key,
+Linear recall withholds the entire answer if the best eligible match falls
+below the calibrated bar. Set `abstain_threshold = 0.0` to opt out of that
+last check, not the per-candidate floors, filters or quarantine. Positive
+values through `1.0` override the bar; invalid values prevent startup. RRF
+does not use Linear score gates.
 
 (Exception to warn-and-ignore: unknown keys inside `[retention]`, `[http]`,
 and `[write_gate]` **fail closed** — a typo'd key in a section that mutates

@@ -285,6 +285,23 @@ pub fn parse_file_config(text: &str, source: &Path) -> Result<(FileConfig, Vec<S
     let table: toml::Table = text.parse().map_err(|e| {
         Error::InvalidArgument(format!("malformed config file {}: {e}", source.display()))
     })?;
+    // Check TOML's full precision: narrowing first could turn an invalid
+    // override into 1.0 or, worse, silently disable the gate at 0.0.
+    if let Some(toml::Value::Table(search)) = table.get("search") {
+        let number = match search.get("abstain_threshold") {
+            Some(toml::Value::Float(value)) => Some(*value),
+            Some(toml::Value::Integer(value)) => Some(*value as f64),
+            _ => None, // Leave wrong types to the normal config error below.
+        };
+        if let Some(value) = number {
+            crate::validate_abstain_threshold(value).map_err(|err| match err {
+                Error::InvalidArgument(reason) => {
+                    Error::InvalidArgument(format!("config file {}: {reason}", source.display()))
+                }
+                other => other,
+            })?;
+        }
+    }
     let mut warnings = Vec::new();
     warn_unknown_keys(&table, source, &mut warnings);
     let config: FileConfig = table.try_into().map_err(|e| {
@@ -364,6 +381,36 @@ mod tests {
 
     fn src() -> PathBuf {
         PathBuf::from("/test/config.toml")
+    }
+
+    #[test]
+    fn abstain_threshold_rejects_invalid_numbers_before_narrowing() {
+        for raw in [
+            "1.00000001",
+            "1e-50",
+            "-1e-50",
+            "nan",
+            "inf",
+            "-inf",
+            "-1",
+            "2",
+        ] {
+            let err = parse_file_config(&format!("[search]\nabstain_threshold = {raw}"), &src())
+                .unwrap_err();
+            assert!(matches!(&err, Error::InvalidArgument(_)), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("/test/config.toml"), "{msg}");
+            assert!(msg.contains("[search] abstain_threshold"), "{msg}");
+        }
+        for (raw, kind) in [("\"0.22\"", "invalid value"), ("[", "malformed")] {
+            let err = parse_file_config(&format!("[search]\nabstain_threshold = {raw}"), &src())
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(kind) && msg.contains("/test/config.toml"),
+                "{msg}"
+            );
+        }
     }
 
     #[test]

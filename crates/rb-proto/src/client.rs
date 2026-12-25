@@ -1048,6 +1048,19 @@ where
         }
     }
 
+    /// Ask once for a database-wide checkpoint, with no destructive fallback.
+    pub async fn retry_cleanup(
+        &mut self,
+    ) -> Result<(Option<rb_types::WalCheckpointOutcome>, Option<String>)> {
+        match self.request(Request::RetryCleanup).await? {
+            Resp::CleanupRetried {
+                wal_checkpoint,
+                wal_checkpoint_error,
+            } => Ok((wal_checkpoint, wal_checkpoint_error)),
+            other => Err(self.unexpected(other)),
+        }
+    }
+
     /// Execute one bounded forget pass (retention PRD RET-2): archive (apply)
     /// or purge (hard) the current candidate set, bounded by the policy's
     /// `batch_limit`. Requires `policy.enabled`; hard mode is an admin op
@@ -1065,7 +1078,22 @@ where
             })
             .await?;
         match resp {
-            Resp::ForgetDone { outcome } => Ok(outcome),
+            Resp::ForgetDone { mut outcome } => {
+                // Older daemons omit status. The request, not a defaulted mode
+                // in the reply, determines whether cleanup was required.
+                if mode == rb_types::ForgetMode::Hard {
+                    outcome.mode = mode;
+                    if outcome.failure.is_none()
+                        && (outcome.wal_checkpoint_error.is_some()
+                            || outcome
+                                .wal_checkpoint
+                                .is_none_or(|row| !row.complete(false)))
+                    {
+                        outcome.failure = Some("WAL cleanup unverified".into());
+                    }
+                }
+                Ok(outcome)
+            }
             other => Err(self.unexpected(other)),
         }
     }
@@ -1536,9 +1564,12 @@ mod wrapper_tests {
                         // Keyed on the query so the typed-wrapper test can prove
                         // the W1.6d flag rides the wire to `recall_with_status`.
                         degraded: query == "degraded",
-                        // And the #62 abstain/snapshot fields decode as absent.
                         abstained: None,
-                        snapshot: None,
+                        snapshot: (query == "audited").then_some(rb_types::CorpusSnapshot {
+                            memories: 7,
+                            generation: 42,
+                            last_write_epoch_s: 99,
+                        }),
                     }
                 }
                 Request::Get { .. } => Response::Got {
@@ -1623,6 +1654,14 @@ mod wrapper_tests {
                     moved: if merge { 7 } else { 3 },
                     vectors: 2,
                 },
+                Request::RetryCleanup => Response::CleanupRetried {
+                    wal_checkpoint: Some(rb_types::WalCheckpointOutcome {
+                        busy: false,
+                        log_frames: 0,
+                        checkpointed_frames: 0,
+                    }),
+                    wal_checkpoint_error: None,
+                },
                 Request::Scrub => {
                     scrub_requests += 1;
                     if scrub_requests == 1 {
@@ -1630,7 +1669,7 @@ mod wrapper_tests {
                             scanned: 9,
                             redacted: 2,
                             reembed_pending: 1,
-                            wal_checkpoint: Some(crate::ScrubCheckpoint {
+                            wal_checkpoint: Some(rb_types::WalCheckpointOutcome {
                                 busy: true,
                                 log_frames: 7,
                                 checkpointed_frames: 3,
@@ -1683,6 +1722,7 @@ mod wrapper_tests {
                                 total_eligible: 1,
                                 remaining: 0,
                                 failure: None,
+                                ..Default::default()
                             },
                         }
                     }
@@ -1775,6 +1815,63 @@ mod wrapper_tests {
     }
 
     #[tokio::test]
+    async fn retry_cleanup_never_falls_back_after_a_lost_or_unsupported_reply() {
+        for dropped in [false, true] {
+            let (_dir, sock) = socket_path();
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+                let _: Handshake = read_frame(&mut framed).await.unwrap();
+                write_frame(
+                    &mut framed,
+                    &HandshakeAck {
+                        contract_version: CONTRACT_VERSION,
+                        ok: true,
+                        message: None,
+                        capabilities: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    read_frame::<_, Request>(&mut framed).await.unwrap(),
+                    Request::RetryCleanup
+                ));
+                if !dropped {
+                    write_frame(&mut framed, &Response::Linked).await.unwrap();
+                    let next: rb_types::Result<Request> = read_frame(&mut framed).await;
+                    assert!(next.is_err());
+                }
+            });
+            let mut client = connect(&sock).await;
+            assert!(client.retry_cleanup().await.is_err());
+            drop(client);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_audit_client_preserves_present_and_absent_evidence() {
+        let (_dir, sock) = socket_path();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(serve(listener, MemoryId::new()));
+        let mut client = connect(&sock).await;
+        for (query, expected) in [("audited", Some("7:42:99")), ("degraded", None)] {
+            let (hits, degraded, reason, snapshot) = client
+                .recall_filtered_with_status(query.into(), Default::default(), 1)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(degraded, query == "degraded");
+            assert!(reason.is_none());
+            assert_eq!(snapshot.map(|s| s.fingerprint()).as_deref(), expected);
+        }
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn forget_wrappers_carry_mode_and_dry_run_over_the_wire() {
         let (_dir, sock) = socket_path();
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1799,11 +1896,16 @@ mod wrapper_tests {
             .await
             .unwrap();
         assert_eq!((outcome.archived, outcome.purged), (1, 0));
+        assert!(outcome.failure.is_none());
         let outcome = client
             .forget_execute(policy, rb_types::ForgetMode::Hard)
             .await
             .unwrap();
         assert_eq!((outcome.archived, outcome.purged), (0, 1));
+        assert!(outcome
+            .failure
+            .as_deref()
+            .is_some_and(|f| f.contains("unverified")));
 
         drop(client);
         server.await.unwrap();
@@ -2438,7 +2540,7 @@ mod wrapper_tests {
         );
         assert_eq!(
             scrubbed.wal_checkpoint,
-            Some(crate::ScrubCheckpoint {
+            Some(rb_types::WalCheckpointOutcome {
                 busy: true,
                 log_frames: 7,
                 checkpointed_frames: 3,

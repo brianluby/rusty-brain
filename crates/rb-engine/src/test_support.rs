@@ -24,6 +24,9 @@ pub(crate) struct MockBackend {
     update_vector_calls: std::sync::atomic::AtomicUsize,
     fail_update_vector: std::sync::atomic::AtomicBool,
     fail_contradicts: std::sync::atomic::AtomicBool,
+    pub audit_fault: Mutex<Option<&'static str>>,
+    pub audit_closes: std::sync::atomic::AtomicUsize,
+    pub dispute_reads: std::sync::atomic::AtomicUsize,
     fail_snapshot: std::sync::atomic::AtomicBool,
     changing_snapshot: std::sync::atomic::AtomicBool,
     snapshot_reads: std::sync::atomic::AtomicU64,
@@ -534,6 +537,8 @@ impl MemoryBackend for MockBackend {
         ids: Vec<MemoryId>,
     ) -> rb_types::Result<std::collections::HashSet<MemoryId>> {
         use std::collections::HashSet;
+        self.dispute_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self
             .fail_contradicts
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -636,6 +641,35 @@ impl MemoryBackend for MockBackend {
         note.embedding_model = model;
         note.embedding_input_version = input_version;
         Ok(())
+    }
+
+    async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        match *self.audit_fault.lock().unwrap() {
+            Some("unsupported") => Ok(None),
+            Some("open") => Err(rb_types::Error::Storage("opening fault".into())),
+            _ => Ok(Some(self.count() as u64)),
+        }
+    }
+
+    async fn recall_snapshot(
+        &self,
+        ns: Namespace,
+    ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        use std::sync::atomic::Ordering;
+        self.audit_closes.fetch_add(1, Ordering::SeqCst);
+        let fault = *self.audit_fault.lock().unwrap();
+        match fault {
+            Some("close") => Err(rb_types::Error::Storage("closing fault".into())),
+            Some("missing") => Ok(None),
+            _ => {
+                let mut snapshot = self.corpus_snapshot(ns).await?.unwrap();
+                snapshot.generation = self.count() as u64
+                    + u64::from(
+                        fault == Some("changing") || self.changing_snapshot.load(Ordering::SeqCst),
+                    );
+                Ok(Some(snapshot))
+            }
+        }
     }
 
     async fn corpus_snapshot(

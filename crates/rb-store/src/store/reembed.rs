@@ -68,6 +68,23 @@ mod accept_model_change_tests {
     use super::*;
 
     #[test]
+    fn recall_revision_index_only_model_change_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cutover.db");
+        let s = SqliteStore::open_with_model(&path, 8, "original").unwrap();
+        let ns = Namespace::Global;
+        let before = s.corpus_snapshot(&ns).unwrap();
+        let revision = s.recall_revision().unwrap();
+        assert!(!s.accept_model_change("original").unwrap());
+        assert_eq!(s.recall_revision().unwrap(), revision);
+        assert!(s.accept_model_change("replacement").unwrap());
+        drop(s);
+        let s = SqliteStore::open_with_model(&path, 8, "replacement").unwrap();
+        assert_eq!(s.corpus_snapshot(&ns).unwrap(), before);
+        assert!(s.recall_snapshot(&ns).unwrap().generation > revision);
+    }
+
+    #[test]
     fn accept_model_change_swaps_model_and_stales_every_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rb.db");

@@ -25,6 +25,9 @@ pub struct MemoryStats {
     /// have been started with a different env than this client).
     #[serde(default)]
     pub db_path: String,
+    /// Device and inode of the file held by daemon admission, not a fresh path lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_file_identity: Option<(u64, u64)>,
     /// Active (non-archived) memories in the namespace.
     #[serde(default)]
     pub live: u64,
@@ -142,6 +145,7 @@ mod tests {
             namespace: "project:rusty-brain".to_string(),
             window_days: 30,
             db_path: "/tmp/rb.db".to_string(),
+            db_file_identity: Some((1, 42)),
             live: 12,
             archived: 3,
             vectors: 12,

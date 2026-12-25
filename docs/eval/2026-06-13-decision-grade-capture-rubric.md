@@ -56,6 +56,52 @@ future session nothing it could not re-derive faster by looking at the repo.
 - **F-redaction-scar** — a redaction marker swallowed the actionable token
   (over-redaction); the decision is unrecoverable.
 
+## Offline capture regression checks (separate from human grading)
+
+The v1 replay uses the ownership fixture in `rb-hooks/tests/fixtures/claude_code`,
+transcript and lookup tests, `scripts/tests/omp-extension.test.ts` and the real
+SQLite callback fixture in `crates/rb-install/tests/omp_capture.ts`. The OMP
+19.8.14 producer checks and unsupported surfaces are described in
+[AGENTS.md](../AGENTS.md). These are deterministic controls, not live session
+statistics, delivery receipts, model efficacy, or a 50-memory grade.
+
+| Case | Baseline capture | Candidate capture |
+| --- | --- | --- |
+| Claude copied prefix + marked machine traffic (synthetic) | 9 false confirmations; 1/1 local correction | 0 false; 1/1 local correction and 1/1 human queue goal |
+| Claude fork gap (synthetic) | 1 false; 1/1 local | 0 false; 1/1 local |
+| Wrappers, recall and dispatch (synthetic) | 5 false; 2/2 genuine | 0 false; 2/2 genuine |
+| Tool-result blocks (synthetic) | 2/5 observations | 5/5; 3 unique-call matches, 2 left unattributed |
+| Structured lookup with nested decoy (synthetic) | 1/2 returned IDs correct | 1/1 correct |
+| OMP cancellation, child, navigation and resume (synthetic transitions) | 8 extra turns across 5 boundaries | 0 extra; 7/7 owned occurrences |
+| OMP first goal (synthetic) | assignment selected | 1/1 genuine, 1/1 recent; no hidden text |
+| OMP successful lookup callbacks (producer shape, synthetic content) | get body missing; query forwarded | 3/3 intended blocks, 0 query arguments |
+| OMP diagnostic, injected-only and assistant-only shutdown (synthetic; hook binary) | 3/3 unexpected summaries | 0/3 unexpected summaries |
+| OpenCode idle ×3 (recorded command + synthetic changed command; hook binary) | 3 summaries for 2 observations | 2 summaries; second names first as predecessor |
+| Unrelated dirty file + one reported mutation (disposable Git fixture) | 2 summaries | 1 summary, 1/1 reported anchor, no unrelated path |
+| Lost checkpoint reply then end (synthetic transport failure) | different request IDs | same ID twice, 1 stored summary |
+| Lost fact reply then end (synthetic transport failure) | 3 writes for one fact + summary | 2 writes, original fact receipt retained |
+| Interrupted linking then changed top 50 (synthetic transport failure) | 3 summary requests | 2 requests; 50/50 selected edges on each distinct summary |
+
+The separate `fact_retry_checkpoint_adoption_and_correction_have_exact_sqlite_history`
+fixture drove six synthetic Claude callbacks through the hook binary and a
+private SQLite daemon (171/263 transcript bytes, 301 ms for callbacks and
+history checks in one local run). All six continued. Two unchanged pre-compaction
+and two end calls produced one fact and one summary, including archived rows.
+After correction and a replay omitting it, the four rows comprised two live
+and two superseded, with the adopted fact pointing at the correction. No stale
+proposal reappeared. This is not a recorded Claude session or a timing bound.
+
+Candidate-only: the recorded Claude recall and get retain 3/3 expected ID
+occurrences. The native callback replay (5,005 branch entries, isolated daemon,
+2.61 s wall time on macOS arm64) retained both qualified facts, no clipped
+initial statement, 3/3 selected returned IDs in order and 3/3 matching
+`derived_from` edges; no decoy link, no duplicate summary including archived
+rows after the unchanged shutdown. Superseding one source raised dependency
+review. The fixture also exercises real failed correction and retirement
+writes; separate bridge controls check hook failures and the 256 KiB JSONL
+and 64 KiB per-entry limits. Missing producer traces are not treated as
+passing evidence. There is no paired historical SQLite fault run here.
+
 ## Notes
 
 - This is **self-grading against a known rubric**, which overfits; §13 requires

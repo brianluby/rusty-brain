@@ -193,16 +193,34 @@ machine-readable reason (`no_candidates` / `below_threshold` /
 `filter_excluded` / `degraded_backend`) on the wire. ABSTAIN is a distinct
 outcome from an empty result set on every surface: the CLI and MCP render
 the refusal and its code, and the UserPromptSubmit injection emits an
-explicit no-memory path ("recall abstained … treat the corpus as not
-covering this topic") instead of silence or filler.
+explicit no-memory notice instead of silence or filler. When a backend
+fails, an empty answer means **retry**, not that the corpus lacks coverage.
 
-The gate is source-aware (a session-scoped top is compared against the bar
-scaled by the session prior, mirroring the W1.3 candidate-floor rule), is
-skipped for `Rrf` (uncalibrated scale), and rides a served recall's
-read-time corpus snapshot (count, generation, last-write, fingerprint) so a
-preregistered eval run can pin the corpus it scored against. `[search]
-abstain_threshold` overrides the calibration (0.0 disables); the scorecard
-records per-query abstention plus run-level `abstain_rate`/`abstain_events`.
+The gate scales the bar by the top hit's session and trust priors and is
+skipped for `Rrf` (uncalibrated scale). Omitting `[search] abstain_threshold`
+retains the calibrated default. Restart after changing it. Explicit `0.0`
+admits weaker matches but never bypasses the candidate floors, confidence
+checks, filters or quarantine. Invalid values prevent startup, even under
+RRF. The scorecard records per-query abstention plus run-level
+`abstain_rate`/`abstain_events`.
+
+### What a recall snapshot establishes
+
+A known upgraded producer checks persisted ranked inputs across the read.
+No `snapshot` means **unverified**, not that nothing changed. Older producers
+could send the same triple after reading without checking for concurrent
+changes. Do not count unknown producers as verified. Compare only within the
+same continuous store history, namespace, operation and audit scheme; a copy,
+restore or fork can reuse the same numbers. Stop old writers before upgrading.
+The store-wide revision can reveal that activity occurred elsewhere, but
+counts, timestamps and results remain local to the requested namespace.
+
+This is not a content hash, tamper protection or proof of exact replay. It
+does not validate Git or filesystem state, the clock, provider output or
+freshness after the closing read. A verified degraded result still lacks its
+failed channel. Record those conditions, fixture digest, producer revision,
+configuration, namespace and audit presence separately when evaluating.
+CLI output, hooks and ordinary scorecards do not provide this guarantee.
 
 ## The opt-in HTTP listener (HTTP PRD 2026-07-02)
 
@@ -313,6 +331,24 @@ unchanged. The redaction pass does NOT run on the HTTP `/remember` path any
 more than it does for direct UDS `Remember` — capture-time redaction is a
 hook-path feature; direct writes are the caller's responsibility (unchanged
 posture).
+
+## Trusting a recovery file
+
+Backups, portable exports and copies are sensitive plaintext, not fresh
+redaction passes. A recovery backup includes retired and restricted evidence,
+feedback, review and retry state and compatible vectors. Scrubbing or purging
+the live store does not rewrite a backup or a filesystem snapshot. Protect
+and retire those copies independently. New backup directories are `0700`;
+published files are `0600`. A shell redirect is subject to your own umask.
+
+`restore --recovery` is an explicit operator trust decision. Use only an
+independently trusted owner-only regular file, not stdin or a symlink.
+SHA-256 detects accidental damage, not forgery by a same-user process.
+Recovery accepts structured data,
+not executable SQL or a supplied database image. Stop the live writer before
+applying. The namespace and embedding space must agree; conflicting records
+abort the transaction. Allow private staging space. An individual encoded
+recovery frame over 256 MiB is rejected rather than partially applied.
 
 ## Data-flow exposures (deliberate, user-controlled)
 

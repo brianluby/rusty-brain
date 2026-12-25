@@ -60,6 +60,7 @@ impl AgentCli for GeminiCli {
                 source: str_field(raw, "source"),
             },
             Some("AfterTool") => HookEvent::PostToolUse {
+                tool_call_id: None,
                 // DEFAULTED: tool_name absent => empty; capture proceeds fail-open.
                 tool_name: str_field(raw, "tool_name").unwrap_or_default(),
                 tool_input: value_field(raw, "tool_input"),
@@ -151,6 +152,7 @@ mod tests {
         let ctx = GeminiCli.parse_input(&raw);
         match ctx.event {
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name,
                 tool_input,
                 tool_response,

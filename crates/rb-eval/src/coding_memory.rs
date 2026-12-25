@@ -97,6 +97,7 @@ pub struct QueryReport {
     pub expected_current_ids: Vec<MemoryId>,
     pub expected_archived_ids: Vec<MemoryId>,
     pub expected_contested_ids: Vec<MemoryId>,
+    pub observed_contested_ids: Vec<MemoryId>,
     pub candidates: Option<CandidateEvidence>,
     pub returned_evidence: Vec<ReturnedEvidence>,
     pub history: Option<MemoryHistory>,
@@ -104,6 +105,37 @@ pub struct QueryReport {
     pub failures: Vec<String>,
     pub passed: bool,
 }
+
+impl QueryReport {
+    fn check_recall(&mut self, category: &str) {
+        let Some(candidates) = &self.candidates else {
+            return; // Explicit history is not a recall observation.
+        };
+        if self.expect_abstention != self.abstain_reason.is_some()
+            || (self.expect_abstention && !self.returned_evidence.is_empty())
+        {
+            self.failures.push("abstention_contract".into());
+        }
+        if category == "direct_multi_fact"
+            && self.returned_evidence.iter().any(|row| {
+                !(row.channels.fts && candidates.keyword_ids.contains(&row.id)
+                    || row.channels.vector && candidates.vector_ids.contains(&row.id))
+            })
+        {
+            self.failures.push("direct_channel_annotation".into());
+        }
+        if let Some(target) = &candidates.graph_only_target {
+            if self.returned_evidence.iter().any(|row| {
+                row.id == *target
+                    && (!row.channels.graph || row.channels.fts || row.channels.vector)
+            }) {
+                self.failures.push("graph_only_channel_annotation".into());
+            }
+        }
+        self.passed = self.failures.is_empty();
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct CaseReport {
     pub id: String,
@@ -343,6 +375,7 @@ pub async fn run_with<P: EmbeddingProvider>(
             let mut candidates = None;
             let mut returned_evidence = Vec::new();
             let mut abstain_reason = None;
+            let observed_contested_ids;
             let surface;
             let returned_ids;
             if let Some(target) = &query.history_target {
@@ -352,6 +385,12 @@ pub async fn run_with<P: EmbeddingProvider>(
                     .chain
                     .iter()
                     .map(|e| e.id.clone())
+                    .collect::<Vec<_>>();
+                observed_contested_ids = timeline
+                    .chain
+                    .iter()
+                    .filter(|entry| entry.contested)
+                    .map(|entry| entry.id.clone())
                     .collect::<Vec<_>>();
                 let current = timeline
                     .chain
@@ -439,20 +478,12 @@ pub async fn run_with<P: EmbeddingProvider>(
                     .iter()
                     .map(|r| r.memory.id.clone())
                     .collect::<Vec<_>>();
-                let contested = outcome
+                observed_contested_ids = outcome
                     .results
                     .iter()
                     .filter(|r| r.memory.contested)
                     .map(|r| r.memory.id.clone())
                     .collect::<Vec<_>>();
-                if !assert_exact_ids(&query.expected_contested_ids, &contested).passed {
-                    failures.push("contested_annotation".into());
-                }
-                if query.expect_abstention
-                    && (outcome.abstained.is_none() || !returned_ids.is_empty())
-                {
-                    failures.push("abstention_contract".into());
-                }
                 abstain_reason = outcome.abstained;
                 returned_evidence = outcome
                     .results
@@ -463,18 +494,9 @@ pub async fn run_with<P: EmbeddingProvider>(
                         channels: r.channels,
                     })
                     .collect();
-                if let Some(graph) = &query.graph_only {
-                    if graph.hops == 1
-                        && returned_evidence
-                            .iter()
-                            .find(|r| r.id == graph.target)
-                            .is_none_or(|r| {
-                                !r.channels.graph || r.channels.fts || r.channels.vector
-                            })
-                    {
-                        failures.push("graph_only_channel_annotation".into());
-                    }
-                }
+            }
+            if !assert_exact_ids(&query.expected_contested_ids, &observed_contested_ids).passed {
+                failures.push("contested_annotation".into());
             }
             let assertion = assert_exact_ids(&query.expected_ids, &returned_ids);
             if !assertion.missing_ids.is_empty() {
@@ -494,7 +516,7 @@ pub async fn run_with<P: EmbeddingProvider>(
             if !forbidden_returned_ids.is_empty() {
                 failures.push("forbidden_evidence".into());
             }
-            queries.push(QueryReport {
+            let mut report = QueryReport {
                 query: query.query,
                 surface,
                 limit: query.limit,
@@ -505,13 +527,16 @@ pub async fn run_with<P: EmbeddingProvider>(
                 expected_current_ids: query.expected_current_ids,
                 expected_archived_ids: query.expected_archived_ids,
                 expected_contested_ids: query.expected_contested_ids,
+                observed_contested_ids,
                 candidates,
                 returned_evidence,
                 history,
                 abstain_reason,
                 passed: failures.is_empty(),
                 failures,
-            });
+            };
+            report.check_recall(&case.category);
+            queries.push(report);
         }
         cases.push(CaseReport {
             id: case.id,
@@ -535,4 +560,45 @@ pub async fn run_with<P: EmbeddingProvider>(
             "History is the retained supersede timeline, not point-in-time reconstruction.",
             "No hooks, daemon transport, answer generation, or background consolidation is exercised."],
         categories, cases })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn indexed_pair() -> QueryReport {
+        let query = run_with(|| Ok(rb_embed::DeterministicProvider::new(32)))
+            .await
+            .unwrap()
+            .cases
+            .into_iter()
+            .find(|case| case.category == "direct_multi_fact")
+            .unwrap()
+            .queries
+            .pop()
+            .unwrap();
+        assert!(query.passed, "{query:?}");
+        query
+    }
+
+    #[tokio::test]
+    async fn indexed_pair_cannot_pass_on_graph_attribution_alone() {
+        let mut query = indexed_pair().await;
+        query.returned_evidence[1].channels = rb_types::ChannelHits {
+            graph: true,
+            ..Default::default()
+        };
+        query.check_recall("direct_multi_fact");
+        assert!(!query.passed);
+        assert_eq!(query.failures, ["direct_channel_annotation"]);
+    }
+
+    #[tokio::test]
+    async fn served_pair_cannot_also_abstain() {
+        let mut query = indexed_pair().await;
+        query.abstain_reason = Some(rb_types::AbstainReason::BelowThreshold);
+        query.check_recall("direct_multi_fact");
+        assert!(!query.passed);
+        assert_eq!(query.failures, ["abstention_contract"]);
+    }
 }

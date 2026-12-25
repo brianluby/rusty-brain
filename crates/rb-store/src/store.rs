@@ -11,12 +11,15 @@ mod internal;
 mod lifecycle;
 mod link_decay;
 mod oplog;
+mod recovery;
 mod reembed;
 mod rename;
 mod requests;
 mod retention;
 mod review;
 mod scrub;
+mod snapshot;
+pub use snapshot::{RecoverySnapshot, SnapshotReader};
 mod stats;
 
 use rb_types::{
@@ -141,8 +144,8 @@ pub trait Store {
         ns: &Namespace,
         ids: &[MemoryId],
     ) -> Result<std::collections::HashSet<MemoryId>>;
-    /// Read up to `limit` ACTIVE memories (across ALL namespaces) whose stamped
-    /// `(embedding_model, embedding_input_version)` differs from the current
+    /// Read up to `limit` ACTIVE memories (across ALL namespaces) missing a
+    /// vector or whose `(embedding_model, embedding_input_version)` differs from the current
     /// `(model, input_version)` — the re-embed candidates. Bounded, deterministic
     /// order. Read-only (every mutation goes through the single writer).
     fn memories_for_reembed(
@@ -203,6 +206,14 @@ pub struct AccessBump {
     pub last_accessed_at: i64,
 }
 
+/// Context for automatic duplicate discovery and revalidation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateIntent {
+    Hook,
+    Consolidation,
+    PolicyMerge,
+}
+
 /// Committed automatic collapse, including the direction selected under the lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateSupersede {
@@ -230,5 +241,5 @@ pub use oplog::OplogReplayPage;
 pub use rename::NamespaceRenameOutcome;
 pub use retention::RetentionSweepEffects;
 pub use review::ReviewQueueParams;
-pub use scrub::{ScrubOutcome, WalCheckpointOutcome};
+pub use scrub::ScrubOutcome;
 pub use stats::read_meta_embedding_model;

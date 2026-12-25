@@ -28,6 +28,44 @@ pub use http::HttpListenerConfig;
 pub use rb_engine::FusionMode;
 pub use server::{Daemon, DaemonConfig, EnrichEndpoint};
 pub use shared_embedder::SharedEmbedder;
+
+/// Offline maintenance uses the same database-inode exclusion as serving.
+pub fn recover_snapshot(
+    path: &std::path::Path,
+    snapshot: &rb_store::RecoverySnapshot,
+    ns: &rb_types::Namespace,
+    dry_run: bool,
+) -> rb_types::Result<(usize, usize)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let io = |e: std::io::Error| rb_types::Error::from_io(&e);
+    let exists = path.try_exists().map_err(io)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut sibling = path.as_os_str().to_owned();
+        sibling.push(suffix);
+        match std::fs::symlink_metadata(sibling) {
+            Ok(md) if md.is_file() && exists => {}
+            Ok(_) => {
+                return Err(rb_types::Error::InvalidArgument(
+                    "unsafe recovery target or orphan sidecar".into(),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    if dry_run {
+        return snapshot.install(path, ns, true);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(io)?;
+    }
+    let _guard = server::DatabaseGuard::acquire(path)?;
+    snapshot.install(path, ns, false)
+}
 pub use store_handle::{
     accept_model_change, dropped_broadcast_count, ReadPoolMetrics, StoreHandle, WriterQueueMetrics,
 };

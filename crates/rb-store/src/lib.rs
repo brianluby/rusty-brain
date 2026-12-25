@@ -11,7 +11,8 @@ mod store;
 
 pub use migrations::run_migrations;
 pub use store::{
-    read_meta_embedding_model, AccessBump, ConsolidationCandidate, DuplicateSupersede, LinkRow,
-    NamespaceRenameOutcome, OplogReplayPage, RecalRow, RetentionSweepEffects, ReviewQueueParams,
-    ScrubOutcome, SqliteStore, Store, StoredObservation, WalCheckpointOutcome,
+    read_meta_embedding_model, AccessBump, ConsolidationCandidate, DuplicateIntent,
+    DuplicateSupersede, LinkRow, NamespaceRenameOutcome, OplogReplayPage, RecalRow,
+    RetentionSweepEffects, ReviewQueueParams, ScrubOutcome, SqliteStore, Store, StoredObservation,
 };
+pub use store::{RecoverySnapshot, SnapshotReader};

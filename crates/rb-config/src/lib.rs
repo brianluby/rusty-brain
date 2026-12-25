@@ -398,6 +398,17 @@ pub struct HttpConfig {
     pub bind: std::net::SocketAddr,
 }
 
+/// Validate the Linear gate override before converting to the engine's f32.
+/// Only an explicit zero may disable the gate, never a positive underflow.
+pub fn validate_abstain_threshold(value: f64) -> Result<()> {
+    if !(0.0..=1.0).contains(&value) || (value > 0.0 && value as f32 == 0.0) {
+        return Err(Error::InvalidArgument(format!(
+            "[search] abstain_threshold {value} must be finite and within 0.0..=1.0; positive values must remain positive as f32"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate an HTTP bind value: it must parse as a LITERAL `ip:port`
 /// (`SocketAddr` — hostnames never parse, so no DNS lookup can decide where
 /// the daemon listens) and the IP must be loopback (`127.0.0.0/8` / `::1`).
@@ -584,17 +595,10 @@ impl EffectiveConfig {
             file_string(&config.search.fusion),
             &mut warnings,
         );
-        // Vikunja #62: fail-closed on non-finite or out-of-range thresholds —
-        // a security-relevant recall gate never warn-and-repairs.
-        let abstain_threshold = match config.search.abstain_threshold {
-            None => None,
-            Some(t) if t.is_finite() && (0.0..=1.0).contains(&t) => Some(t),
-            Some(t) => {
-                return Err(Error::InvalidArgument(format!(
-                    "[search] abstain_threshold {t} must be finite and within 0.0..=1.0"
-                )));
-            }
-        };
+        let abstain_threshold = config.search.abstain_threshold;
+        if let Some(threshold) = abstain_threshold {
+            validate_abstain_threshold(f64::from(threshold))?;
+        }
         Ok(Self {
             socket_path: socket_path_with(&config)?,
             db_path: db_path_with(&config)?,
@@ -1413,6 +1417,34 @@ mod tests {
         );
         let err = EffectiveConfig::resolve().unwrap_err();
         assert!(err.to_string().contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn abstain_threshold_distinguishes_omission_from_explicit_zero() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let (_guards, confdir) = isolated_config_env();
+        assert_eq!(EffectiveConfig::resolve().unwrap().abstain_threshold, None);
+        for text in ["", "[search]\nfusion = 'linear'"] {
+            write_config(&confdir, text);
+            assert_eq!(EffectiveConfig::resolve().unwrap().abstain_threshold, None);
+        }
+        for (raw, expected) in [("0", 0.0), ("0.0", 0.0), ("0.18", 0.18), ("1.0", 1.0)] {
+            write_config(
+                &confdir,
+                &format!("[search]\nabstain_threshold = {raw}\nfuture_key = 42"),
+            );
+            let cfg = EffectiveConfig::resolve().unwrap();
+            assert_eq!(cfg.abstain_threshold, Some(expected));
+            assert_eq!(cfg.warnings.len(), 1);
+            assert!(cfg.warnings[0].contains("future_key"));
+        }
+        for raw in ["-0.1", "1.1", "1.00000001", "1e-50", "nan", "inf", "-inf"] {
+            write_config(&confdir, &format!("[search]\nabstain_threshold = {raw}"));
+            assert!(
+                matches!(EffectiveConfig::resolve(), Err(Error::InvalidArgument(_))),
+                "{raw}"
+            );
+        }
     }
 
     // Unknown keys warn (forward compat) but never fail resolution.

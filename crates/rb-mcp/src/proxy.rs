@@ -729,6 +729,13 @@ pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
         // mapping stays total.
         Response::ForgetPlanned { plan } => ToolContent::json(json!({ "plan": plan }), false),
         Response::ForgetDone { outcome } => ToolContent::json(json!({ "outcome": outcome }), false),
+        Response::CleanupRetried {
+            wal_checkpoint,
+            wal_checkpoint_error,
+        } => ToolContent::json(
+            json!({"wal_checkpoint": wal_checkpoint, "wal_checkpoint_error": wal_checkpoint_error}),
+            wal_checkpoint_error.is_some() || wal_checkpoint.is_none_or(|row| !row.complete(false)),
+        ),
         // The decision-history timeline (full-toolset-gated `history` tool):
         // the model fetched it deliberately, so keep the full JSON as text
         // (the `get` convention).
@@ -856,7 +863,7 @@ mod tests {
         );
     }
     #[test]
-    fn recall_text_marks_results_resting_on_a_retired_dependency() {
+    fn dependency_review_marks_results_only_while_pending() {
         let mut flagged = note();
         flagged.content = "built on a decision that was superseded".into();
         let hit = |memory, dependency_review| rb_types::SearchResult {
@@ -870,7 +877,7 @@ mod tests {
         };
         let content = response_to_content(
             Response::Recalled {
-                results: vec![hit(note(), false), hit(flagged, true)],
+                results: vec![hit(note(), false), hit(flagged.clone(), true)],
                 degraded: false,
                 abstained: None,
                 snapshot: None,
@@ -893,6 +900,17 @@ mod tests {
             "marked, not dropped: {}",
             content.text
         );
+        let resolved = response_to_content(
+            Response::Recalled {
+                results: vec![hit(flagged, false)],
+                degraded: false,
+                abstained: None,
+                snapshot: None,
+            },
+            Utc::now(),
+        );
+        assert!(!resolved.text.contains("dependency retired or disputed"));
+        assert!(resolved.text.contains("built on a decision"));
     }
 
     #[test]
@@ -1867,6 +1885,76 @@ mod tests {
             recalled.structured.get("hint").is_none(),
             "hint only on empty results"
         );
+    }
+
+    #[test]
+    fn recall_audit_omission_preserves_warning_and_reason_or_hit() {
+        for refused in [false, true] {
+            for verified in [false, true] {
+                let snapshot = verified.then_some(rb_types::CorpusSnapshot {
+                    memories: 1,
+                    generation: 9,
+                    last_write_epoch_s: 77,
+                });
+                let results = if refused {
+                    vec![]
+                } else {
+                    vec![SearchResult {
+                        memory: note(),
+                        score: 0.9,
+                        channels: Default::default(),
+                        channel_scores: None,
+                        stale: false,
+                        stale_reason: None,
+                        dependency_review: true,
+                    }]
+                };
+                let response = response_to_content(
+                    rb_proto::Response::Recalled {
+                        results,
+                        degraded: true,
+                        snapshot,
+                        abstained: refused.then_some(rb_types::AbstainReason::DegradedBackend),
+                    },
+                    Utc::now(),
+                );
+                let data = response.structured;
+                assert_eq!(
+                    data.get("snapshot"),
+                    snapshot.map(|s| serde_json::json!(s)).as_ref()
+                );
+                assert!(data["warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("vector search unavailable"));
+                if refused {
+                    assert_eq!(data["abstained"], "degraded_backend");
+                } else {
+                    assert_eq!(data["results"][0]["dependency_review"], true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn abstained_recall_warns_only_on_backend_failure() {
+        use rb_types::AbstainReason::{BelowThreshold, DegradedBackend};
+        for (reason, degraded) in [(BelowThreshold, false), (DegradedBackend, true)] {
+            let recall = response_to_content(
+                rb_proto::Response::Recalled {
+                    results: Vec::new(),
+                    degraded,
+                    abstained: Some(reason),
+                    snapshot: None,
+                },
+                Utc::now(),
+            );
+            assert_eq!(recall.structured["results"], json!([]));
+            assert_eq!(recall.structured["abstained"], reason.as_str());
+            assert_eq!(recall.structured.get("warning").is_some(), degraded);
+            assert!(recall.text.contains(reason.as_str()));
+            assert_eq!(recall.text.contains("retry"), degraded);
+        }
     }
 
     #[test]

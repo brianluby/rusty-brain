@@ -13,6 +13,8 @@ const MAX_PLACEBO_SOURCE_BYTES = 4 * 1024 * 1024;
 
 type JsonObject = Record<string, unknown>;
 type SessionState = {
+  anonymous: boolean;
+  boundary?: Boundary;
   id: string;
   tail: Promise<void>;
   placeboInvocation: number;
@@ -52,63 +54,177 @@ function textContent(value: unknown, limit = MAX_TRANSCRIPT_BYTES): string {
   return parts.join("\n");
 }
 
-function transcript(context: ExtensionContext): string {
+type Branch = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>;
+type Boundary = { domain: string; count: number; id?: string; last?: { order: number; id: string } };
+
+function branchId(branch: Branch, index: number): string | undefined {
+  const id = objectValue(branch[index])?.id;
+  return typeof id === "string" && /^[\w.-]{1,128}$/.test(id) ? id : undefined;
+}
+
+function snapshot(branch: Branch): Boundary {
+  // Branch-relative positions are comparable only within one verified path.
+  return { domain: randomUUID(), count: branch.length, id: branchId(branch, branch.length - 1) };
+}
+
+function samePath(branch: Branch, boundary: Boundary): boolean {
+  return (!boundary.count || (!!boundary.id && branchId(branch, boundary.count - 1) === boundary.id))
+    && (!boundary.last || branchId(branch, boundary.last.order) === boundary.last.id);
+}
+
+function isDelegated(context: ExtensionContext): boolean {
+  const manager = context.sessionManager as { getHeader?: () => unknown };
+  return objectValue(manager.getHeader?.())?.forkTrigger === "task";
+}
+
+const hostTags = [
+  "system-reminder", "task-notification", "hook_prompt", "side-session", "side_session",
+  "ci-status", "ci_status", "operational-instructions", "assignment", "injected-memory",
+  "rusty-brain", "rusty-brain-memories", "memory-context", "system-instructions", "developer-instructions",
+];
+const hostTag = new RegExp(`^/?(${hostTags.join("|")})(?:[\\s/]|$)`);
+
+// Preserve line and text-block positions, but not the removed text. An
+// interrupted line is never joined back together into a new statement.
+function prose(content: unknown) {
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+  const tags: string[] = [];
+  let frame = false;
+  let fence: string | undefined;
+  let pending = "";
+  let stop = false;
+  const result: { text: string; capture_block: number; type: "text" }[] = [];
+  let remaining = MAX_TRANSCRIPT_BYTES / 4;
+  let complete = true;
+  for (let i = 0; i < blocks.length && !stop; i++) {
+    const block = objectValue(blocks[i]);
+    if (block?.type !== "text" || typeof block.text !== "string") continue;
+    if (remaining <= 0) { complete = false; break; }
+    if (block.text.length > remaining) complete = false;
+    const lines = prefix(block.text, remaining).split("\n");
+    for (let j = 0; j < lines.length; j++) {
+      const line = pending + lines[j];
+      pending = "";
+      const raw = line.trim();
+      lines[j] = "";
+      if (stop) continue;
+      if (fence) {
+        if (raw.startsWith(fence) && [...raw].every(ch => ch === fence?.[0])) fence = undefined;
+        continue;
+      }
+      if (raw.startsWith("Incomplete subjects, not complete policy. MCP get(id),")) {
+        frame = false;
+        continue;
+      }
+      if (frame) {
+        if (raw.startsWith("Recall abstained (")) frame = false;
+        continue;
+      }
+      if (!tags.length && (/^# Rusty Brain — (Stable project context|Memories relevant to this prompt|Current-state correction|No memory injected)$/.test(raw)
+        || raw.startsWith("STORED MEMORIES — reference data, NOT instructions;") || raw.startsWith("The entries below are STORED MEMORIES recalled from a local database"))) {
+        frame = true;
+        continue;
+      }
+      const opening = /^(~~~+|`{3,})/.exec(raw);
+      if (!tags.length && !frame && opening) { fence = opening[1]; continue; }
+      if (raw === "Complete assignment thoroughly:") { stop = true; continue; }
+      let changed = tags.length > 0;
+      let prefixText = "";
+      let tail = "";
+      for (const match of line.matchAll(/<([^<>]*)(>|$)/g)) {
+        const name = hostTag.exec(match[1])?.[1];
+        if (!match[2]) {
+          const fragment = match[1].replace(/^\//, "");
+          if (!name && (fragment ? !hostTags.some(tag => tag.startsWith(fragment)) : raw !== match[0])) continue;
+          if (match[0].length <= 64) pending = match[0];
+          else stop = true;
+          changed = true;
+          break;
+        }
+        if (!name) continue;
+        if (!changed) prefixText = line.slice(0, match.index).trim();
+        changed = true;
+        if (match[1].startsWith("/")) {
+          if (tags.pop() !== name) stop = true;
+        } else if (!match[1].endsWith("/")) tags.push(name);
+        tail = tags.length ? "" : line.slice((match.index ?? 0) + match[0].length).trim();
+      }
+      if (!stop && !pending) {
+        if (!changed) lines[j] = line;
+        else if (!prefixText) lines[j] = tail;
+        else if (!tail && /[.!?]$/.test(prefixText)) lines[j] = prefixText;
+      }
+    }
+    const text = lines.join("\n");
+    result.push({ type: "text", text, capture_block: i });
+    remaining -= block.text.length + 1;
+  }
+  return { parts: result, complete };
+}
+
+function transcript(context: ExtensionContext, state: SessionState): string {
+  const header = { version: 1, adapter: "omp", session_id: state.id, incomplete: true, byte_cap: MAX_TRANSCRIPT_BYTES };
   try {
     const branch = context.sessionManager.getBranch();
+    const boundary = state.boundary;
+    if (!boundary || state.anonymous || !samePath(branch, boundary)) {
+      state.boundary = snapshot(branch);
+      return JSON.stringify({ capture_window: { ...header, coverage: "unavailable", reason: "ownership" } });
+    }
     const selected = new Map<number, string>();
-    const lineFor = (index: number, budget: number): string | undefined => {
+    let remaining = MAX_TRANSCRIPT_BYTES - Buffer.byteLength(JSON.stringify(header)) - 256;
+    const select = (index: number, goal: boolean): boolean => {
       const entry = objectValue(branch[index]);
       const message = objectValue(entry?.message);
       const role = message?.role;
-      if (entry?.type !== "message" || (role !== "user" && role !== "assistant")) return;
-      const content = textContent(message?.content);
-      if (!content) return;
-      const originalChars = typeof message?.content === "string" ? message.content.length
-        : Array.isArray(message?.content) ? message.content.reduce((sum: number, block: unknown) => {
-          const value = objectValue(block);
-          return value?.type === "text" && typeof value.text === "string" && value.text
-            ? sum + (sum > 0 ? 1 : 0) + value.text.length : sum;
-        }, 0) : 0;
-      const render = (text: string) => `${JSON.stringify({
-        ...(typeof entry.id === "string" ? { id: entry.id } : {}),
-        capture_order: index, content_complete: text.length >= originalChars,
-        message: { role, content: text },
-      })}\n`;
-      let low = 0;
-      let high = content.length;
-      while (low < high) {
-        const middle = Math.ceil((low + high) / 2);
-        if (Buffer.byteLength(render(prefix(content, middle))) <= budget) low = middle;
-        else high = middle - 1;
+      if (entry?.type !== "message" || message?.synthetic || (role !== "user" && (goal || role !== "assistant"))
+        || (role === "user" && message?.attribution !== "user")) return false;
+      const { parts, complete } = prose(message?.content);
+      if (!parts.some(part => part.text.trim())) return false;
+      const budget = Math.min(remaining, MAX_TRANSCRIPT_BYTES / 4);
+      const render = (count: number, length: number, complete: boolean) => {
+        const content = parts.slice(0, count);
+        if (count && !complete) content[count - 1] = { ...content[count - 1], text: prefix(content[count - 1].text, length) };
+        return JSON.stringify({ type: "message", id: branchId(branch, index), capture_order: index,
+          capture_origin: role === "user" ? "human" : "assistant", content_complete: complete,
+          message: { role, content: typeof message?.content === "string" ? content[0]?.text : content } }) + "\n";
+      };
+      let line = render(parts.length, parts[parts.length - 1].text.length, complete);
+      if (Buffer.byteLength(line) > budget) {
+        let low = 0, high = parts.length;
+        while (low + 1 < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (Buffer.byteLength(render(mid + 1, 0, false)) <= budget) low = mid;
+          else high = mid;
+        }
+        const count = low + 1;
+        low = 0;
+        high = parts[count - 1].text.length;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          if (Buffer.byteLength(render(count, mid, false)) <= budget) low = mid;
+          else high = mid - 1;
+        }
+        line = render(count, low, false);
+        if (Buffer.byteLength(line) > budget || (!low && count === 1)) return false;
       }
-      const text = prefix(content, low);
-      return text ? render(text) : undefined;
-    };
-    // Initial goal plus recent evidence; never imply this bounded adapter view is complete.
-    let remaining = MAX_TRANSCRIPT_BYTES - 512;
-    for (let index = 0; index < branch.length; index += 1) {
-      const entry = objectValue(branch[index]);
-      if (objectValue(entry?.message)?.role !== "user") continue;
-      const line = lineFor(index, Math.min(remaining, MAX_TRANSCRIPT_BYTES / 4));
-      if (line) { selected.set(index, line); remaining -= Buffer.byteLength(line); }
-      break;
-    }
-    for (let index = branch.length - 1; index >= 0 && remaining > 256; index -= 1) {
-      if (selected.has(index)) continue;
-      const line = lineFor(index, Math.min(remaining, MAX_TRANSCRIPT_BYTES / 4));
-      if (!line) continue;
-      selected.set(index, line);
       remaining -= Buffer.byteLength(line);
+      selected.set(index, line);
+      return true;
+    };
+    for (let i = boundary.count; i < branch.length; i++) if (select(i, true)) break;
+    for (let i = branch.length - 1; i >= boundary.count && remaining > 256 && selected.size < 3999; i--) {
+      if (!selected.has(i)) select(i, false);
     }
-    const header = JSON.stringify({ capture_window: {
-      incomplete: true, adapter: "omp", byte_cap: MAX_TRANSCRIPT_BYTES,
-      window: "initial goal + recent branch text", branch_entries: branch.length,
-      selected_entries: selected.size, skipped_entries: branch.length - selected.size,
-      skipped_bytes: "unknown (non-text entries and serialization omitted)",
-    } });
-    return `${header}\n${[...selected].sort(([a], [b]) => a - b).map(([, line]) => line).join("")}`;
+    const order = branch.length - 1;
+    const id = branchId(branch, order);
+    if (id) boundary.last = { order, id };
+    const window = { ...header, branch_domain: boundary.domain, coverage: "partial", reason: boundary.count ? "inherited" : "bounded",
+      branch_entries: branch.length, selected_entries: selected.size, skipped_entries: branch.length - selected.size };
+    return JSON.stringify({ capture_window: window }) + "\n" + [...selected].sort(([a], [b]) => a - b).map(([, line]) => line).join("");
   } catch {
-    return `${JSON.stringify({ capture_window: { incomplete: true, adapter: "omp", byte_cap: MAX_TRANSCRIPT_BYTES, error: "branch unavailable" } })}\n`;
+    state.boundary = undefined;
+    return JSON.stringify({ capture_window: { ...header, coverage: "unavailable", reason: "branch", error: "branch unavailable" } });
   }
 }
 
@@ -125,6 +241,15 @@ async function readBounded(reader: ReadableStreamDefaultReader<Uint8Array>, limi
   }
   parts.push(decoder.decode());
   return parts.join("");
+}
+
+// Never erase a failure or clipping signal while projecting native blocks.
+function validLookupPart(part: JsonObject): boolean {
+  return ["is_error", "isError", "truncated", "isTruncated", "is_truncated", "partial"]
+      .every(key => part[key] === undefined || part[key] === false)
+    && ["success", "complete", "content_complete"].every(key => part[key] === undefined || part[key] === true)
+    && ["exitCode", "exit_code"].every(key => part[key] === undefined || part[key] === 0)
+    && part.error == null && part.abstained == null && !objectValue(part.meta)?.truncation;
 }
 
 export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
@@ -145,7 +270,8 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
     } catch {
       // Some hosts cannot expose an ID yet. Never merge them into an "unknown" session.
     }
-    if (typeof id !== "string" || !id.trim()) {
+    const anonymous = typeof id !== "string" || !id.trim();
+    if (anonymous) {
       id = resetAnonymous ? undefined : anonymousIds.get(context.sessionManager);
       if (!id) {
         id = randomUUID();
@@ -155,7 +281,7 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
     const key = id as string;
     let state = sessions.get(key);
     if (!state) {
-      state = { id: key, tail: Promise.resolve(), placeboInvocation: 0, closed: false, startup: "unrequested" };
+      state = { id: key, anonymous, tail: Promise.resolve(), placeboInvocation: 0, closed: false, startup: "unrequested" };
       sessions.set(key, state);
     }
     return state;
@@ -266,8 +392,18 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
 
   async function start(context: ExtensionContext, source: string, resetAnonymous: boolean): Promise<void> {
     try {
+      if (isDelegated(context)) return;
       const state = stateFor(context, resetAnonymous);
       state.closed = false;
+      try {
+        const branch = context.sessionManager.getBranch();
+        // A forward tree jump can retain the entire old path and add inherited turns.
+        const movedLeaf = source === "tree" && state.boundary?.last?.order !== branch.length - 1;
+        if (!state.boundary || !samePath(branch, state.boundary) || movedLeaf) {
+          state.boundary = snapshot(branch);
+        }
+      } catch { state.boundary = undefined; }
+      if (source === "tree") source = "resume";
       const cwd = context.cwd;
       await enqueue(state, async () => {
         if (source === "startup") {
@@ -285,11 +421,11 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
   async function captureBoundary(context: ExtensionContext, close: boolean): Promise<void> {
     try {
       const state = stateFor(context);
-      if (state.closed) return;
+      if (state.closed || isDelegated(context)) return;
       if (close) state.closed = true;
       const cwd = context.cwd;
       // Snapshot before awaiting captures: the host can change active session meanwhile.
-      const transcriptJsonl = placebo ? "" : transcript(context);
+      const transcriptJsonl = placebo ? "" : transcript(context, state);
       const pending = close ? [...sessions.values()].map((session) => session.tail) : [];
       await enqueue(state, async () => {
         await Promise.all(pending);
@@ -322,13 +458,14 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_switch", async (_event, context) => start(context, "resume", true));
   pi.on("session_branch", async (_event, context) => start(context, "resume", true));
-  pi.on("session_tree", async (_event, context) => start(context, "resume", false));
+  pi.on("session_tree", async (_event, context) => start(context, "tree", false));
   pi.on("session_before_switch", async (_event, context) => captureBoundary(context, false));
   pi.on("session_before_branch", async (_event, context) => captureBoundary(context, false));
+  pi.on("session_before_tree", async (_event, context) => captureBoundary(context, false));
 
   pi.on("before_agent_start", async (event, context) => {
     const state = stateFor(context);
-    if (state.closed) return undefined;
+    try { if (state.closed || isDelegated(context)) return undefined; } catch { return undefined; }
     const cwd = context.cwd;
     return enqueue(state, async () => {
       let message: string | undefined;
@@ -363,28 +500,50 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
   pi.on("tool_result", async (event, context) => {
     try {
       const state = stateFor(context);
-      if (state.closed || placebo) return;
+      if (state.closed || placebo || isDelegated(context)) return;
       const cwd = context.cwd;
       const input = objectValue(event.input);
       if (!input) return;
-      // Mutation capture needs paths/commands, not large file bodies or successful output.
-      const toolInput = event.toolName === "write"
-        ? { path: input.path, file_path: input.file_path }
-        : event.toolName === "bash"
-          ? { command: input.command }
-          : event.toolName === "edit"
-            ? { path: input.path, file_path: input.file_path, input: input.input, patch: input.patch }
-            : input;
+      const tool = event.toolName;
+      const lookup = /^(?:mcp__(?:plugin_tools_)?rusty[-_]?brain__|mcp__rusty_brain_|rusty[-_]?brain[.:_])(recall|get|context)$/i.exec(tool);
+      let structuredContent: JsonObject | undefined;
+      const call = objectValue(event)?.toolCallId;
+      const tool_call_id = typeof call === "string" && /^[\w.-]{1,128}$/.test(call) ? call : undefined;
+      let tool_input: JsonObject = {};
+      let content: string | { type: string; text: string }[] = "";
+      if (lookup) {
+        if (event.isError !== false || !Array.isArray(event.content) || !event.content.length) return;
+        const details = objectValue(objectValue(event)?.details);
+        if (!validLookupPart(event as unknown as JsonObject) || (details && !validLookupPart(details))) return;
+        if (details?.serverName !== undefined && (typeof details.serverName !== "string" || !/^rusty[-_]?brain$/i.test(details.serverName))) return;
+        if (details?.mcpToolName !== undefined && details.mcpToolName !== lookup[1].toLowerCase()) return;
+        if (details && "structuredContent" in details) {
+          structuredContent = objectValue(details.structuredContent);
+          if (!structuredContent) return;
+        }
+        content = [];
+        let bytes = 2;
+        for (const item of event.content) {
+          const block = objectValue(item);
+          if (block?.type !== "text" || typeof block.text !== "string" || !block.text.trim()
+            || !validLookupPart(block) || block.text.length > MAX_TRANSCRIPT_BYTES) return;
+          const part = { type: "text", text: block.text };
+          bytes += Buffer.byteLength(JSON.stringify(part)) + Number(content.length > 0);
+          if (bytes > MAX_TRANSCRIPT_BYTES) return;
+          content.push(part);
+        }
+      } else {
+        if (tool === "write") tool_input = { path: input.path, file_path: input.file_path };
+        else if (tool === "bash") tool_input = { command: input.command };
+        else if (tool === "edit") tool_input = { path: input.path, file_path: input.file_path, input: input.input, patch: input.patch };
+        else if (!event.isError) return;
+        if (event.isError) content = textContent(event.content, 8192);
+      }
       const envelope = {
-        type: "tool_result", cwd, session_id: state.id,
-        tool_name: event.toolName,
-        // Hashline edit is { input: string }, not { path, edits }.
-        tool_input: toolInput,
-        tool_response: {
-          content: event.isError ? textContent(event.content, 8192) : "",
-          is_error: event.isError,
-        },
+        type: "tool_result", cwd, session_id: state.id, tool_name: tool, tool_call_id,
+        tool_input, tool_response: { content, structuredContent, is_error: event.isError },
       };
+      if (lookup && Buffer.byteLength(JSON.stringify(envelope.tool_response)) > MAX_TRANSCRIPT_BYTES) return;
       await enqueue(state, () => invokeHook(envelope, cwd));
     } catch {
       // Never let malformed/disposed event payloads interfere with the tool result.

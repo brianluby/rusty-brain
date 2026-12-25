@@ -243,10 +243,30 @@ fn fan_in_supersede_leaves_only_the_survivor() {
 fn purged_row_is_never_present() {
     let store = SqliteStore::open_in_memory(8).unwrap();
     let kept = plant(&store, &ns(), "kept", JUL_1, None, None);
-    let purged = plant(&store, &ns(), "purged", JUL_1, Some(JUL_1 + DAY), None);
-    assert!(store
-        .purge_memory_for_retention(&purged, r#"{"cause":"test"}"#)
-        .unwrap());
+    let purged = plant(
+        &store,
+        &ns(),
+        "purged",
+        JUL_1 - DAY,
+        Some(JUL_1 + DAY),
+        None,
+    );
+    let policy = rb_types::RetentionPolicy {
+        enabled: true,
+        max_age_days: Some(2),
+        importance_floor: 7,
+        ..Default::default()
+    };
+    let (out, _) = store
+        .retention_sweep(
+            &ns(),
+            &policy,
+            rb_types::ForgetMode::Hard,
+            at(JUL_1 + 2 * DAY),
+        )
+        .unwrap();
+    assert_eq!(out.purged, 1);
+    assert!(store.get_memory(&purged).unwrap().is_none());
     for t in [JUL_1, JUL_1 + DAY / 2, JUL_1 + DAY, JUL_1 + 400 * DAY] {
         assert_eq!(list(&store, &ns(), &as_of(t)), vec![kept.clone()], "at {t}");
     }

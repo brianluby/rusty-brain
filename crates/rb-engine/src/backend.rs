@@ -101,6 +101,10 @@ pub trait MemoryBackend: Send + Sync {
     async fn archive(&self, ns: Namespace, id: MemoryId) -> rb_types::Result<()>;
     /// Persist a directed link (write path).
     async fn add_link(&self, link: rb_types::MemoryLink) -> rb_types::Result<()>;
+    /// Linker output. Backends without origin metadata preserve it as evidence.
+    async fn add_generated_link(&self, link: rb_types::MemoryLink) -> rb_types::Result<()> {
+        self.add_link(link).await
+    }
     /// Record a usefulness-feedback event for `id` and nudge its trust prior
     /// (W3.7): the explicit usefulness/correctness signal `access_count` is not
     /// (it counts "returned", not "useful"). `principal` is the giver (the
@@ -166,12 +170,25 @@ pub trait MemoryBackend: Send + Sync {
         input_version: String,
         expected_input: rb_types::EmbeddingInputFingerprint,
     ) -> rb_types::Result<()>;
-    /// Read-time corpus snapshot for `ns` (Vikunja #62): a cheap, READ-ONLY
-    /// derivation (one aggregate query on real stores) pinning the corpus
-    /// state a recall outcome was computed against, so a preregistered eval
-    /// run can record it. `None` means the backend cannot derive freshness.
-    /// Recall treats this as observability and fails open; stable context
-    /// requires before/after validation and fails closed without it.
+    /// Optional opening token for ranked reads. Opt in only if every read
+    /// uses a current committed view of the same store (no stale transaction
+    /// or cached results) and the revision covers all persisted retrieval
+    /// inputs, including shared ranking statistics. Unsupported by default.
+    async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Sample the ranked revision and namespace metadata in one closing view.
+    /// Missing, busy or failed samples leave the result usable but unverified.
+    async fn recall_snapshot(
+        &self,
+        _ns: Namespace,
+    ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        Ok(None)
+    }
+
+    /// Independent namespace-scoped consistency probe for stable context.
+    /// Context fails closed without it; this cannot certify ranked reads.
     async fn corpus_snapshot(
         &self,
         _ns: Namespace,
@@ -215,20 +232,28 @@ pub trait MemoryBackend: Send + Sync {
         Ok(None)
     }
 
-    /// Write `note` under a request id, optionally superseding a prior
-    /// memory, deciding first-use vs replay vs reuse atomically with the
-    /// write. Backends without a ledger refuse: silently storing would
-    /// pretend to an idempotency guarantee they cannot keep.
-    async fn write_keyed(
+    /// Atomically settle a hook capture or a keyed remember, returning the actual
+    /// survivor. Backends without a ledger cannot honor request IDs. Backends
+    /// without automatic collapse preserve each unkeyed capture separately.
+    async fn write_with_receipt(
         &self,
-        _note: MemoryNote,
-        _embedding: Option<Vec<f32>>,
-        _supersedes: Option<(MemoryId, bool)>,
-        _key: rb_types::RequestKey,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<(MemoryId, bool)>,
+        key: Option<rb_types::RequestKey>,
     ) -> rb_types::Result<rb_types::KeyedWrite> {
-        Err(rb_types::Error::InvalidArgument(
-            "this backend does not support request ids".to_string(),
-        ))
+        if key.is_some() {
+            return Err(rb_types::Error::InvalidArgument(
+                "this backend does not support request ids".to_string(),
+            ));
+        }
+        if let Some((old, allow)) = supersedes {
+            self.write_superseding_recorded_now(note, embedding, old, allow)
+                .await?;
+        } else {
+            self.write_recorded_now(note, embedding).await?;
+        }
+        Ok(rb_types::KeyedWrite::Stored)
     }
 }
 
@@ -603,6 +628,55 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn unkeyed_receipts_preserve_curated_supersession_guards() {
+        let backend = MockBackend::default();
+        let mut old = MemoryNote::new(Namespace::Global, "original".into(), MemoryType::Insight, 5);
+        old.human_curated = true;
+        let id = old.id.clone();
+        assert_eq!(
+            backend
+                .write_with_receipt(old, None, None, None)
+                .await
+                .unwrap(),
+            rb_types::KeyedWrite::Stored
+        );
+        let new = MemoryNote::new(
+            Namespace::Global,
+            "replacement".into(),
+            MemoryType::Insight,
+            5,
+        );
+        let replacement = new.id.clone();
+        assert!(matches!(
+            backend
+                .write_with_receipt(new.clone(), None, Some((id.clone(), false)), None)
+                .await,
+            Err(rb_types::Error::StalePlan(_))
+        ));
+        assert!(backend
+            .get(Namespace::Global, replacement.clone())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            backend
+                .write_with_receipt(new, None, Some((id.clone(), true)), None)
+                .await
+                .unwrap(),
+            rb_types::KeyedWrite::Stored
+        );
+        assert_eq!(
+            backend
+                .get(Namespace::Global, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded_by,
+            Some(replacement)
+        );
     }
 
     #[tokio::test]

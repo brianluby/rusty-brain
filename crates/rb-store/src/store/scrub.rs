@@ -3,12 +3,33 @@
 use super::internal::*;
 use super::*;
 use crate::error::storage_err;
+use rb_types::WalCheckpointOutcome;
+
+// Match within an element only: a credential rule may consume JSON delimiters.
+fn redact_array(json: &str) -> Result<Option<String>> {
+    let mut items: Vec<String> =
+        serde_json::from_str(json).map_err(|e| Error::Serialization(e.to_string()))?;
+    let mut changed = false;
+    for item in &mut items {
+        let clean = rb_redact::redact(item);
+        if clean != *item {
+            *item = clean;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::to_string(&items)
+        .map(Some)
+        .map_err(|e| Error::Serialization(e.to_string()))
+}
 
 impl SqliteStore {
     /// Retroactively redact secrets from every stored memory (W2.4
     /// `rusty-brain scrub`). Scans ALL rows — active AND archived, since a
     /// secret at rest is a secret regardless of archive state — applies the
-    /// shared `rb_redact` pass to EVERY stored free-text column and rewrites
+    /// shared `rb_redact` pass to searchable and embedded text and rewrites
     /// any row that changed.
     ///
     /// The redacted column set MUST be the union of the FTS-indexed text
@@ -19,14 +40,11 @@ impl SqliteStore {
     /// discoverable by keyword search or still encoded in the vector after
     /// reembed. FTS resyncs automatically via the `mem_au` trigger, which fires
     /// on UPDATE OF content/summary/keywords/tags (migration 006).
-    /// `keywords`/`tags` are JSON arrays; redacting the raw JSON string is safe
-    /// — the `[REDACTED:..]` markers contain no quotes (the chars that would
-    /// break a JSON string value; the surrounding `[ ]` are inside the value
-    /// and harmless), so the array stays valid. A drift guard
+    /// Redact keywords and tags element by element. A drift guard
     /// (`scrub_covers_every_fts_and_embedding_text_column`) fails if a new
     /// searchable/embedded column is added without teaching scrub.
     ///
-    /// Embedding hygiene: a row's embedding stamp is blanked (so the next
+    /// Embedding hygiene: drop the old vector and blank its stamp (so the next
     /// `reembed` recomputes a clean vector) ONLY when it is ACTIVE and its
     /// embedding-feeding text (content/keywords/tags/context) changed. Archived
     /// rows have no
@@ -60,17 +78,18 @@ impl SqliteStore {
                 cursor = batch[batch.len() - 1].0.clone();
                 scanned += batch.len() as u64;
                 for (id, content, summary, context, keywords, tags, archived_at) in batch {
-                    // keywords/tags are JSON-array strings; redacting the raw
-                    // JSON is safe — the `[REDACTED:..]` markers contain no
-                    // quotes, so the array stays valid JSON.
+                    let redact_text = |text: &str| {
+                        let clean = rb_redact::redact(text);
+                        (clean != text).then_some(clean)
+                    };
                     let cols = [
-                        ("content", &content, rb_redact::redact(&content)),
-                        ("summary", &summary, rb_redact::redact(&summary)),
-                        ("context", &context, rb_redact::redact(&context)),
-                        ("keywords", &keywords, rb_redact::redact(&keywords)),
-                        ("tags", &tags, rb_redact::redact(&tags)),
+                        ("content", redact_text(&content)),
+                        ("summary", redact_text(&summary)),
+                        ("context", redact_text(&context)),
+                        ("keywords", redact_array(&keywords)?),
+                        ("tags", redact_array(&tags)?),
                     ];
-                    if cols.iter().all(|(_, old, new)| new == *old) {
+                    if cols.iter().all(|(_, value)| value.is_none()) {
                         continue; // nothing redactable in this row
                     }
                     redacted += 1;
@@ -81,9 +100,12 @@ impl SqliteStore {
                     // row's blanked stamp would never be cleared.
                     let embed_text_changed = cols
                         .iter()
-                        .any(|(name, old, new)| *name != "summary" && new != *old);
+                        .any(|(name, value)| *name != "summary" && value.is_some());
                     let blank_embed = archived_at.is_none() && embed_text_changed;
                     if blank_embed {
+                        self.conn
+                            .execute("DELETE FROM memory_vectors WHERE memory_id = ?1", [&id])
+                            .map_err(storage_err)?;
                         reembed_pending += 1;
                     }
                     // Build the SET from ONLY the columns that actually changed,
@@ -92,17 +114,17 @@ impl SqliteStore {
                     // (`AFTER UPDATE OF content,summary,keywords,tags`).
                     let mut sets: Vec<String> = Vec::new();
                     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-                    for (name, old, new) in &cols {
-                        if new != *old {
+                    for (name, value) in cols {
+                        if let Some(clean) = value {
                             sets.push(format!("{name} = ?{}", params.len() + 1));
-                            params.push(Box::new(new.clone()));
+                            params.push(Box::new(clean));
                         }
                     }
                     if blank_embed {
                         sets.push("embedding_input_version = ''".to_string());
                     }
                     let id_pos = params.len() + 1;
-                    params.push(Box::new(id.clone()));
+                    params.push(Box::new(id));
                     let sql = format!(
                         "UPDATE memories SET {} WHERE memory_id = ?{id_pos}",
                         sets.join(", ")
@@ -150,7 +172,8 @@ impl SqliteStore {
         Ok(outcome)
     }
 
-    fn truncate_wal(&self) -> Result<WalCheckpointOutcome> {
+    /// One checkpoint attempt; busy is a result row, not an execution error.
+    pub fn truncate_wal(&self) -> Result<WalCheckpointOutcome> {
         self.conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 Ok(WalCheckpointOutcome {
@@ -159,7 +182,7 @@ impl SqliteStore {
                     checkpointed_frames: row.get(2)?,
                 })
             })
-            .map_err(storage_err)
+            .map_err(|_| Error::Storage("WAL checkpoint execution failed".into()))
     }
     /// One keyset page of redactable rows with `memory_id > cursor`, ordered by
     /// `memory_id`, capped at `SCRUB_BATCH`. Split out so the prepared SELECT
@@ -220,17 +243,6 @@ pub struct ScrubOutcome {
     pub wal_checkpoint_error: Option<String>,
 }
 
-/// SQLite's result row for `PRAGMA wal_checkpoint(TRUNCATE)` after a scrub.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WalCheckpointOutcome {
-    /// Whether a concurrent reader or writer prevented a complete checkpoint.
-    pub busy: bool,
-    /// Frames observed in the WAL (`-1` when the database has no WAL).
-    pub log_frames: i64,
-    /// Frames copied into the main database (`-1` when there is no WAL).
-    pub checkpointed_frames: i64,
-}
-
 fn attach_checkpoint_result(outcome: &mut ScrubOutcome, result: Result<WalCheckpointOutcome>) {
     match result {
         Ok(checkpoint) => {
@@ -270,6 +282,94 @@ mod scrub_tests {
         m.summary = "a summary".to_string();
         store.insert_memory(&m, None).unwrap();
         (store, m.id)
+    }
+
+    #[test]
+    fn scrub_removes_only_changed_active_vectors_and_refuses_stale_reembed() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let ns = Namespace::Project("scrub".into());
+        let old = [0.5; 8];
+        for field in [
+            "content", "context", "keywords", "tags", "summary", "archived",
+        ] {
+            let mut note = MemoryNote::new(ns.clone(), "safe text".into(), MemoryType::Insight, 3);
+            note.embedding_model = "model".into();
+            note.embedding_input_version = "clean".into();
+            match field {
+                "context" => note.context = aws_key(),
+                "keywords" => note.keywords = vec![aws_key()],
+                "tags" => note.tags = vec![aws_key()],
+                "summary" => note.summary = aws_key(),
+                _ => note.content = aws_key(),
+            }
+            store.insert_memory(&note, Some(&old)).unwrap();
+            if field == "archived" {
+                store.archive_memory(&note.id).unwrap();
+            }
+            let before = store.get_memory(&note.id).unwrap().unwrap();
+            let out = store.scrub().unwrap();
+            let changed = !matches!(field, "summary" | "archived");
+            assert_eq!(out.reembed_pending, u64::from(changed));
+            let fresh = store.get_memory(&note.id).unwrap().unwrap();
+            assert_eq!(before.updated_at, fresh.updated_at);
+            let vector = || {
+                store
+                    .vector_search(&ns, &old, 10)
+                    .unwrap()
+                    .iter()
+                    .any(|(id, _)| id == &note.id)
+            };
+            assert_eq!(vector(), field == "summary", "{field}");
+            assert!(store
+                .keyword_search(&ns, &aws_key(), 10)
+                .unwrap()
+                .is_empty());
+            if changed {
+                assert!(matches!(
+                    store.update_vector(&note.id, &old, "model", "clean", (&before).into()),
+                    Err(Error::StalePlan(_))
+                ));
+                assert!(!vector());
+                assert_eq!(
+                    store
+                        .memories_for_reembed("model", "clean", 10)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                store
+                    .update_vector(&note.id, &[0.25; 8], "model", "clean", (&fresh).into())
+                    .unwrap();
+                assert!(vector());
+            }
+            assert!(store
+                .memories_for_reembed("model", "clean", 10)
+                .unwrap()
+                .is_empty());
+        }
+    }
+    #[test]
+    fn scrub_redacts_array_elements_without_corrupting_neighbors_or_reembed() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let ns = Namespace::Project("scrub".into());
+        let mut note = MemoryNote::new(ns.clone(), "safe body".into(), MemoryType::Insight, 3);
+        note.tags = vec![
+            "safe \"tag\"".into(),
+            "Authorization: Bearer example".into(),
+        ];
+        note.keywords = vec!["Authorization: Bearer example".into(), "next\\word".into()];
+        store.insert_memory(&note, Some(&[0.5; 8])).unwrap();
+        let result = store.scrub().unwrap();
+        assert_eq!((result.redacted, result.reembed_pending), (1, 1));
+        let got = store.get_memory(&note.id).unwrap().unwrap();
+        assert_eq!(got.tags, ["safe \"tag\"", "[REDACTED:authorization]"]);
+        assert_eq!(got.keywords, ["[REDACTED:authorization]", "next\\word"]);
+        assert!(store.vector_search(&ns, &[0.5; 8], 1).unwrap().is_empty());
+        assert_eq!(
+            store.memories_for_reembed("model", "v2", 1).unwrap().len(),
+            1
+        );
+        assert_eq!(store.scrub().unwrap().redacted, 0);
     }
 
     #[test]

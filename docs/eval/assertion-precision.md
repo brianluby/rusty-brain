@@ -17,6 +17,184 @@ gate. Expected memory ID sets are fixed, locally authored labels, not inferred
 from retrieval output. This is a bounded retrieval assertion, not semantic
 quality or agent task-success evidence.
 
+## Milestone 1: trustworthy memory
+
+Use the [October development recording](2026-10-13-coding-memory-baseline.md)
+([historical JSON](2026-10-13-coding-memory-results.json)) unchanged. The commands
+below supersede its manual replay instructions. Never regenerate vectors or write
+new results over historical reports. From the repository root, with dependencies
+cached, run:
+
+```sh
+cargo test --offline --locked -p rb-eval --lib coding_memory
+cargo test --offline --locked -p rb-eval --test coding_memory -- --nocapture
+cargo run --offline --locked -q -p rb-eval --bin coding-memory
+cargo test --offline --locked -p rb-eval --test assertion_precision --test assertion_precision_baseline
+cargo run --offline --locked -q -p rb-eval --bin assertion-precision
+cargo test --offline --locked -p rb-eval --test semantic_gate missing_development_query_counts_degradation_without_fallback -- --exact
+cargo test --offline --locked -p rb-eval --test semantic_gate production_embedding_linear_gate_passes_goldens_and_untouched_holdout -- --exact --nocapture
+```
+
+**`replay_coding_memory_recorded_vectors` is the recorded gate.** The schema 1
+`coding-memory` binary exits 0 for a completed report, including misses, or 2
+for execution errors. Schema 2 `assertion-precision` exits 0/1/2 for required
+pass/required failure/execution error. Check nonzero execution counts. A missing,
+duplicated or skipped case or phase, invalid input, degradation or substitution
+invalidates ordinary replay, including diagnostics. Only deliberate failure
+controls may fail as specified. Record the revision, input hashes, commands,
+required and diagnostic counts separately, per-query development differences,
+errors and limitations on the same integrated revision. No averaging across
+checks; no live provider, model download, agent, production store or judge.
+
+Reviewed SHA-256 inputs at `b5a63ac`:
+
+- `coding_memory.json`: `42320615cbd5f781d0a7ffb531526b88813c89332a143928890414d910c7de80`.
+- `coding-memory-all-MiniLM-L6-v2.json`: `489511cb2abf0a3ee9d8107a805efb86209340b765be6e7ea40fedebc2f73e79` (19 strict document/query inputs, `all-MiniLM-L6-v2`, 384 dimensions).
+- `assertion_precision.json`: `daf37ec3ca9aa76c350ed313655cc310add3ef54ef316e795ffd0e9343fe61e6` (deterministic, 32 dimensions, nonsemantic).
+
+Recorded development replay at `b5a63ac`: **4/4 required, 0/2 diagnostic**
+(4/6 observed, not a threshold). Seven queries, five slots each, fixed clock
+`2026-01-01T00:00:00Z`. Numbers below abbreviate full UUIDs with prefix
+`12470000-0000-4000-8000-` and twelve decimal digits. Require exact sets,
+no duplicates, no abstention on positives and no unlisted contested IDs.
+
+| Case | Contract | Baseline observation |
+|---|---|---|
+| `indexed-decision-and-incident` | Required: 2, 3 both directly available and attributed | Pass; not multihop |
+| `controlled-one-hop-incident` | Required: keyword seed 4, incident 5 graph-only at distance one | Pass |
+| `current-and-prior-decision` | Required: active 10, never 9; untruncated history 9 archived, 10 current | Both pass |
+| `near-identical-conflicting-instructions` | Required: 11 and 12 both contested, never 13 | Pass |
+| `unanswered-deployment-region` | Diagnostic: empty with explicit abstention, never 1 | Miss: 1 at 0.455442, no reason |
+| `controlled-two-hop-incident` | Diagnostic: keyword seed 6, bridge 7, target 8 only at distance two | Miss: 8 absent |
+
+Both graph experiments require verified distance and no direct leakage even on
+a miss. Missing stored vectors for graph-only notes are deliberate, not missing
+recordings. History is a retained timeline, not an as-of query. Separately the
+synthetic baseline passed 3/3 required (supersession, budget, namespace) and
+0/3 diagnostics (environment, unknown payroll policy, sequential topic drift).
+These are exact-set checks, not reason-bearing daemon tests. Keep the independent
+Linear semantic floors for 205 memories, 72 goldens and 20 aggregate-only
+holdout queries; require zero degraded outcomes and zero query substitutions.
+Never publish per-query holdout data. Timing is descriptive. None of these
+counts grades answers, patches or performance relative to another system.
+
+### Required product evidence (not established by replay)
+
+Each row needs its owner's focused offline tests on the same revision. A skipped,
+missing, zero-match or failing required check blocks acceptance.
+
+| Boundary | Required evidence |
+|---|---|
+| 0.1 Backup | CLI and store: independent >1,000-ID set and oversized content from one committed generation under writes; interrupted publication, private output, zero retention refusal and safe rotation across namespaces/stores. |
+| 0.2 Recovery | Restart the large captured snapshot. Compare IDs, timestamps, confidence, trust, curation, origin, restrictions, anchors/hashes, keys, links, lineage, reviews, receipts and visibility. Check empty and compatible populated targets, identical replay, mixed conflict, corruption, rollback and separate legacy import. |
+| 0.3 Abstention | Real startup with and without config, socket and enabled HTTP: answerable and weak admitted candidates, omitted/positive/disabled/invalid settings, candidate restored when disabled, degraded outage distinct from abstention. |
+| 0.4 Duplicates | Writer and stale-plan transaction race, conflicting pairs in both orientations, scope, curated and linked evidence, snoozed anchor/dependency protections, safe survivor and receipt replay. |
+| 0.5 Purge | Store and wire: archive versus logical deletion, indexes and dependent visibility, blocked checkpoint, pending cleanup, restart and retry without resurrection. No forensic erasure claim. |
+| 0.6 Capture | Claude Code and OMP adapters and real hooks: host lookalikes, generated/inherited/injected noise, redaction, interrupted/repeated checkpoints, stable IDs, changed predecessor, no empty replacement, validated reads and fresh delivery. Sanitized `session_replay` is separate. |
+| 0.7 Audit | Stable control and synchronized writer between reads: returned IDs and fingerprint match the observed state or the report explicitly declines reproducibility. A later corpus read is insufficient. |
+
+### Ranked recall audit (0.7)
+
+Run the checks separately from quality replay:
+
+```sh
+cargo test --offline --locked -p rb-store --lib recall_revision
+cargo test --offline --locked -p rb-engine --lib recall_audit
+cargo test --offline --locked -p rb-daemon --lib --test daemon_e2e --test http_e2e recall_audit
+cargo test --offline --locked -p rb-eval --test filtered_recall
+cargo test --offline --locked -p rb-proto -p rb-mcp --lib recall_audit
+cargo test --offline --locked -p rb-daemon --lib ranked_probe_measurement -- --ignored --nocapture
+```
+
+The local comparison below used the pre-audit implementation and the upgraded
+implementation in the Milestone 1 tree based on `b5a63ac`. One debug process
+per column, fresh temporary SQLite database, two readers, deterministic
+8-dimensional provider, project `measure`, ranking clock 1800000000, limit 3.
+Each of 32 rounds wrote a local note, refreshed its vector, submitted feedback
+and an anchor observation, wrote a foreign note, then ran one stable query.
+Cold time includes migrations and pool startup. File sizes are before shutdown;
+WAL reuse makes these **not** cumulative write volume. Peak RSS is from
+`/usr/bin/time -l` on the isolated test executable. These small local samples
+include concurrent development changes; they are observations, not an isolated
+cost attribution or a latency target.
+
+| Measurement | Before | Upgraded |
+|---|---:|---:|
+| Cold open (ms) | 18.16 | 23.75 |
+| Recall p50 / p95 (ms) | 0.824 / 1.003 | 0.941 / 1.396 |
+| Five-write batch p50 / p95 (ms) | 0.798 / 1.091 | 0.759 / 1.321 |
+| Writer operations | 160 | 160 |
+| Reader acquisitions / saturated | 256 / 0 | 288 / 0 |
+| DB / WAL bytes | 270336 / 4124152 | 278528 / 4120032 |
+| Peak RSS bytes | 17121280 | 17629184 |
+| Stable snapshots | 32/32 post-read only | 32/32 verified |
+
+Separate upgraded controls, verified/total: 0/7 during forced commits (two
+vector replacements, two final dispute changes and three foreign writes),
+0/2 after revision exhaustion, 0/1 with the only reader held at close, and
+0/6 with the singleton removed (hit and refusal over UDS, HTTP shortcut and
+HTTP ops). No search failures or foreign hits in
+these cases. An in-flight probe timed out without releasing its reader early;
+the next quiescent read verified. The degraded engine control verified 1/1
+when stable and 0/1 during change. Degraded reads do not establish vector
+coverage. Endpoint-fault controls used one embedding per query and preserved
+IDs, scores, channels, refusal reasons and one access per served ID, none
+when withheld. An omission is **unverified**, not a successful abstention,
+provider recovery or evidence of exact replay.
+
+### Focused operator and interface checks
+
+Use the same checkout as the offline gate above. Build the CLI and hook binaries
+in the same Cargo target directory for the OMP callback test. The
+[Milestone 1 evidence record](../plans/2026-12-24-trustworthy-memory.md)
+separates required outcomes, diagnostic misses and the limits of the fixtures.
+
+```sh
+cargo test --offline --locked -p rb-store --lib -- store::snapshot:: store::recovery:: reembed namespace_stats purged_supersede_target recall_revision
+cargo test --offline --locked -p rb-store --test reembed_guard --test migration_reproducibility
+cargo test --offline --locked -p rusty-brain --lib -- backup::tests export::tests
+cargo test --offline --locked -p rusty-brain --test snapshot --test evidence_lifecycle
+cargo test --offline --locked -p rusty-brain --test end_to_end --test config_e2e --test mcp_e2e -- backup_ restore abstain_threshold retry_cleanup review_flow dependency_review mcp_adapter mcp_remember
+cargo test --offline --locked -p rb-config --lib abstain
+cargo test --offline --locked -p rb-engine --lib -- recall_audit abstain duplicate hook_write reembed near_dup pending_dependency_review
+cargo test --offline --locked -p rb-proto -p rb-mcp --lib -- recall_audit retry_cleanup forget_ abstain dependency_review typed_wrappers_return_domain_types every_response_variant_round_trips
+cargo test --offline --locked -p rb-daemon --lib --test daemon_e2e --test http_e2e -- abstain_threshold recall_audit retry_cleanup dependency_review retention_ scrub_over_the_wire review_ hook_ choice_key_hook consolidation reembed unkeyed_hook audit_probe automatic_duplicate near_dup database_admission stats_over_the_wire
+cargo test --offline --locked -p rb-store --lib -- hook_and_consolidation_preserve_pending_drift snoozed stale_plan policy_merge purge_warning unkeyed_hook purge_ hard_sweep duplicate near_dup review_merge pending_dependency_review protected_tag_unicode undefined_distances retention_ scrub_ hard_checkpoint keyed_neighbors
+cargo test --offline --locked -p rb-hooks --bin rusty-brain-hooks --test integration -- capture:: scratch:: transcript:: fold lookup checkpoint summary_admission abstain fact_retry
+cargo test --offline --locked -p rb-agents --lib -- daemon:: omp:: claude_code::
+cargo test --offline --locked -p rb-agents --test cross_adapter
+cargo test --offline --locked -p rb-install --test e2e -- role_aware_native_folds large_claude_transcript omp_recalls_captured_decision
+bun test scripts/tests/omp-extension.test.ts
+cargo build --offline --locked -p rb-hooks -p rusty-brain --bins
+bun crates/rb-install/tests/omp_capture.ts "${CARGO_TARGET_DIR:-target}/debug/rusty-brain" "${CARGO_TARGET_DIR:-target}/debug/rusty-brain-hooks"
+```
+
+### Fresh-session delivery (0.6)
+
+```sh
+cargo test --offline --locked -p rusty-brain --test evidence_lifecycle session_summary_reaffirms_file_then_flags_superseded_source -- --exact
+cargo test --offline --locked -p rb-eval --test session_replay
+```
+
+The first selector must run one test. It uses a temporary repository, HOME,
+SQLite store and daemon, not a live host. **Stored** means the CLI can read
+the hook summary ID, its `invoice.rs` anchor and its `DerivedFrom` link to the
+prior source ID. An unrelated tracked edit must leave the anchor clean. A
+relevant edit triggers review; keeping it reaffirms the hash. Superseding the
+source then triggers dependency review, not fresh file drift.
+
+**Retrieved** means CLI recall returns both current IDs with the expected trust
+and dependency flags. This separate check runs after the hook so it cannot prime
+the fresh prompt. **Delivered** here means the fresh session's actual
+`UserPromptSubmit` reply carries exactly two full handles in bounded, untrusted
+`additionalContext`: the replacement ID (CLI, `human_confirmed`, decimal rule)
+and the summary ID (Claude Code hook, `agent_attested`, `invoice.rs`,
+`[dependency-review]`). Only the summary gets the warning. Neither the prior
+source ID nor its integer-cents rule may appear. The IDs come from the write
+and list receipts, not the prompt. This checks the returned context, not host
+consumption or an agent's answer or patch. The second command checks sanitized
+replay data, not real host behavior.
+
 ## Run offline
 
 From the repository root (with the locked Rust dependencies already cached):

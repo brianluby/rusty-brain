@@ -38,17 +38,23 @@ fn exact_assertion_handles_missing_empty_order_and_duplicates() {
     assert_eq!(duplicate.duplicate_ids, [id(1).to_string()]);
 }
 
-/// Fresh production stores must reproduce the required gate and visible capability failures.
+/// Fresh production stores must reproduce the required gate and scored diagnostics.
 #[tokio::test]
 async fn real_engine_report_is_repeatable() {
     let first = rb_eval::assertion_precision::run_committed().await.unwrap();
     let second = rb_eval::assertion_precision::run_committed().await.unwrap();
     assert_eq!(first, second);
-    assert_eq!(first.fixture_sha256.len(), 64);
+    assert_eq!(
+        first.fixture_sha256,
+        "daf37ec3ca9aa76c350ed313655cc310add3ef54ef316e795ffd0e9343fe61e6"
+    );
     assert_eq!(first.required_cases, 3);
     assert_eq!(first.passed_required_cases, 3);
     assert!(first.precision_gate_passed);
-    assert!(!first.all_cases_passed);
+    assert_eq!(
+        first.all_cases_passed,
+        !first.cases.is_empty() && first.cases.iter().all(|case| case.passed)
+    );
 }
 
 /// Frozen labels must name seeded, current evidence inside the query's namespace.
@@ -131,14 +137,23 @@ fn offline_runner_reports_exact_sets_and_exits_for_the_gate() {
     assert_eq!(report["required_cases"], 3);
     assert_eq!(report["passed_required_cases"], 3);
     assert_eq!(report["precision_gate_passed"], true);
-    assert_eq!(report["all_cases_passed"], false);
-    assert_eq!(cases.len(), 6);
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/assertion_precision.json")).unwrap();
+    let labels = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), labels.len());
     let mut passed = 0;
-    for case in cases {
+    for (case, label) in cases.iter().zip(labels) {
+        assert_eq!(case["id"], label["id"]);
+        assert_eq!(case["gate_required"], label["gate_required"]);
         let queries = case["queries"].as_array().unwrap();
+        let expected_queries = label["queries"].as_array().unwrap();
+        assert_eq!(queries.len(), expected_queries.len());
         assert!(!queries.is_empty());
         let mut case_pass = true;
-        for query in queries {
+        for (query, label) in queries.iter().zip(expected_queries) {
+            assert_eq!(query["query"], label["query"]);
+            assert_eq!(query["limit"], label["limit"]);
+            assert_eq!(query["expected_ids"], label["expected_ids"]);
             let expected: std::collections::BTreeSet<_> = query["expected_ids"]
                 .as_array()
                 .unwrap()
@@ -174,9 +189,16 @@ fn offline_runner_reports_exact_sets_and_exits_for_the_gate() {
             case_pass &= exact;
         }
         assert_eq!(case["passed"], case_pass);
+        if label["gate_required"] == true {
+            assert!(case_pass, "{case}");
+        }
         passed += usize::from(case_pass);
     }
     assert_eq!(report["passed_cases"], passed);
+    assert_eq!(
+        report["all_cases_passed"],
+        !cases.is_empty() && passed == cases.len()
+    );
     assert_eq!(report["total_cases"], cases.len());
     assert_eq!(
         report["score"].as_f64().unwrap(),

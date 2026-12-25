@@ -45,10 +45,19 @@ impl AgentCli for ClaudeCodeCli {
         let session_id = opt_str(raw, "session_id");
         let event_name = opt_str(raw, "hook_event_name").unwrap_or_default();
         let event = match event_name.as_str() {
+            _ if raw.get("agent_id").is_some_and(|id| !id.is_null())
+                || raw.get("isSidechain").and_then(Value::as_bool) == Some(true)
+                || raw
+                    .get("sessionId")
+                    .is_some_and(|v| v.as_str() != session_id.as_deref()) =>
+            {
+                HookEvent::Other(String::new())
+            }
             "SessionStart" => HookEvent::SessionStart {
                 source: opt_str(raw, "source"),
             },
             "PostToolUse" => HookEvent::PostToolUse {
+                tool_call_id: crate::event::call_id(raw, "tool_use_id"),
                 tool_name: opt_str(raw, "tool_name").unwrap_or_default(),
                 tool_input: json_or_null(raw, "tool_input"),
                 tool_response: json_or_null(raw, "tool_response"),
@@ -163,6 +172,7 @@ mod tests {
         let ctx = cli().parse_input(&raw);
         match ctx.event {
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name,
                 tool_input,
                 tool_response,
@@ -172,6 +182,39 @@ mod tests {
                 assert_eq!(tool_response["success"], true);
             }
             other => panic!("expected PostToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_main_session_tool_events_carry_bounded_call_ids() {
+        let mut raw = serde_json::json!({
+            "hook_event_name":"PostToolUse", "tool_name":"Read", "session_id":"main",
+            "sessionId":"main", "agent_id":null, "isSidechain":false,
+            "tool_use_id":"a".repeat(128)
+        });
+        assert!(matches!(cli().parse_input(&raw).event,
+            HookEvent::PostToolUse { tool_call_id: Some(id), .. } if id == "a".repeat(128)));
+        for (field, value) in [
+            ("agent_id", serde_json::json!("child")),
+            ("isSidechain", serde_json::json!(true)),
+            ("sessionId", serde_json::json!("other")),
+        ] {
+            let mut foreign = raw.clone();
+            foreign[field] = value;
+            assert!(
+                matches!(cli().parse_input(&foreign).event, HookEvent::Other(_)),
+                "{field}"
+            );
+        }
+        for invalid in ["", "call id", "é", &"a".repeat(129)] {
+            raw["tool_use_id"] = serde_json::json!(invalid);
+            assert!(matches!(
+                cli().parse_input(&raw).event,
+                HookEvent::PostToolUse {
+                    tool_call_id: None,
+                    ..
+                }
+            ));
         }
     }
 

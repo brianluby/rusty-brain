@@ -13,6 +13,7 @@ use crate::transcript;
 /// the per-session capture buffer, `None` when the event carries no session id.
 /// Every flow returns `continue_execution: true`.
 pub async fn dispatch(
+    agent: rb_agents::AgentId,
     mut client: Option<&mut DaemonClient>,
     scratch: Option<&Scratch>,
     ctx: &HookContext,
@@ -25,15 +26,19 @@ pub async fn dispatch(
     ) {
         let inline = ctx.transcript_jsonl.clone();
         let path = ctx.transcript_path.clone();
+        let session = ctx.session_id.clone();
         tokio::task::spawn_blocking(move || {
+            let session = session.as_deref().filter(|id| !id.trim().is_empty())?;
             inline
                 .as_deref()
-                .map(|jsonl| transcript::digest_from_lines(jsonl.lines()))
-                .or_else(|| path.as_deref().map(transcript::read_digest))
+                .map(|jsonl| transcript::inline_digest(jsonl, agent, session))
+                .or_else(|| {
+                    path.as_deref()
+                        .map(|path| transcript::file_digest(path, agent, session))
+                })
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|_| Some(transcript::unavailable(agent)))
     } else {
         None
     };
@@ -61,10 +66,20 @@ pub async fn dispatch(
             .await
         }
         HookEvent::PostToolUse {
+            tool_call_id,
             tool_name,
             tool_input,
             tool_response,
-        } => capture::post_tool_use(scratch, tool_name, tool_input, tool_response).await,
+        } => {
+            capture::post_tool_use(
+                scratch,
+                tool_call_id.as_deref(),
+                tool_name,
+                tool_input,
+                tool_response,
+            )
+            .await
+        }
         // W3.1: a per-turn Stop stores nothing; the session fold is at SessionEnd.
         HookEvent::Stop {
             stop_hook_active, ..
@@ -121,7 +136,13 @@ mod tests {
 
     #[tokio::test]
     async fn other_event_is_noop_continue() {
-        let result = dispatch(None, None, &ctx(HookEvent::Other("Notification".into()))).await;
+        let result = dispatch(
+            rb_agents::AgentId::ClaudeCode,
+            None,
+            None,
+            &ctx(HookEvent::Other("Notification".into())),
+        )
+        .await;
         assert!(result.continue_execution);
         assert!(result.system_message.is_none());
     }
@@ -131,15 +152,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let scratch = Scratch::at(tmp.path().join("scratch.json"));
         let event = HookEvent::PostToolUse {
+            tool_call_id: Some("call-1".into()),
             tool_name: "Edit".to_string(),
             tool_input: serde_json::json!({"file_path": "/src/main.rs"}),
             tool_response: serde_json::json!("ok"),
         };
         // No client passed: PostToolUse never needs the daemon (zero memories).
-        let result = dispatch(None, Some(&scratch), &ctx(event)).await;
+        let result = dispatch(
+            rb_agents::AgentId::ClaudeCode,
+            None,
+            Some(&scratch),
+            &ctx(event),
+        )
+        .await;
         assert!(result.continue_execution);
         // Routed to post_tool_use: the file landed in the scratch (not a memory).
         assert_eq!(scratch.read().files, vec!["/src/main.rs"]);
+        assert!(scratch.read().outcomes[0].contains("[call=call-1]"));
     }
 
     #[tokio::test]
@@ -148,7 +177,7 @@ mod tests {
             last_assistant_message: Some("done".to_string()),
             stop_hook_active: false,
         };
-        let result = dispatch(None, None, &ctx(event)).await;
+        let result = dispatch(rb_agents::AgentId::ClaudeCode, None, None, &ctx(event)).await;
         assert!(result.continue_execution);
     }
 
@@ -160,6 +189,7 @@ mod tests {
         // No client (degraded): session_end folds but cannot store, so it
         // PRESERVES the buffer for a retry/resume rather than losing the turn.
         let result = dispatch(
+            rb_agents::AgentId::ClaudeCode,
             None,
             Some(&scratch),
             &ctx(HookEvent::SessionEnd { reason: None }),
@@ -179,6 +209,7 @@ mod tests {
         let scratch = Scratch::at(tmp.path().join("scratch.json"));
         scratch.append(scratch::Kind::File, "src/lib.rs");
         let result = dispatch(
+            rb_agents::AgentId::ClaudeCode,
             None,
             Some(&scratch),
             &ctx(HookEvent::SessionCheckpoint {

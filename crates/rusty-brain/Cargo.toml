@@ -39,11 +39,14 @@ tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
+tempfile = { workspace = true }
+libc = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
-tempfile = { workspace = true }
 anyhow = { workspace = true }
 # The end-to-end test launches the background anchor pass the way the
 # session-start hook does.

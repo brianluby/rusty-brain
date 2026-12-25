@@ -21,7 +21,8 @@ rusqlite = { workspace = true }
 sqlite-vec = { workspace = true }
 include_dir = { workspace = true }
 sha2 = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 chrono = { workspace = true }
 # site_id (meta key) seeding: one uuid v4 per database, generated at init.
 uuid = { workspace = true }

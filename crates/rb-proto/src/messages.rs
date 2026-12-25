@@ -300,6 +300,8 @@ pub enum Request {
     /// Reembed / NamespaceRename. Replies with `Response::Scrubbed`. Additive
     /// variant per the `NamespaceRename` precedent (no CONTRACT_VERSION bump).
     Scrub,
+    /// Admin-only checkpoint, never a sweep. Unknown daemons must reject it.
+    RetryCleanup,
     /// Record a usefulness signal about a recalled memory (W3.7 / F37): the
     /// distinct correctness/usefulness signal `access_count` is not (it counts
     /// "returned", not "useful"). Namespace-scoped like `Update`/`Link` (NOT an
@@ -492,17 +494,6 @@ pub struct RecallChannelTotals {
     pub graph_hits: u64,
 }
 
-/// Result of the truncating WAL checkpoint performed after a scrub.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScrubCheckpoint {
-    /// Whether a concurrent reader or writer prevented complete truncation.
-    pub busy: bool,
-    /// Frames observed in the WAL (`-1` when the database has no WAL).
-    pub log_frames: i64,
-    /// Frames copied into the main database (`-1` when there is no WAL).
-    pub checkpointed_frames: i64,
-}
-
 /// Typed result of a scrub request, including its at-rest checkpoint status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrubResult {
@@ -510,7 +501,7 @@ pub struct ScrubResult {
     pub redacted: u64,
     pub reembed_pending: u64,
     /// `None` when talking to an older daemon that predates checkpoint status.
-    pub wal_checkpoint: Option<ScrubCheckpoint>,
+    pub wal_checkpoint: Option<rb_types::WalCheckpointOutcome>,
     /// Checkpoint execution failure after the redaction transaction committed.
     pub wal_checkpoint_error: Option<String>,
 }
@@ -520,7 +511,9 @@ impl ScrubResult {
     #[must_use]
     pub fn plaintext_may_remain_in_wal(&self) -> bool {
         self.wal_checkpoint_error.is_some()
-            || self.wal_checkpoint.is_none_or(|checkpoint| checkpoint.busy)
+            || self
+                .wal_checkpoint
+                .is_none_or(|checkpoint| !checkpoint.complete(false))
     }
 }
 
@@ -567,10 +560,9 @@ pub enum Response {
         /// old peers, no contract-version bump (the `degraded` precedent).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         abstained: Option<rb_types::AbstainReason>,
-        /// Read-time corpus snapshot (Vikunja #62): pins the corpus a served
-        /// recall drew from (count, rowid-derived generation, last-write
-        /// epoch, fingerprint) so a preregistered eval run is reproducible.
-        /// Observability only — never a gate. Additive + skipped when absent.
+        /// Optional audit of persisted ranked inputs. Absent means unverified;
+        /// older producers could attach an unvalidated post-read triple. Only
+        /// compare known producers using the same scheme, store and namespace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<rb_types::CorpusSnapshot>,
     },
@@ -627,6 +619,13 @@ pub enum Response {
     /// Acknowledges a `Request::Link`. Additive variant; old clients never see
     /// it because they never send the request.
     Linked,
+    /// No item counts or lifecycle events: the writer only checkpointed.
+    CleanupRetried {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wal_checkpoint: Option<rb_types::WalCheckpointOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wal_checkpoint_error: Option<String>,
+    },
     /// Reply to `Request::Scrub` (W2.4): `redacted` of `scanned` rows had a
     /// secret removed; `reembed_pending` of those need a `reembed` pass to
     /// recompute their vector. Additive variant; old clients never see it.
@@ -636,7 +635,7 @@ pub enum Response {
         reembed_pending: u64,
         /// Additive and optional for old-daemon/new-client compatibility.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wal_checkpoint: Option<ScrubCheckpoint>,
+        wal_checkpoint: Option<rb_types::WalCheckpointOutcome>,
         /// Additive partial-success diagnostic when checkpoint execution failed
         /// after the redaction transaction committed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1317,6 +1316,7 @@ mod tests {
                 merge: true,
             },
             Request::Scrub,
+            Request::RetryCleanup,
             Request::Feedback {
                 id: MemoryId::new(),
                 kind: rb_types::FeedbackKind::Wrong,
@@ -1441,7 +1441,7 @@ mod tests {
                 scanned: 200,
                 redacted: 3,
                 reembed_pending: 2,
-                wal_checkpoint: Some(ScrubCheckpoint {
+                wal_checkpoint: Some(rb_types::WalCheckpointOutcome {
                     busy: false,
                     log_frames: 0,
                     checkpointed_frames: 0,
@@ -1530,6 +1530,24 @@ mod tests {
         // A `None` recall_channels keeps the pre-W1.0 byte shape (additive,
         // skip-serializing field), so old clients see an unchanged frame.
         assert_eq!(json, r#"{"result":"Pong","contract_version":1}"#);
+    }
+
+    #[test]
+    fn recall_audit_old_frame_does_not_invent_proof() {
+        let old = r#"{"result":"Recalled","results":[],"abstained":"no_candidates"}"#;
+        let response: Response = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            response,
+            Response::Recalled {
+                snapshot: None,
+                abstained: Some(rb_types::AbstainReason::NoCandidates),
+                ..
+            }
+        ));
+        assert!(serde_json::to_value(response)
+            .unwrap()
+            .get("snapshot")
+            .is_none());
     }
 
     #[test]
@@ -1890,6 +1908,43 @@ mod tests {
     }
 
     #[test]
+    fn retry_cleanup_is_distinct_from_destructive_requests() {
+        let request: Request =
+            serde_json::from_value(serde_json::json!({"op":"RetryCleanup"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"op":"RetryCleanup"})
+        );
+    }
+
+    #[test]
+    fn forget_checkpoint_fields_are_additive() {
+        for busy in [true, false] {
+            let row = serde_json::json!({"busy":busy, "log_frames":0, "checkpointed_frames":0});
+            let reply: Response = serde_json::from_value(serde_json::json!({
+                "result":"ForgetDone", "outcome":{"purged":2, "wal_checkpoint":row}
+            }))
+            .unwrap();
+            let encoded = serde_json::to_value(reply).unwrap();
+            assert_eq!(encoded["outcome"]["wal_checkpoint"], row);
+            assert_eq!(encoded["outcome"]["purged"], 2);
+        }
+        let failed: Response = serde_json::from_value(serde_json::json!({
+            "result":"ForgetDone", "outcome":{"purged":2, "failure":"cleanup unverified", "wal_checkpoint_error":"checkpoint failed"}
+        })).unwrap();
+        let encoded = serde_json::to_value(failed).unwrap();
+        assert_eq!(
+            encoded["outcome"]["wal_checkpoint_error"],
+            "checkpoint failed"
+        );
+        assert_eq!(encoded["outcome"]["failure"], "cleanup unverified");
+        let legacy: rb_types::ForgetOutcome = serde_json::from_str("{}").unwrap();
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("wal_checkpoint"));
+    }
+
+    #[test]
     fn forget_responses_round_trip_with_result_tag() {
         let planned = Response::ForgetPlanned {
             plan: rb_types::ForgetPlan {
@@ -1916,6 +1971,7 @@ mod tests {
                 total_eligible: 2,
                 remaining: 0,
                 failure: None,
+                ..Default::default()
             },
         };
         let json = serde_json::to_string(&done).unwrap();
@@ -2034,7 +2090,7 @@ mod tests {
             scanned: 10,
             redacted: 2,
             reembed_pending: 1,
-            wal_checkpoint: Some(ScrubCheckpoint {
+            wal_checkpoint: Some(rb_types::WalCheckpointOutcome {
                 busy: true,
                 log_frames: 7,
                 checkpointed_frames: 3,

@@ -215,7 +215,28 @@ pub struct ForgetPlan {
     pub total_eligible: u64,
 }
 
-/// What a sweep actually did (RET-2/RET-3).
+/// Result row from SQLite's truncating WAL checkpoint.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpointOutcome {
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
+impl WalCheckpointOutcome {
+    /// Only an explicitly in-memory store can treat "no WAL" as success.
+    #[must_use]
+    pub fn complete(self, in_memory: bool) -> bool {
+        !self.busy
+            && match (self.log_frames, self.checkpointed_frames) {
+                (0, 0) => true,
+                (-1, -1) => in_memory,
+                _ => false,
+            }
+    }
+}
+
+/// Committed logical changes. A hard sweep can commit and still fail cleanup.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForgetOutcome {
     #[serde(default)]
@@ -232,16 +253,17 @@ pub struct ForgetOutcome {
     /// Total eligible when the sweep started.
     #[serde(default)]
     pub total_eligible: u64,
-    /// Eligible memories left untouched by the per-pass bound (re-run hint).
+    /// Candidate work not processed, independent of WAL cleanup.
     #[serde(default)]
     pub remaining: u64,
-    /// Present when the pass stopped early: the error that aborted it AFTER
-    /// `archived`/`purged` items had already durably committed (each item is
-    /// its own transaction — a later failure never rolls back completed
-    /// work). The pass is re-runnable once the cause is fixed. Additive
-    /// field (PR #60 review).
+    /// Item, run or cleanup problems do not roll back earlier commits.
     #[serde(default)]
     pub failure: Option<String>,
+    /// Hard passes only. Missing status from an older daemon is unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_checkpoint: Option<WalCheckpointOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_checkpoint_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -408,6 +430,7 @@ mod tests {
             total_eligible: 9,
             remaining: 3,
             failure: Some("purge of x failed: injected".to_string()),
+            ..Default::default()
         };
         let json = serde_json::to_string(&outcome).unwrap();
         let back: ForgetOutcome = serde_json::from_str(&json).unwrap();

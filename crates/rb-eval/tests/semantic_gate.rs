@@ -32,6 +32,8 @@ async fn run_locked(
         .await
         .expect("strict replay covers every frozen document and query input");
     let query_fallbacks = engine.embedder().query_fallbacks();
+    assert_eq!(run.per_query.len(), corpus.golden_queries.len());
+    assert_eq!(run.report.degraded_queries, 0, "degraded frozen replay");
     (
         GateRun {
             run,
@@ -60,6 +62,7 @@ fn diagnostics(label: &str, run: &GateRun, corpus: &Corpus) -> serde_json::Value
     json!({
         "label": label,
         "report": run.run.report,
+        "queries": run.run.per_query.len(),
         "returned_rows": returned_rows,
         "returned_content_bytes": content_bytes,
         "approx_returned_content_tokens": content_bytes.div_ceil(4),
@@ -68,6 +71,26 @@ fn diagnostics(label: &str, run: &GateRun, corpus: &Corpus) -> serde_json::Value
         "offline_provider_requests": 0,
         "provider_cost_usd": 0.0,
     })
+}
+
+/// A missing query vector can still produce lexical hits without a substitution.
+#[tokio::test]
+async fn missing_development_query_counts_degradation_without_fallback() {
+    let mut corpus = rb_eval::load_committed_corpus().unwrap();
+    corpus.memories.truncate(1);
+    corpus.golden_queries.truncate(1);
+    corpus.dedup_clusters.clear();
+    let memory = &corpus.memories[0];
+    let query = &mut corpus.golden_queries[0];
+    query.query = format!("{} unrecordeddevelopmentprobe", memory.content);
+    query.expected = vec![memory.key.clone()];
+    query.grades.clear();
+    let engine =
+        rb_eval::build_engine_with(rb_eval::ReplayProvider::committed_strict().unwrap()).unwrap();
+    let run = run_corpus_with(&engine, &corpus).await.unwrap();
+    assert_eq!(run.per_query[0].channels.fts, 1);
+    assert_eq!(engine.embedder().query_fallbacks(), 0);
+    assert_eq!(json!(run.report)["degraded_queries"], 1);
 }
 
 #[tokio::test]

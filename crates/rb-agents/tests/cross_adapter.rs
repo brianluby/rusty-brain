@@ -80,7 +80,12 @@ fn all_five_adapters_normalize_post_tool_use_event_with_cli_native_tool_name() {
         let raw = post_tool_payload(id);
         let ctx = cli.parse_input(&raw);
         match ctx.event {
-            HookEvent::PostToolUse { tool_name, .. } => {
+            HookEvent::PostToolUse {
+                tool_name,
+                tool_call_id,
+                ..
+            } => {
+                assert_eq!(tool_call_id, None, "no fabricated call for {id:?}");
                 assert_eq!(tool_name, expected, "tool_name mismatch for {id:?}");
             }
             other => panic!("expected PostToolUse for {id:?}, got {other:?}"),

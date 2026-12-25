@@ -319,10 +319,15 @@ async fn full_flow_through_public_api() {
     assert_eq!(note.choice_key.as_deref(), Some("storage-backend"));
 
     // recall finds it.
-    let results = engine
-        .recall("writer", 10, &RecallFilter::default())
+    let outcome = engine
+        .recall_with_status("writer", 10, &RecallFilter::default())
         .await
         .unwrap();
+    assert!(
+        outcome.snapshot.is_none(),
+        "context-only backend cannot audit ranked recall"
+    );
+    let results = outcome.results;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].memory.id, id);
     assert_eq!(results[0].memory.choice_key, note.choice_key);

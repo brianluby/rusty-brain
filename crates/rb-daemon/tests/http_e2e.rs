@@ -16,7 +16,8 @@ use std::time::Duration;
 use rb_daemon::{Daemon, DaemonConfig, HttpListenerConfig, SharedEmbedder};
 use rb_embed::DeterministicProvider;
 use rb_proto::{Client, Request, Response};
-use rb_types::{MemoryType, Namespace};
+use rb_store::{SqliteStore, Store};
+use rb_types::{AbstainReason, MemoryId, MemoryType, Namespace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -42,12 +43,19 @@ struct RunningDaemon {
 
 impl RunningDaemon {
     async fn start(http: Option<HttpListenerConfig>) -> RunningDaemon {
-        let dir = tempdir();
-        let socket = dir.path().join("runtime").join("sock");
-        let db = dir.path().join("memory.db");
-        let cfg = DaemonConfig {
-            socket_path: socket.clone(),
-            db_path: db,
+        Self::configured(
+            http,
+            SharedEmbedder::new(DeterministicProvider::new(DIM)),
+            rb_engine::FusionMode::Linear,
+            None,
+        )
+        .await
+    }
+
+    fn config(dir: &tempfile::TempDir, http: Option<HttpListenerConfig>) -> DaemonConfig {
+        DaemonConfig {
+            socket_path: dir.path().join("runtime/sock"),
+            db_path: dir.path().join("memory.db"),
             read_pool_size: 4,
             jobs_config: rb_daemon::JobsConfig::default(),
             retention_policy: None,
@@ -57,10 +65,24 @@ impl RunningDaemon {
             abstain_threshold: None,
             write_gate: rb_types::WriteGateConfig::default(),
             http,
+        }
+    }
+
+    async fn configured(
+        http: Option<HttpListenerConfig>,
+        embedder: SharedEmbedder,
+        fusion_mode: rb_engine::FusionMode,
+        abstain_threshold: Option<f32>,
+    ) -> Self {
+        let dir = tempdir();
+        let cfg = DaemonConfig {
+            fusion_mode,
+            abstain_threshold,
+            ..Self::config(&dir, http)
         };
-        let daemon = Daemon::bind(cfg, SharedEmbedder::new(DeterministicProvider::new(DIM)))
-            .await
-            .unwrap();
+        let socket = cfg.socket_path.clone();
+        let mut daemon = Daemon::bind(cfg, embedder).await.unwrap();
+        daemon.set_audit_timeout_for_test(Duration::from_secs(5));
         let http_addr = daemon.http_addr();
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -97,6 +119,10 @@ impl RunningDaemon {
     }
 
     async fn stop(mut self) {
+        self.shutdown().await;
+    }
+
+    async fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -238,6 +264,83 @@ fn remember_request(content: &str) -> Request {
 // Off-by-default / bind validation
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn abstain_threshold_bind_rejects_invalid_before_admission() {
+    for accept in [false, true] {
+        for http in [false, true] {
+            for t in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                -0.1,
+                1.1,
+                0.0,
+                1.0,
+            ] {
+                let dir = tempdir();
+                let config = DaemonConfig {
+                    abstain_threshold: Some(t),
+                    fusion_mode: rb_engine::FusionMode::Rrf,
+                    ..RunningDaemon::config(&dir, http.then(HttpListenerConfig::default))
+                };
+                let provider = SharedEmbedder::new(DeterministicProvider::new(DIM));
+                let bound = if accept {
+                    Daemon::bind_accepting_model_change(config, provider).await
+                } else {
+                    Daemon::bind(config, provider).await
+                };
+                if t == 0.0 || t == 1.0 {
+                    let daemon = bound.unwrap();
+                    assert_eq!(daemon.http_addr().is_some(), http);
+                    daemon.run(async {}).await.unwrap();
+                } else {
+                    let err = bound.unwrap_err();
+                    assert!(
+                        matches!(err, rb_types::Error::InvalidArgument(msg) if msg.contains("[search] abstain_threshold"))
+                    );
+                    assert!(dir.path().read_dir().unwrap().next().is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn abstain_threshold_bind_rejects_invalid_before_model_cutover() {
+    let dir = tempdir();
+    let mut cfg = RunningDaemon::config(&dir, Some(HttpListenerConfig::default()));
+    cfg.abstain_threshold = Some(f32::NAN);
+    let db = cfg.db_path.clone();
+    let mut note = rb_types::MemoryNote::new(
+        Namespace::Global,
+        "Preserve the old embedding space".into(),
+        MemoryType::Insight,
+        5,
+    );
+    note.embedding_model = "old-model".into();
+    note.embedding_input_version = "v2-composite".into();
+    let vector = [1.0; DIM];
+    let old = SqliteStore::open_with_model(&db, DIM, "old-model").unwrap();
+    old.insert_memory(&note, Some(&vector)).unwrap();
+    drop(old);
+    let err = Daemon::bind_accepting_model_change(
+        cfg,
+        SharedEmbedder::new(DeterministicProvider::new(DIM * 2)),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, rb_types::Error::InvalidArgument(_)));
+    assert!(!dir.path().join("runtime").exists());
+    let old = SqliteStore::open_with_model(&db, DIM, "old-model").unwrap();
+    let stored = old.get_memory(&note.id).unwrap().unwrap();
+    assert_eq!(stored.embedding_model, note.embedding_model);
+    assert_eq!(stored.embedding_input_version, note.embedding_input_version);
+    assert_eq!(
+        old.vector_search(&Namespace::Global, &vector, 1).unwrap()[0].0,
+        note.id
+    );
+}
+
 /// SECURITY: no HTTP config means ZERO footprint — no TCP socket is bound and
 /// no listener task exists. The UDS path is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -290,8 +393,368 @@ async fn non_loopback_bind_fails_closed_at_daemon_bind() {
 // Op mirroring (parity with UDS)
 // ---------------------------------------------------------------------------
 
+// All documents are e0 except for an orthogonal control. Queries choose
+// their cosine with e0 directly, independent of lexical retrieval.
+struct CalibratedVectors;
+
+#[async_trait::async_trait]
+impl rb_embed::EmbeddingProvider for CalibratedVectors {
+    fn model_id(&self) -> &str {
+        "gate-fixture"
+    }
+
+    fn dim(&self) -> usize {
+        DIM
+    }
+
+    async fn embed(
+        &self,
+        texts: &[String],
+        kind: rb_embed::EmbedKind,
+    ) -> rb_types::Result<Vec<Vec<f32>>> {
+        texts
+            .iter()
+            .map(|text| {
+                let mut v = vec![0.0; DIM];
+                match kind {
+                    rb_embed::EmbedKind::Document => {
+                        v[if text.starts_with("orthogonal") { 2 } else { 0 }] = 1.0
+                    }
+                    rb_embed::EmbedKind::Query => match text.as_str() {
+                        "lantern" => return Err(rb_types::Error::Embedding("offline".into())),
+                        "strong" => v[0] = 1.0,
+                        "floor" => v[1] = 1.0,
+                        "weak" => {
+                            v[0] = 0.2;
+                            v[1] = 0.96_f32.sqrt();
+                        }
+                        other => panic!("unexpected query {other}"),
+                    },
+                }
+                Ok(v)
+            })
+            .collect()
+    }
+}
+
+async fn seed_hit(uds: &mut Client, text: &str, confidence: f32) -> MemoryId {
+    uds.remember(
+        text.into(),
+        None,
+        MemoryType::Insight,
+        5,
+        vec![],
+        vec![],
+        vec![],
+        Some(confidence),
+    )
+    .await
+    .unwrap()
+}
+
+async fn recall_routes(
+    daemon: &RunningDaemon,
+    uds: &mut Client,
+    query: &str,
+    filter: rb_types::RecallFilter,
+) -> Vec<(Vec<rb_types::SearchResult>, bool, Option<AbstainReason>)> {
+    let start = std::time::Instant::now();
+    let (hits, degraded, reason, _) = uds
+        .recall_filtered_with_status(query.into(), filter.clone(), 10)
+        .await
+        .unwrap();
+    eprintln!("latency_us uds {}", start.elapsed().as_micros());
+    let mut routes = vec![(hits, degraded, reason)];
+    let mut req = recall_request(query);
+    if let Request::Recall { filter: f, .. } = &mut req {
+        *f = filter;
+    }
+    for (path, json) in [
+        ("/recall", shortcut_body(&req)),
+        ("/ops", op_json(&req).to_string()),
+    ] {
+        let start = std::time::Instant::now();
+        let (status, body) = post_json(daemon.http_addr(), path, &json).await;
+        assert_eq!(status, 200, "{body}");
+        let Response::Recalled {
+            results,
+            degraded,
+            abstained,
+            ..
+        } = serde_json::from_str(&body).unwrap()
+        else {
+            panic!("unexpected response: {body}");
+        };
+        eprintln!("latency_us {path} {}", start.elapsed().as_micros());
+        routes.push((results, degraded, abstained));
+    }
+    routes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abstain_threshold_transport_matrix() {
+    use rb_engine::FusionMode::{Linear, Rrf};
+    let mut failures = Vec::new();
+    for (fusion, threshold, weak, strong) in [
+        (Linear, None, false, true),
+        (Linear, Some(0.22), false, true),
+        (Linear, Some(0.0), true, true),
+        (Linear, Some(0.18), true, true),
+        (Linear, Some(1.0), false, false),
+        (Rrf, None, true, true),
+        (Rrf, Some(0.0), true, true),
+        (Rrf, Some(1.0), true, true),
+    ] {
+        let start = std::time::Instant::now();
+        let mut daemon = RunningDaemon::configured(
+            Some(HttpListenerConfig::default()),
+            SharedEmbedder::new(CalibratedVectors),
+            fusion,
+            threshold,
+        )
+        .await;
+        let mut uds = Client::connect(&daemon.socket, Namespace::Global)
+            .await
+            .unwrap();
+        eprintln!("latency_us cold {}", start.elapsed().as_micros());
+        for (hits, degraded, reason) in
+            recall_routes(&daemon, &mut uds, "weak", Default::default()).await
+        {
+            assert!(hits.is_empty() && !degraded);
+            assert_eq!(reason, Some(AbstainReason::NoCandidates));
+        }
+        let id = seed_hit(&mut uds, "a cobalt lantern", 1.0).await;
+        let mut expected_credits = 0;
+        for (query, serve) in [("weak", weak), ("strong", strong), ("floor", fusion == Rrf)] {
+            let routes = recall_routes(&daemon, &mut uds, query, Default::default()).await;
+            for (path, (hits, degraded, reason)) in
+                ["uds", "/recall", "/ops"].into_iter().zip(routes)
+            {
+                let ids = hits.iter().map(|hit| &hit.memory.id).collect::<Vec<_>>();
+                eprintln!("{fusion:?} {threshold:?} {path} {query}: {ids:?} {reason:?}");
+                assert!(!degraded);
+                if serve {
+                    assert_eq!(ids, [&id]);
+                    assert!(reason.is_none());
+                    let channels = &hits[0].channels;
+                    assert!(channels.vector && !channels.fts && !channels.graph);
+                    expected_credits += 1;
+                } else if !hits.is_empty() || reason != Some(AbstainReason::BelowThreshold) {
+                    failures.push(format!(
+                        "{fusion:?} {threshold:?} {query} {path}: {ids:?} {reason:?}"
+                    ));
+                }
+            }
+        }
+        if fusion == Rrf {
+            let other = seed_hit(&mut uds, "orthogonal census", 1.0).await;
+            for (hits, degraded, reason) in
+                recall_routes(&daemon, &mut uds, "strong", Default::default()).await
+            {
+                assert!(!degraded && reason.is_none());
+                assert_eq!(
+                    hits.iter().map(|r| &r.memory.id).collect::<Vec<_>>(),
+                    [&id, &other]
+                );
+                expected_credits += 1;
+            }
+        }
+        drop(uds);
+        daemon.shutdown().await;
+        let db = SqliteStore::open(&daemon._dir.path().join("memory.db"), DIM).unwrap();
+        let actual = db.get_memory(&id).unwrap().unwrap().access_count;
+        if actual != expected_credits {
+            failures.push(format!(
+                "{fusion:?} {threshold:?}: {actual} credits instead of {expected_credits}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abstain_threshold_transport_opt_out_preserves_eligibility_and_labels() {
+    let mut daemon = RunningDaemon::configured(
+        Some(HttpListenerConfig::default()),
+        SharedEmbedder::new(CalibratedVectors),
+        rb_engine::FusionMode::Linear,
+        Some(0.0),
+    )
+    .await;
+    let mut uds = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    let id = seed_hit(&mut uds, "a cobalt lantern", 1.0).await;
+    let low = seed_hit(&mut uds, "abandoned staircase", 0.0).await;
+    let floor = seed_hit(&mut uds, "orthogonal census", 1.0).await;
+    let dependency = seed_hit(&mut uds, "retired manual", 1.0).await;
+    uds.link(
+        id.clone(),
+        floor.clone(),
+        rb_types::LinkType::Contradicts,
+        None,
+    )
+    .await
+    .unwrap();
+    uds.link(
+        id.clone(),
+        dependency.clone(),
+        rb_types::LinkType::DerivedFrom,
+        None,
+    )
+    .await
+    .unwrap();
+    uds.delete(dependency).await.unwrap();
+    let mut req = remember_request("unattributed archive");
+    if let Request::Remember { legacy_unknown, .. } = &mut req {
+        *legacy_unknown = Some(true);
+    }
+    let Response::Remembered { id: legacy, .. } = uds.request(req).await.unwrap() else {
+        panic!("legacy seed rejected");
+    };
+    let (status, body) = post_json(
+        daemon.http_addr(),
+        "/remember",
+        &shortcut_body(&remember_request("hostile decoy")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let Response::Remembered { id: http, .. } = serde_json::from_str(&body).unwrap() else {
+        panic!("HTTP seed rejected: {body}");
+    };
+    let mut foreign = Client::connect(&daemon.socket, Namespace::Project("other".into()))
+        .await
+        .unwrap();
+    let other = seed_hit(&mut foreign, "foreign decoy", 1.0).await;
+    drop(foreign);
+    let filter = rb_types::RecallFilter {
+        types: vec![MemoryType::BugFix],
+        ..Default::default()
+    };
+    for (hits, degraded, reason) in recall_routes(&daemon, &mut uds, "weak", filter).await {
+        assert!(hits.is_empty() && !degraded);
+        assert_eq!(reason, Some(AbstainReason::FilterExcluded));
+    }
+    for (hits, degraded, reason) in
+        recall_routes(&daemon, &mut uds, "weak", Default::default()).await
+    {
+        assert!(!degraded && reason.is_none());
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.memory.id, id);
+        assert!(hit.memory.contested && hit.dependency_review);
+        assert!(!hit.stale && hit.stale_reason.is_none());
+        assert!(hit.channels.vector && !hit.channels.fts && !hit.channels.graph);
+    }
+    drop(uds);
+    daemon.shutdown().await;
+    let db = SqliteStore::open(&daemon._dir.path().join("memory.db"), DIM).unwrap();
+    assert_eq!(db.get_memory(&id).unwrap().unwrap().access_count, 3);
+    for excluded in [low, floor, legacy, http, other] {
+        assert_eq!(db.get_memory(&excluded).unwrap().unwrap().access_count, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abstain_threshold_degraded_gate() {
+    for threshold in [None, Some(1.0)] {
+        let mut daemon = RunningDaemon::configured(
+            Some(HttpListenerConfig::default()),
+            SharedEmbedder::new(CalibratedVectors),
+            rb_engine::FusionMode::Linear,
+            threshold,
+        )
+        .await;
+        let mut uds = Client::connect(&daemon.socket, Namespace::Global)
+            .await
+            .unwrap();
+        let id = seed_hit(&mut uds, "a cobalt lantern", 1.0).await;
+        let routes = recall_routes(&daemon, &mut uds, "lantern", Default::default()).await;
+        drop(uds);
+        daemon.shutdown().await;
+        let db = SqliteStore::open(&daemon._dir.path().join("memory.db"), DIM).unwrap();
+        assert_eq!(
+            db.get_memory(&id).unwrap().unwrap().access_count,
+            if threshold.is_none() { 3 } else { 0 }
+        );
+        for (hits, degraded, reason) in routes {
+            assert!(degraded);
+            if threshold.is_none() {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].memory.id, id);
+                assert!(hits[0].channels.fts && !hits[0].channels.vector);
+                assert!(reason.is_none());
+            } else {
+                assert!(hits.is_empty());
+                assert_eq!(reason, Some(AbstainReason::DegradedBackend));
+            }
+        }
+    }
+}
+
 /// PRD acceptance: `POST /recall` returns the same ranked results as the same
 /// recall over UDS, and the generic `/ops` mirror agrees with the shortcut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recall_audit_shortcut_and_ops_omit_unavailable_evidence() {
+    let daemon = RunningDaemon::start(Some(HttpListenerConfig::default())).await;
+    let addr = daemon.http_addr();
+    let mut client = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    let query = "database checkpoint policy";
+    let id = client
+        .remember(
+            query.into(),
+            None,
+            MemoryType::Insight,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let db = daemon._dir.path().join("memory.db");
+    let store = SqliteStore::open(&db, DIM).unwrap();
+    let expected =
+        serde_json::to_value(store.recall_snapshot(&Namespace::Global).unwrap()).unwrap();
+    assert_eq!(expected["memories"], 1);
+    for verified in [true, false] {
+        if !verified {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("DELETE FROM recall_revision", [])
+                .unwrap();
+        }
+        for refused in [false, true] {
+            let mut req = recall_request(query);
+            if let Request::Recall { tags, .. } = &mut req {
+                if refused {
+                    tags.push("excluded".into());
+                }
+            }
+            for (path, body) in [
+                ("/recall", shortcut_body(&req)),
+                ("/ops", op_json(&req).to_string()),
+            ] {
+                let (status, body) = post_json(addr, path, &body).await;
+                assert_eq!(status, 200, "{body}");
+                let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(data.get("snapshot"), verified.then_some(&expected));
+                if refused {
+                    assert_eq!(data["abstained"], "filter_excluded");
+                    assert_eq!(data["results"], serde_json::json!([]));
+                } else {
+                    assert_eq!(data["results"][0]["memory"]["id"], id.to_string());
+                    assert_eq!(data["results"][0]["channels"]["fts"], true);
+                }
+            }
+        }
+    }
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_recall_matches_uds_recall() {
     let daemon = RunningDaemon::start(Some(HttpListenerConfig::default())).await;
