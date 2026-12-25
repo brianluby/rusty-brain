@@ -14,4 +14,4 @@ concurrency:
 
 jobs:
   verify:
-    uses: brianluby/armorer-workflows/.github/workflows/rust-ci.yml@e5e9c0d31baff87e357046d81068b646a39a9f23
+    uses: brianluby/armorer-workflows/.github/workflows/rust-ci.yml@14ef592c80382268778389ae49b8f5b332e5c36a
