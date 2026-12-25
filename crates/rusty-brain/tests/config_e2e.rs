@@ -20,6 +20,20 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+#[path = "support/abstention.rs"]
+mod abstention;
+
+#[tokio::test]
+async fn abstain_threshold_auto_start() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            kill_daemon(&self.0);
+        }
+    }
+    abstention::run_cases(|_, socket| Cleanup(socket.to_owned()), false).await;
+}
+
 /// Write `text` as the config file under `confdir` (an XDG_CONFIG_HOME root).
 fn write_config(confdir: &Path, text: &str) {
     let dir = confdir.join("rusty-brain");

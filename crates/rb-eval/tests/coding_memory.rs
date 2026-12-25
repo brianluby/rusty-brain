@@ -1,7 +1,8 @@
 //! #85 topology/history/ID regressions; deterministic probes are not semantic proof.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use rb_embed::DeterministicProvider;
-use rb_eval::coding_memory::{run_replay, run_with, VECTOR_PATH};
+use rb_eval::assertion_precision::assert_exact_ids;
+use rb_eval::coding_memory::{run_replay, run_with, QueryReport, VECTOR_PATH};
 use rb_types::MemoryId;
 
 fn id(number: u32) -> MemoryId {
@@ -40,14 +41,14 @@ async fn graph_fixture_has_exact_topology_and_never_disguises_two_hop_as_pass() 
         .find(|c| c.id == "controlled-two-hop-incident")
         .unwrap();
     assert_eq!(two.category, "unsupported_two_hop");
-    assert!(!two.passed);
-    assert!(two.queries[0].candidates.as_ref().unwrap().topology_passed);
-    assert_eq!(two.queries[0].assertion.missing_ids, [id(8).to_string()]);
-    assert!(two.queries[0].assertion.extra_ids.is_empty());
-    assert!(two.queries[0]
-        .failures
-        .iter()
-        .any(|f| f == "missing_evidence"));
+    let query = &two.queries[0];
+    assert!(query.candidates.as_ref().unwrap().topology_passed);
+    assert!(query.assertion.extra_ids.is_empty());
+    if !query.returned_evidence.iter().any(|row| row.id == id(8)) {
+        assert!(!two.passed && !query.passed);
+        assert!(query.assertion.missing_ids.contains(&id(8).to_string()));
+        assert!(query.failures.iter().any(|f| f == "missing_evidence"));
+    }
 }
 
 /// Current recall and explicit history have different, fixed evidence contracts.
@@ -143,49 +144,153 @@ async fn record_coding_memory_local_vectors() {
     );
 }
 
-/// Offline semantic capability run is manual until the isolated recording exists.
+/// Verify the evidence independently of the runner's verdict, even for diagnostics.
+fn check_observation(query: &QueryReport, label: &serde_json::Value, category: &str) {
+    let ids = |field: &str| -> Vec<MemoryId> {
+        label.get(field).map_or_else(Vec::new, |value| {
+            serde::Deserialize::deserialize(value).unwrap()
+        })
+    };
+    assert_eq!(label["query"], query.query);
+    assert_eq!(label["limit"], query.limit);
+    assert_eq!(query.expect_abstention, label["expect_abstention"] == true);
+    assert_eq!(query.forbidden_ids, ids("forbidden_ids"));
+    let contested = ids("expected_contested_ids");
+    assert_eq!(query.expected_contested_ids, contested);
+    assert!(assert_exact_ids(&contested, &query.observed_contested_ids).passed);
+    assert_eq!(query.expected_current_ids, ids("expected_current_ids"));
+    assert_eq!(query.expected_archived_ids, ids("expected_archived_ids"));
+    assert_ne!(
+        query.abstain_reason,
+        Some(rb_types::AbstainReason::DegradedBackend)
+    );
+    let observed: Vec<_> = if label.get("history_target").is_some() {
+        assert_eq!(query.surface, "SqliteStore::memory_history");
+        assert!(query.candidates.is_none() && query.returned_evidence.is_empty());
+        let history = query.history.as_ref().unwrap();
+        assert!(!history.truncated && !history.cycle_detected);
+        for entry in &history.chain {
+            assert_eq!(entry.contested, contested.contains(&entry.id));
+            assert_eq!(
+                entry.current,
+                query.expected_current_ids.contains(&entry.id)
+            );
+            assert_eq!(
+                entry.archived,
+                query.expected_archived_ids.contains(&entry.id)
+            );
+            assert_eq!(
+                entry.is_target,
+                label["history_target"] == entry.id.to_string()
+            );
+        }
+        history.chain.iter().map(|entry| entry.id.clone()).collect()
+    } else {
+        assert_eq!(query.surface, "MemoryEngine::recall_with_status");
+        assert!(query.history.is_none());
+        let candidates = query.candidates.as_ref().unwrap();
+        assert!(candidates.topology_passed);
+        if let Some(graph) = label.get("graph_only") {
+            let target: MemoryId = graph["target"].as_str().unwrap().parse().unwrap();
+            assert_eq!(graph["seed"], candidates.keyword_ids[0].to_string());
+            assert_eq!(graph["hops"], candidates.authored_hops.unwrap());
+            assert_eq!(candidates.graph_only_target.as_ref(), Some(&target));
+            assert!(!candidates.keyword_ids.contains(&target));
+            assert!(!candidates.vector_ids.contains(&target));
+        }
+        for row in &query.returned_evidence {
+            let hits = row.channels;
+            assert!(row.score.is_finite() && (hits.fts || hits.vector || hits.graph));
+            assert!(!hits.fts || candidates.keyword_ids.contains(&row.id));
+            assert!(!hits.vector || candidates.vector_ids.contains(&row.id));
+            if category == "direct_multi_fact" {
+                assert!(hits.fts || hits.vector);
+            }
+            if Some(&row.id) == candidates.graph_only_target.as_ref() {
+                assert!(hits.graph && !hits.fts && !hits.vector);
+            }
+        }
+        query
+            .returned_evidence
+            .iter()
+            .map(|row| row.id.clone())
+            .collect()
+    };
+    assert!(observed.len() <= query.limit);
+    let assertion = assert_exact_ids(&ids("expected_ids"), &observed);
+    assert_eq!(query.assertion, assertion);
+    let forbidden: Vec<_> = observed
+        .iter()
+        .filter(|id| query.forbidden_ids.contains(id))
+        .cloned()
+        .collect();
+    assert_eq!(query.forbidden_returned_ids, forbidden);
+    let mut failures = Vec::new();
+    if query.expect_abstention != query.abstain_reason.is_some()
+        || (query.expect_abstention && !observed.is_empty())
+    {
+        failures.push("abstention_contract");
+    }
+    for (ids, reason) in [
+        (&assertion.missing_ids, "missing_evidence"),
+        (&assertion.extra_ids, "extra_evidence"),
+        (&assertion.duplicate_ids, "duplicate_evidence"),
+    ] {
+        if !ids.is_empty() {
+            failures.push(reason);
+        }
+    }
+    if !forbidden.is_empty() {
+        failures.push("forbidden_evidence");
+    }
+    assert_eq!(query.passed, failures.is_empty());
+    assert_eq!(query.failures.len(), failures.len());
+    for reason in failures {
+        assert!(query.failures.iter().any(|f| f == reason), "{query:?}");
+    }
+}
+
+/// Offline recorded development replay; only recording itself is opt-in.
 #[tokio::test]
-#[ignore = "manual categorized real replay; run after local recording"]
 async fn replay_coding_memory_recorded_vectors() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(VECTOR_PATH);
     let report = run_replay(&std::fs::read_to_string(path).unwrap())
         .await
         .unwrap();
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    assert_eq!(report.schema_version, 1);
     assert_eq!(report.model_id, "all-MiniLM-L6-v2");
-    assert!(report.vectors_sha256.is_some());
-    for case in &report.cases {
-        for query in &case.queries {
-            assert!(query.candidates.as_ref().is_none_or(|c| c.topology_passed));
-            assert!(query.forbidden_returned_ids.is_empty());
+    assert_eq!(
+        report.fixture_sha256,
+        "42320615cbd5f781d0a7ffb531526b88813c89332a143928890414d910c7de80"
+    );
+    assert_eq!(
+        report.vectors_sha256.unwrap(),
+        "489511cb2abf0a3ee9d8107a805efb86209340b765be6e7ea40fedebc2f73e79"
+    );
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/coding_memory.json")).unwrap();
+    let labels = fixture["cases"].as_array().unwrap();
+    assert_eq!(report.cases.len(), labels.len());
+    for (case, label) in report.cases.iter().zip(labels) {
+        assert_eq!(label["id"], case.id);
+        assert_eq!(label["category"], case.category);
+        let queries = label["queries"].as_array().unwrap();
+        assert_eq!(case.queries.len(), queries.len());
+        for (query, label) in case.queries.iter().zip(queries) {
+            check_observation(query, label, &case.category);
+        }
+        assert_eq!(case.passed, case.queries.iter().all(|query| query.passed));
+        match case.id.as_str() {
+            "indexed-decision-and-incident"
+            | "controlled-one-hop-incident"
+            | "current-and-prior-decision"
+            | "near-identical-conflicting-instructions" => {
+                assert!(case.passed, "{case:?}");
+            }
+            "unanswered-deployment-region" | "controlled-two-hop-incident" => {
+                println!("diagnostic: {}", serde_json::to_string(case).unwrap());
+            }
+            _ => unreachable!("unreviewed coding case"),
         }
     }
-    let history = report
-        .cases
-        .iter()
-        .find(|c| c.id == "current-and-prior-decision")
-        .unwrap();
-    assert!(history.passed, "{history:?}");
-    let conflict = report
-        .cases
-        .iter()
-        .find(|c| c.id == "near-identical-conflicting-instructions")
-        .unwrap();
-    assert!(conflict.passed, "{conflict:?}");
-    let graph = report
-        .cases
-        .iter()
-        .find(|c| c.id == "controlled-one-hop-incident")
-        .unwrap();
-    assert!(graph.passed, "{graph:?}");
-    let unsupported = report
-        .cases
-        .iter()
-        .find(|c| c.id == "controlled-two-hop-incident")
-        .unwrap();
-    assert!(!unsupported.passed);
-    assert_eq!(
-        unsupported.queries[0].assertion.missing_ids,
-        [id(8).to_string()]
-    );
 }

@@ -150,6 +150,7 @@ struct Observed {
     content: Option<String>,
     context: Option<String>,
     remembers: Vec<RememberObs>,
+    last_stderr: String,
 }
 
 /// One Remember the mock observed: its folded `content`, the `supersedes` id it
@@ -342,9 +343,15 @@ fn observe_sequence_impl(
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     let mut last_stdout = String::new();
+    let mut last_stderr = String::new();
     for event in events {
         let mut cmd = hooks_command();
         cmd.args(["--agent", agent])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("RUSTY_BRAIN_LOG", "warn")
             .env("RUSTY_BRAIN_SOCKET", &socket_str)
             .env("XDG_CACHE_HOME", dir.path());
         if let Some(ns) = namespace {
@@ -365,6 +372,7 @@ fn observe_sequence_impl(
         let output = child.wait_with_output().expect("wait for output");
         assert!(output.status.success(), "must exit 0");
         last_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        last_stderr = String::from_utf8_lossy(&output.stderr).to_string();
     }
 
     // Every hook invocation has run: tell the mock to stop accepting. Dropping
@@ -372,9 +380,10 @@ fn observe_sequence_impl(
     // never hangs.
     let _ = shutdown_tx.send(());
 
-    let observed = rx
+    let mut observed = rx
         .recv_timeout(std::time::Duration::from_secs(12))
-        .unwrap_or_default();
+        .expect("hook sequence daemon must finish");
+    observed.last_stderr = last_stderr;
     let _ = server.join();
     let _: PathBuf = socket; // keep tempdir alive until here
     (observed, last_stdout)
@@ -520,17 +529,14 @@ fn session_end_folds_post_tool_use_scratch_into_one_summary() {
 fn omp_shutdown_folds_inline_goals_and_decisions_redacted_before_store() {
     let project = tempfile::tempdir().unwrap();
     let transcript = [
-        serde_json::json!({"message": {
+        serde_json::json!({"capture_window":{"version":1,"adapter":"omp","session_id":"omp-inline","coverage":"partial","incomplete":true,"reason":"bounded","selected_entries":2}}),
+        serde_json::json!({"type":"message","capture_order":0,"capture_origin":"human","content_complete":true,"message": {
             "role": "user",
             "content": "Add a café search index; password=hunter2",
         }}),
-        serde_json::json!({"message": {
+        serde_json::json!({"type":"message","capture_order":1,"capture_origin":"assistant","content_complete":true,"message": {
             "role": "assistant",
             "content": [{"type": "text", "text": "We decided to use SQLite; key AKIAABCDEFGHIJKLMNOP"}],
-        }}),
-        serde_json::json!({"message": {
-            "role": "toolResult",
-            "content": [{"type": "text", "text": "We decided to persist tool-output-poison"}],
         }}),
     ].iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n");
     // The largest permitted inline transcript must still fold without a file.
@@ -564,6 +570,92 @@ fn omp_shutdown_folds_inline_goals_and_decisions_redacted_before_store() {
         std::fs::read_dir(project.path()).unwrap().next().is_none(),
         "inline transcripts must not create a transcript file"
     );
+}
+
+#[test]
+fn link_failure_log_discloses_only_counts() {
+    // The test daemon does not implement Link. Its non-Link answer leaves
+    // the summary intact and the client reports the missing edges on stderr.
+    let (observed, _) = observe_sequence_impl(
+        &[
+            REAL_SESSION_START,
+            REAL_POST_TOOL_USE_WRITE,
+            REAL_SESSION_END,
+        ],
+        Some("rb-it-link-failure"),
+        "claude-code",
+        false,
+        stocked_corpus(),
+    );
+    assert_eq!(observed.remembers.len(), 1);
+    let warning = &observed.last_stderr;
+    let warning: String = warning
+        .split('\x1b')
+        .enumerate()
+        .filter_map(|(index, chunk)| {
+            if index == 0 {
+                Some(chunk)
+            } else {
+                chunk.split_once('m').map(|(_, text)| text)
+            }
+        })
+        .collect();
+    assert!(
+        warning.contains("linked=0") && warning.contains("wanted=2"),
+        "{warning}"
+    );
+    assert!(
+        !warning.contains(&observed.remembers[0].issued_id),
+        "{warning}"
+    );
+}
+
+#[test]
+fn summary_admission_skips_unavailable_and_injected_only_history() {
+    let project = tempfile::tempdir().unwrap();
+    let event = |transcript: String| {
+        serde_json::json!({
+            "type": "session_shutdown", "session_id": "admission", "cwd": project.path(),
+            "transcript_jsonl": transcript,
+        })
+        .to_string()
+    };
+    let message = |origin: &str, role: &str, content: &str| {
+        let header = serde_json::json!({"capture_window": {
+            "version": 1, "adapter": "omp", "session_id": "admission", "coverage": "partial",
+            "incomplete": true, "reason": "bounded", "selected_entries": 1
+        }});
+        let entry = serde_json::json!({
+            "type": "message", "capture_order": 0, "capture_origin": origin, "content_complete": true,
+            "message": {"role": role, "content": content}
+        });
+        event(format!("{header}\n{entry}"))
+    };
+    let events = [
+        event(
+            serde_json::json!({"capture_window":{"adapter":"omp","incomplete":true}}).to_string(),
+        ),
+        message(
+            "human",
+            "user",
+            "<system-reminder>Decision: copied</system-reminder>",
+        ),
+        message("assistant", "assistant", "All tests passed"),
+        message("human", "user", "Add a search index"),
+    ];
+    let (observed, stdout) = observe_sequence_collecting_remembers(
+        &events.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some("rb-it-admission"),
+        "omp",
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap()["continue"],
+        true
+    );
+    assert_eq!(observed.remembers.len(), 1, "{:?}", observed.remembers);
+    let summary = &observed.remembers[0].content;
+    assert!(summary.contains("Add a search index"), "{summary}");
+    assert!(!summary.contains("copied") && !summary.contains("All tests passed"));
 }
 
 #[test]
@@ -786,15 +878,14 @@ fn codex_apply_patch_post_tool_use_captures_every_edited_file() {
 
 #[test]
 fn opencode_second_session_idle_supersedes_the_first_checkpoint() {
-    // Gap A multi-fire safety: two `session.idle` events => two SessionCheckpoint
-    // folds. The second must SUPERSEDE the first (one live summary, not two):
-    // checkpoint #1 RETAINS the scratch, checkpoint #2 re-folds it and points
-    // `supersedes` at #1's issued id. This is why `session.idle` maps to a
-    // (multi-fire-safe) checkpoint rather than a once-per-session SessionEnd.
+    // Repeated idle is not new work; only a changed observation supersedes.
+    let later = OPENCODE_TOOL_EXECUTE_AFTER.replace("echo hi", "echo later");
     let (observed, _stdout) = observe_sequence_collecting_remembers(
         &[
             OPENCODE_TOOL_EXECUTE_AFTER,
             OPENCODE_SESSION_IDLE,
+            OPENCODE_SESSION_IDLE,
+            &later,
             OPENCODE_SESSION_IDLE,
         ],
         Some("rb-it-opencode-supersede"),
@@ -803,7 +894,7 @@ fn opencode_second_session_idle_supersedes_the_first_checkpoint() {
     assert_eq!(
         observed.remembers.len(),
         2,
-        "two session.idle checkpoints must produce exactly two Remembers, got {:?}",
+        "three idle checkpoints with two distinct observations: {:?}",
         observed.remembers
     );
     assert_eq!(
@@ -818,7 +909,8 @@ fn opencode_second_session_idle_supersedes_the_first_checkpoint() {
     // The retained scratch feeds the second fold too: the command persists into
     // the superseding summary (one progressively-complete memory, not a reset).
     assert!(
-        observed.remembers[1].content.contains("echo hi"),
+        observed.remembers[1].content.contains("echo hi")
+            && observed.remembers[1].content.contains("echo later"),
         "the superseding summary must still carry the folded command: {}",
         observed.remembers[1].content
     );
@@ -1152,10 +1244,15 @@ fn real_post_tool_use_write_fixture_parses_exactly() {
     assert_common_context(&ctx);
     match ctx.event {
         HookEvent::PostToolUse {
+            tool_call_id,
             tool_name,
             tool_input,
             tool_response,
         } => {
+            assert_eq!(
+                tool_call_id.as_deref(),
+                Some("toolu_01GMidqRZHsvuRQHrbLhTyoA")
+            );
             assert_eq!(tool_name, "Write");
             assert_eq!(
                 tool_input,
@@ -1226,12 +1323,11 @@ fn real_session_end_fixture_parses_as_session_end() {
     );
 }
 
-/// Exercise actual hook processes against a disposable store, not canned context.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessions() {
+async fn start_context_daemon(
+    dir: &tempfile::TempDir,
+    threshold: Option<f32>,
+) -> (PathBuf, rb_daemon::Daemon) {
     use rb_daemon::{Daemon, DaemonConfig, JobsConfig, SharedEmbedder};
-    use rb_types::{MemoryType, MemoryUpdates, Namespace};
-    let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime/sock");
     let config = DaemonConfig {
         socket_path: socket.clone(),
@@ -1242,7 +1338,7 @@ async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessi
         request_idle_timeout: None,
         enrich: None,
         fusion_mode: rb_daemon::FusionMode::Linear,
-        abstain_threshold: None,
+        abstain_threshold: threshold,
         write_gate: Default::default(),
         http: None,
     };
@@ -1252,6 +1348,152 @@ async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessi
     )
     .await
     .unwrap();
+    (socket, daemon)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fact_retry_checkpoint_adoption_and_correction_have_exact_sqlite_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = start_context_daemon(&dir, None).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client =
+        rb_proto::Client::connect(&socket, rb_types::Namespace::Project("context96".into()))
+            .await
+            .unwrap();
+    let path = dir.path().join("synthetic.jsonl");
+    let initial = concat!(
+        "{\"uuid\":\"proposal-a\",\"message\":{\"role\":\"assistant\",\"content\":\"Proposal: cache: use Redis\"}}\n",
+        "{\"uuid\":\"adopt-a\",\"message\":{\"role\":\"user\",\"content\":\"Adopt proposal: cache\"}}\n",
+    );
+    std::fs::write(&path, initial).unwrap();
+    let fold = |kind: &str| {
+        let input = serde_json::json!({"hook_event_name": kind, "cwd": dir.path(),
+            "session_id": "adoption", "transcript_path": path})
+        .to_string();
+        run_hook(&socket, dir.path(), input)
+    };
+    let all = rb_types::RecallFilter {
+        state: rb_types::MemoryState::All,
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    for kind in ["PreCompact", "PreCompact", "SessionEnd", "SessionEnd"] {
+        fold(kind).await;
+    }
+    let before = client.list_filtered(all.clone(), 20).await.unwrap();
+    assert_eq!(
+        before.len(),
+        2,
+        "one fact and one summary, including history"
+    );
+    let old = before
+        .iter()
+        .find(|n| n.content.starts_with("Adopt proposal:"))
+        .unwrap();
+    assert!(old.context.contains("proposal-a") && old.context.contains("adopt-a"));
+    let updated = format!(
+        "{initial}{}\n",
+        serde_json::json!({"uuid":"change-a", "message":{"role":"user", "content":"Correction: cache: use local disk"}})
+    );
+    std::fs::write(&path, &updated).unwrap();
+    fold("SessionEnd").await;
+    std::fs::write(&path, initial).unwrap();
+    fold("SessionEnd").await;
+    let notes = client.list_filtered(all, 20).await.unwrap();
+    assert_eq!(notes.len(), 4);
+    let correction = notes
+        .iter()
+        .find(|n| n.content.starts_with("Correction:"))
+        .unwrap();
+    let retired = notes.iter().find(|n| n.id == old.id).unwrap();
+    assert_eq!(retired.superseded_by.as_ref(), Some(&correction.id));
+    let live: Vec<_> = notes.iter().filter(|n| n.archived_at.is_none()).collect();
+    assert_eq!(live.len(), 2);
+    assert!(live
+        .iter()
+        .all(|n| !n.content.contains("Redis") && n.content.contains("local disk")));
+    eprintln!(
+        "synthetic Claude: 6 callbacks, transcript bytes {}/{}, elapsed {:?}",
+        initial.len(),
+        updated.len(),
+        start.elapsed()
+    );
+    drop(client);
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abstain_withholds_the_hit_but_keeps_the_session_correction() {
+    use rb_types::{MemoryType, Namespace};
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = start_context_daemon(&dir, Some(1.0)).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client = rb_proto::Client::connect(&socket, Namespace::Project("context96".into()))
+        .await
+        .unwrap();
+    let prior = client
+        .remember(
+            "Never use the old billing exporter".into(),
+            None,
+            MemoryType::Constraint,
+            9,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+    let first = event(&socket, dir.path(), "abstain", "SessionStart", "startup")
+        .await
+        .unwrap();
+    assert!(first.contains(&prior.to_string()));
+    client.delete(prior.clone()).await.unwrap();
+    let weak = client
+        .remember(
+            "serialized migrations WITHHELD-DETAIL".into(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+    let next = event(&socket, dir.path(), "abstain", "UserPromptSubmit", "")
+        .await
+        .unwrap();
+    assert!(
+        next.contains("Current-state correction") && next.contains(&prior.to_string()),
+        "{next}"
+    );
+    assert!(
+        next.contains("Recall abstained (below_threshold)"),
+        "{next}"
+    );
+    assert!(next.contains(rb_agents::recall_contract::PROMPT_TIME_RECALL.untrusted_preamble));
+    assert!(!next.contains("WITHHELD-DETAIL") && !next.contains(&weak.to_string()));
+    assert!(rb_tokens::count_tokens(&next) <= rb_tokens::INJECTION_BUDGET);
+    drop(client);
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Exercise actual hook processes against a disposable store, not canned context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessions() {
+    use rb_types::{MemoryType, MemoryUpdates, Namespace};
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = start_context_daemon(&dir, None).await;
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(daemon.run(async {
         let _ = stopped.await;
@@ -1326,55 +1568,6 @@ async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessi
     assert_eq!(selected.stable.len(), 1);
     assert_eq!(selected.stable[0].id, id);
 
-    async fn event(
-        socket: &std::path::Path,
-        root: &std::path::Path,
-        session: &str,
-        event: &str,
-        source: &str,
-    ) -> Option<String> {
-        let socket = socket.to_owned();
-        let root = root.to_owned();
-        let input = serde_json::json!({
-            "hook_event_name": event, "cwd": root, "session_id": session,
-            "source": source, "prompt": "serialized migrations",
-        })
-        .to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut child = hooks_command()
-                .args(["--agent", "claude-code"])
-                .env("RUSTY_BRAIN_SOCKET", socket)
-                .env("RUSTY_BRAIN_NAMESPACE", "context96")
-                .env("HOME", &root)
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("XDG_CACHE_HOME", root.join("cache"))
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(value["continue"], true);
-            value
-                .pointer("/hookSpecificOutput/additionalContext")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-        })
-        .await
-        .unwrap()
-    }
     let first = event(&socket, dir.path(), "session-a", "SessionStart", "startup")
         .await
         .unwrap();
@@ -1535,4 +1728,64 @@ async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessi
     drop(quarantine);
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
+}
+
+async fn event(
+    socket: &std::path::Path,
+    root: &std::path::Path,
+    session: &str,
+    event: &str,
+    source: &str,
+) -> Option<String> {
+    let input = serde_json::json!({
+        "hook_event_name": event, "cwd": root, "session_id": session,
+        "source": source, "prompt": "serialized migrations",
+    })
+    .to_string();
+    run_hook(socket, root, input).await
+}
+
+async fn run_hook(
+    socket: &std::path::Path,
+    root: &std::path::Path,
+    input: String,
+) -> Option<String> {
+    let socket = socket.to_owned();
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut child = hooks_command()
+            .args(["--agent", "claude-code"])
+            .env_clear()
+            .env("RUSTY_BRAIN_SOCKET", socket)
+            .env("RUSTY_BRAIN_NAMESPACE", "context96")
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["continue"], true);
+        value
+            .pointer("/hookSpecificOutput/additionalContext")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+    })
+    .await
+    .unwrap()
 }

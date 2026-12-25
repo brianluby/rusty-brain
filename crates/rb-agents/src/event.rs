@@ -5,6 +5,19 @@
 
 use std::path::PathBuf;
 
+pub(crate) fn call_id(raw: &serde_json::Value, key: &str) -> Option<String> {
+    raw.get(key)?
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        })
+        .map(str::to_owned)
+}
+
 /// A captured hook event, normalized across every supported CLI. Unknown or
 /// unparseable events MUST map to [`HookEvent::Other`] (never an error/panic).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +28,8 @@ pub enum HookEvent {
     /// A tool finished running. Carries the tool name and the raw input/response
     /// JSON so the runtime can decide whether to capture an observation.
     PostToolUse {
+        /// The host's call handle, never a message or returned memory ID.
+        tool_call_id: Option<String>,
         tool_name: String,
         tool_input: serde_json::Value,
         tool_response: serde_json::Value,
@@ -183,12 +198,14 @@ mod tests {
     #[test]
     fn post_tool_use_carries_tool_name_and_payloads() {
         let ev = HookEvent::PostToolUse {
+            tool_call_id: None,
             tool_name: "Write".to_string(),
             tool_input: serde_json::json!({"file_path": "/tmp/x"}),
             tool_response: serde_json::json!({"success": true}),
         };
         match ev {
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name,
                 tool_input,
                 tool_response,

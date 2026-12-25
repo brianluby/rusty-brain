@@ -430,6 +430,42 @@ mod tests {
     }
 
     #[test]
+    fn recall_revision_observation_changes_at_same_head() {
+        let s = SqliteStore::open_in_memory(4).unwrap();
+        let ns = Namespace::Global;
+        let anchor = hashed("src/db.rs", 'a');
+        let note = seed(&s, &ns, vec![anchor.clone()]);
+        let record = |status, current| {
+            let obs = AnchorObservation::of(note.id.clone(), &anchor, status, current, None);
+            s.record_anchor_observations(&ns, &[obs], &state("same"), NOW)
+                .unwrap();
+        };
+        record(AnchorStatus::Unchanged, Some(hash('a')));
+        let before = s.corpus_snapshot(&ns).unwrap();
+        let revision = s.recall_revision().unwrap();
+        record(AnchorStatus::Missing, None);
+        assert_eq!(
+            s.anchor_observations(&ns, &note.id).unwrap()[0]
+                .observation
+                .status,
+            AnchorStatus::Missing
+        );
+        assert_eq!(s.corpus_snapshot(&ns).unwrap(), before);
+        assert!(s.recall_snapshot(&ns).unwrap().generation > revision);
+        let mut prior = s.recall_revision().unwrap();
+        for sql in [
+            "DELETE FROM anchor_observations",
+            "UPDATE memory_anchors SET file_hash=NULL",
+            "DELETE FROM memory_anchors",
+        ] {
+            assert_eq!(s.conn.execute(sql, []).unwrap(), 1);
+            let next = s.recall_revision().unwrap();
+            assert!(next > prior, "{sql}");
+            prior = next;
+        }
+    }
+
+    #[test]
     fn observations_are_recorded_replaced_and_scoped() {
         let s = SqliteStore::open_in_memory(4).unwrap();
         let ns = Namespace::Project("anc".into());
@@ -587,7 +623,20 @@ mod tests {
         s.record_anchor_observations(&ns, &[changed], &state("h1"), NOW)
             .unwrap();
 
-        assert!(s.purge_memory_for_retention(&note.id, "").unwrap());
+        let policy = rb_types::RetentionPolicy {
+            enabled: true,
+            max_age_days: Some(1),
+            ..Default::default()
+        };
+        let (out, _) = s
+            .retention_sweep(
+                &ns,
+                &policy,
+                rb_types::ForgetMode::Hard,
+                note.created_at + chrono::Duration::days(2),
+            )
+            .unwrap();
+        assert_eq!(out.purged, 1);
 
         assert!(s.get_memory(&note.id).unwrap().is_none());
         let left: i64 = s

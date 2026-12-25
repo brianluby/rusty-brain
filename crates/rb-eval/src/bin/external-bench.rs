@@ -232,7 +232,11 @@ fn hardware_meta() -> serde_json::Value {
 
 fn mean(xs: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, n) = xs.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    if n == 0 {
+        None
+    } else {
+        Some(sum / n as f64)
+    }
 }
 
 fn git(args: &[&str]) -> Option<String> {
@@ -800,6 +804,13 @@ async fn longmemeval(
 mod tests {
     use super::*;
     use rb_embed::ALL_MINILM_L6_V2;
+
+    #[test]
+    fn mean_distinguishes_an_empty_group_from_zero_recall() {
+        assert_eq!(mean(std::iter::empty()), None);
+        assert_eq!(mean([0.0, 0.0].into_iter()), Some(0.0));
+        assert_eq!(mean([0.0, 1.0].into_iter()), Some(0.5));
+    }
 
     #[test]
     fn embedding_meta_records_pin_and_effective_not_requested_tokens() {

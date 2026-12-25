@@ -93,6 +93,40 @@ impl SqliteBackend {
 
 #[async_trait::async_trait]
 impl MemoryBackend for SqliteBackend {
+    async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        let Ok(store) = self.store.try_lock() else {
+            return Ok(None);
+        };
+        store.recall_revision().map(Some)
+    }
+
+    async fn recall_snapshot(
+        &self,
+        ns: Namespace,
+    ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        let Ok(store) = self.store.try_lock() else {
+            return Ok(None);
+        };
+        store.recall_snapshot(&ns).map(Some)
+    }
+
+    async fn anchor_observations(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>
+    {
+        self.lock()?.anchor_observations_many(&ns, &ids)
+    }
+
+    async fn pending_dependency_reviews(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashSet<MemoryId>> {
+        self.lock()?.pending_dependency_reviews(&ns, &ids)
+    }
+
     async fn corpus_snapshot(
         &self,
         ns: Namespace,
@@ -289,4 +323,39 @@ pub const EVAL_DIM: usize = 32;
 /// Stable namespace for the whole eval corpus (single project scope).
 pub fn eval_namespace() -> Namespace {
     Namespace::Project("rb-eval".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recall_audit_omits_busy_samples_and_recovers_after_release() {
+        let backend = std::sync::Arc::new(SqliteBackend::in_memory(EVAL_DIM).unwrap());
+        let revision = backend.recall_revision().await.unwrap().unwrap();
+        let writer = backend.clone();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _guard = writer.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        ready.await.unwrap();
+        assert!(backend.recall_revision().await.unwrap().is_none());
+        assert!(backend
+            .recall_snapshot(eval_namespace())
+            .await
+            .unwrap()
+            .is_none());
+        release.send(()).unwrap();
+        task.await.unwrap();
+        let snapshot = backend
+            .recall_snapshot(eval_namespace())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.generation, revision);
+    }
 }

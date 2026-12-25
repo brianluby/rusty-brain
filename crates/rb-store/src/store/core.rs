@@ -8,6 +8,86 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 impl SqliteStore {
+    /// Internal linker path only. Other generated relationships remain evidence.
+    pub fn add_generated_link(&self, link: &MemoryLink) -> Result<()> {
+        self.insert_link(
+            link,
+            link.link_type == rb_types::LinkType::References && link.reason == "similar",
+        )
+    }
+
+    fn insert_link(&self, link: &MemoryLink, similarity_hint: bool) -> Result<()> {
+        // Transaction: the link INSERT and its oplog row commit (or roll back)
+        // together (an FK failure on a missing endpoint rolls back both).
+        //
+        // memory_links carries no namespace column, so this accepts edges
+        // whose endpoints live in different namespaces without complaint.
+        // Isolation is enforced read-side only (e.g. `active_contradicts`
+        // requires both endpoints active AND in the query namespace) — a
+        // cross-namespace edge written here is silently inert until read
+        // paths change. A future feature that walks the full link graph
+        // without that namespace filter would inherit a cross-namespace
+        // leak from this insert.
+        immediate_tx(&self.conn, || {
+            // A `derived_from` edge to an archived memory is refused HERE,
+            // in the transaction that inserts it. The engine checks too, for
+            // the early error, but its read can be followed by a concurrent
+            // archive before this write; that edge would be stored after the
+            // retirement it depends on and dependency review would never
+            // list it.
+            if link.link_type == rb_types::LinkType::DerivedFrom {
+                use rusqlite::OptionalExtension as _;
+                let archived_at: Option<Option<i64>> = self
+                    .conn
+                    .query_row(
+                        "SELECT archived_at FROM memories WHERE memory_id = ?1",
+                        [link.target_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| Error::Storage(e.to_string()))?;
+                if matches!(archived_at, Some(Some(_))) {
+                    return Err(Error::InvalidArgument(format!(
+                        "cannot record derived_from to {}: it is archived",
+                        link.target_id
+                    )));
+                }
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO memory_links
+                        (source_id, target_id, link_type, strength, base_strength, reason, created_at, is_similarity_hint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        link.source_id.to_string(),
+                        link.target_id.to_string(),
+                        link.link_type.as_str(),
+                        link.strength as f64,
+                        // Baseline equals the created strength; decay never mutates
+                        // it, so the pass stays idempotent.
+                        link.strength as f64,
+                        link.reason,
+                        link.created_at.timestamp(),
+                        similarity_hint,
+                    ],
+                )
+                // A PK/UNIQUE violation means the (source,target,type) edge
+                // already exists. `MemoryEngine::link` is check-then-act, so a
+                // caller that loses the race to a concurrent insert reaches
+                // here; map it to the SAME deterministic validation-class error
+                // the pre-check produces ("already exists") instead of a
+                // generic Storage/"internal error". FK violations on a missing
+                // endpoint stay Storage (a different ConstraintViolation code).
+                .map_err(|e| map_link_constraint_err(e, link))?;
+            let details = serde_json::json!({
+                "type": link.link_type.as_str(),
+                "target": link.target_id.to_string(),
+            })
+            .to_string();
+            append_oplog(&self.conn, &self.site_id, "link", &link.source_id, &details)
+        })
+    }
+
     /// Insert benchmark fixtures in one transaction per caller-provided batch.
     ///
     /// This is feature-gated because normal writes must continue through the
@@ -172,6 +252,9 @@ impl SqliteStore {
             return Ok(Vec::new());
         };
         let anchor_vec = decode_embedding_bytes(&blob)?;
+        if !anchor_vec.iter().all(|v| v.is_finite()) || anchor_vec.iter().all(|v| *v == 0.) {
+            return Ok(Vec::new());
+        }
         // Defense-in-depth: a stored vector must match the configured dimension.
         if anchor_vec.len() != self.embedding_dim {
             return Err(Error::DimensionMismatch {
@@ -223,7 +306,7 @@ impl SqliteStore {
 
         let rows = stmt
             .query_map(rusqlite::params![query_json, ns_str, k_budget], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<f64>>(1)?))
             })
             .map_err(|e| Error::Storage(e.to_string()))?;
 
@@ -231,6 +314,39 @@ impl SqliteStore {
         let mut out: Vec<(MemoryId, f32)> = Vec::new();
         for r in rows {
             let (cand_str, dist) = r.map_err(|e| Error::Storage(e.to_string()))?;
+            // vec0 can spend the entire top-k on undefined cosines. Recompute
+            // with the same eligibility rules and filter *before* the cutoff.
+            let Some(dist) = dist.filter(|d| d.is_finite()) else {
+                let sql = format!(
+                    "SELECT m.memory_id, vec_distance_cosine(v.embedding, ?1) AS d
+                     FROM memories m JOIN memory_vectors v ON v.memory_id = m.memory_id
+                     WHERE m.namespace = ?2 AND v.namespace = ?2 AND m.archived_at IS NULL
+                       AND (NOT ?3 OR m.choice_key IS NULL){} AND m.memory_id <> ?4
+                       AND abs(d) <= ?5
+                     ORDER BY d, m.memory_id LIMIT ?6",
+                    merge_filter.unwrap_or_default()
+                );
+                let mut exact = self.conn.prepare(&sql).map_err(storage_err)?;
+                let mut rows = exact
+                    .query(rusqlite::params![
+                        blob,
+                        ns_str,
+                        merge_filter.is_some(),
+                        self_str,
+                        f32::MAX,
+                        k_budget
+                    ])
+                    .map_err(storage_err)?;
+                out.clear();
+                while let Some(row) = rows.next().map_err(storage_err)? {
+                    let similarity = distance_to_similarity(row.get(1).map_err(storage_err)?);
+                    if similarity >= threshold {
+                        let candidate: String = row.get(0).map_err(storage_err)?;
+                        out.push((parse_id(&candidate)?, similarity));
+                    }
+                }
+                break;
+            };
 
             // Exclude self.
             if cand_str == self_str {
@@ -304,6 +420,7 @@ impl SqliteStore {
         id: &MemoryId,
         threshold: f32,
         limit: usize,
+        intent: DuplicateIntent,
     ) -> Result<Vec<(MemoryId, f32)>> {
         let Some(anchor) = self.get_memory(id)? else {
             return Ok(Vec::new());
@@ -316,10 +433,7 @@ impl SqliteStore {
         let mut kept = 0;
         for index in 0..duplicates.len() {
             if let Some(note) = self.get_memory(&duplicates[index].0)? {
-                if note.archived_at.is_none()
-                    && note.superseded_by.is_none()
-                    && self.automatically_equivalent(&anchor, &note)?
-                {
+                if self.automatically_equivalent(&anchor, &note, intent)? {
                     duplicates.swap(kept, index);
                     kept += 1;
                 }
@@ -329,7 +443,7 @@ impl SqliteStore {
         Ok(duplicates)
     }
 
-    /// Automatic deduplication, not an author-requested correction. Recheck
+    /// Hook deduplication, not an author-requested correction. Recheck
     /// equivalence and namespace under the same lock as the guarded mutation.
     /// `None` preserves uncertain pairs without writing an oplog row.
     pub fn supersede_duplicate(
@@ -338,7 +452,15 @@ impl SqliteStore {
         old: &MemoryId,
         new: &MemoryId,
     ) -> Result<Option<DuplicateSupersede>> {
-        self.supersede_duplicate_inner(ns, old, new, false)
+        immediate_tx(&self.conn, || {
+            self.supersede_duplicate_tx_body(
+                ns,
+                old,
+                new,
+                DuplicateIntent::Hook,
+                Self::HOOK_NEAR_DUP_THRESHOLD,
+            )
+        })
     }
 
     /// Apply a consolidation plan. A newly keyed loser invalidates this
@@ -348,19 +470,16 @@ impl SqliteStore {
         ns: &Namespace,
         old: &MemoryId,
         new: &MemoryId,
-    ) -> Result<Option<DuplicateSupersede>> {
-        self.supersede_duplicate_inner(ns, old, new, true)
-    }
-
-    fn supersede_duplicate_inner(
-        &self,
-        ns: &Namespace,
-        old: &MemoryId,
-        new: &MemoryId,
-        planned: bool,
+        threshold: f32,
     ) -> Result<Option<DuplicateSupersede>> {
         immediate_tx(&self.conn, || {
-            self.supersede_duplicate_tx_body(ns, old, new, planned)
+            self.supersede_duplicate_tx_body(
+                ns,
+                old,
+                new,
+                DuplicateIntent::Consolidation,
+                threshold,
+            )
         })
     }
 
@@ -369,7 +488,8 @@ impl SqliteStore {
         ns: &Namespace,
         old: &MemoryId,
         new: &MemoryId,
-        planned: bool,
+        intent: DuplicateIntent,
+        threshold: f32,
     ) -> Result<Option<DuplicateSupersede>> {
         let old_note = self
             .get_memory(old)?
@@ -383,12 +503,26 @@ impl SqliteStore {
         if new_note.namespace != *ns {
             return Err(Error::NotFound(new.clone()));
         }
-        if planned && old_note.choice_key.is_some() {
+        if old == new {
+            return Err(Error::InvalidArgument(format!(
+                "a memory cannot supersede itself: {old}"
+            )));
+        }
+        if !is_current(&old_note) || !is_current(&new_note) {
+            return Err(Error::StalePlan(
+                "duplicate endpoint already resolved".into(),
+            ));
+        }
+        if intent == DuplicateIntent::Consolidation && old_note.choice_key.is_some() {
             return Err(Error::StalePlan(format!(
                 "{old} acquired a choice key after consolidation planning"
             )));
         }
-        if !self.automatically_equivalent(&old_note, &new_note)? {
+        if !self.automatically_equivalent(&old_note, &new_note, intent)?
+            || !self
+                .stored_pair_similarity(old, new)?
+                .is_some_and(|s| s >= threshold)
+        {
             return Ok(None);
         }
         let (archived, survivor) = if must_survive_duplicate(&old_note) {
@@ -407,44 +541,39 @@ impl SqliteStore {
         }))
     }
 
-    fn automatically_equivalent(&self, a: &MemoryNote, b: &MemoryNote) -> Result<bool> {
-        // Exact authored fields only: even punctuation/whitespace may matter in
-        // code. Similarity, importance and recency cannot establish equivalence.
-        if a.namespace != b.namespace
+    pub(super) fn automatically_equivalent(
+        &self,
+        a: &MemoryNote,
+        b: &MemoryNote,
+        intent: DuplicateIntent,
+    ) -> Result<bool> {
+        if a.id == b.id
+            || !is_current(a)
+            || !is_current(b)
+            || !same_authored_fields(a, b)
+            || a.is_quarantined()
+            || a.below_recall_confidence_floor()
+            || matches!(
+                a.memory_type,
+                MemoryType::ArchitectureDecision | MemoryType::Constraint | MemoryType::Preference
+            )
+            || a.tags
+                .iter()
+                .any(|tag| tag.trim().eq_ignore_ascii_case("confirmed-decision"))
+            || (intent == DuplicateIntent::Hook && a.origin_source.as_deref() != Some("hook"))
             || (must_survive_duplicate(a) && must_survive_duplicate(b))
-            || a.content != b.content
-            || a.summary != b.summary
-            || a.context != b.context
-            || a.memory_type != b.memory_type
-            || a.keywords != b.keywords
-            || a.tags != b.tags
-            || a.related_files != b.related_files
-            || a.anchors != b.anchors
-            || a.confidence != b.confidence
-            || a.trust_class != b.trust_class
-            || a.origin_source != b.origin_source
-            || a.origin_channel != b.origin_channel
-            || a.legacy_unknown != b.legacy_unknown
-            || a.origin_user != b.origin_user
-            || a.origin_host != b.origin_host
-            || a.origin_agent != b.origin_agent
-            || a.session_id.is_some() != b.session_id.is_some()
-            || self.pair_has_pending_evidence(&a.namespace, &a.id, &b.id)?
+            || (intent == DuplicateIntent::PolicyMerge
+                && (must_survive_duplicate(a) || must_survive_duplicate(b)))
         {
             return Ok(false);
         }
-        // SimilarityLinker edges are candidate hints; authored evidence must survive.
-        self.conn
-            .query_row(
-                "SELECT NOT EXISTS (
-                    SELECT 1 FROM memory_links
-                    WHERE (source_id IN (?1, ?2) OR target_id IN (?1, ?2))
-                      AND NOT (link_type = 'references' AND reason = 'similar')
-                )",
-                rusqlite::params![a.id.to_string(), b.id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|e| Error::Storage(e.to_string()))
+        let protected: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memories WHERE superseded_by IN (?1,?2))
+                 OR EXISTS (SELECT 1 FROM memory_links
+                    WHERE (source_id IN (?1, ?2) OR target_id IN (?1, ?2)) AND is_similarity_hint = 0)",
+            [a.id.to_string(), b.id.to_string()], |row| row.get(0),
+        ).map_err(storage_err)?;
+        Ok(!protected && !self.pair_has_pending_evidence(&a.namespace, &a.id, &b.id)?)
     }
     /// Insert a replacement and retire an active target atomically. A curation
     /// refusal rolls back the replacement; missing or already-resolved targets
@@ -975,6 +1104,32 @@ pub struct RecalRow {
     pub last_accessed_at: Option<i64>,
 }
 
+pub(super) fn is_current(n: &MemoryNote) -> bool {
+    n.archived_at.is_none() && n.superseded_by.is_none()
+}
+
+/// Excludes access, importance, derived annotations, and lifecycle metadata.
+pub(super) fn same_authored_fields(a: &MemoryNote, b: &MemoryNote) -> bool {
+    a.namespace == b.namespace
+        && a.content == b.content
+        && a.summary == b.summary
+        && a.context == b.context
+        && a.memory_type == b.memory_type
+        && a.keywords == b.keywords
+        && a.tags == b.tags
+        && a.related_files == b.related_files
+        && a.anchors == b.anchors
+        && a.confidence == b.confidence
+        && a.trust_class == b.trust_class
+        && a.origin_source == b.origin_source
+        && a.origin_channel == b.origin_channel
+        && a.legacy_unknown == b.legacy_unknown
+        && a.origin_user == b.origin_user
+        && a.origin_host == b.origin_host
+        && a.origin_agent == b.origin_agent
+        && a.session_id == b.session_id
+}
+
 fn must_survive_duplicate(note: &MemoryNote) -> bool {
     note.human_curated || note.choice_key.is_some()
 }
@@ -1187,7 +1342,10 @@ fn in_read_snapshot<T>(conn: &rusqlite::Connection, read: impl FnOnce() -> Resul
 /// IN-list fetches (per `IN_LIST_CHUNK` ids) instead of two queries per note.
 /// `notes` must carry distinct ids: each id's relations are moved into the
 /// first note that claims them.
-fn attach_relations(conn: &rusqlite::Connection, notes: &mut [MemoryNote]) -> Result<()> {
+pub(super) fn attach_relations(
+    conn: &rusqlite::Connection,
+    notes: &mut [MemoryNote],
+) -> Result<()> {
     if notes.is_empty() {
         return Ok(());
     }
@@ -1208,7 +1366,7 @@ fn row_to_note(conn: &rusqlite::Connection, row: &rusqlite::Row<'_>) -> Result<M
 }
 /// Decode one `memories` row with empty `links`/`anchors`; multi-row callers
 /// fill those for the whole page at once via [`attach_relations`].
-fn row_to_bare_note(row: &rusqlite::Row<'_>) -> Result<MemoryNote> {
+pub(super) fn row_to_bare_note(row: &rusqlite::Row<'_>) -> Result<MemoryNote> {
     let id = parse_id(
         &row.get::<_, String>("memory_id")
             .map_err(|e| Error::Storage(e.to_string()))?,
@@ -1716,7 +1874,7 @@ fn build_active_contradicts_query(
     (sql, params)
 }
 
-const RECALL_NOT_QUARANTINED_SQL: &str =
+pub(super) const RECALL_NOT_QUARANTINED_SQL: &str =
     "m.legacy_unknown = 0 AND m.origin_channel IS NOT 'http' AND
      (m.origin_channel IS NOT NULL OR m.origin_source IS NOT 'http')";
 
@@ -2227,74 +2385,7 @@ impl Store for SqliteStore {
     }
 
     fn add_link(&self, link: &MemoryLink) -> Result<()> {
-        // Transaction: the link INSERT and its oplog row commit (or roll back)
-        // together (an FK failure on a missing endpoint rolls back both).
-        //
-        // memory_links carries no namespace column, so this accepts edges
-        // whose endpoints live in different namespaces without complaint.
-        // Isolation is enforced read-side only (e.g. `active_contradicts`
-        // requires both endpoints active AND in the query namespace) — a
-        // cross-namespace edge written here is silently inert until read
-        // paths change. A future feature that walks the full link graph
-        // without that namespace filter would inherit a cross-namespace
-        // leak from this insert.
-        immediate_tx(&self.conn, || {
-            // A `derived_from` edge to an archived memory is refused HERE,
-            // in the transaction that inserts it. The engine checks too, for
-            // the early error, but its read can be followed by a concurrent
-            // archive before this write; that edge would be stored after the
-            // retirement it depends on and dependency review would never
-            // list it.
-            if link.link_type == rb_types::LinkType::DerivedFrom {
-                use rusqlite::OptionalExtension as _;
-                let archived_at: Option<Option<i64>> = self
-                    .conn
-                    .query_row(
-                        "SELECT archived_at FROM memories WHERE memory_id = ?1",
-                        [link.target_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| Error::Storage(e.to_string()))?;
-                if matches!(archived_at, Some(Some(_))) {
-                    return Err(Error::InvalidArgument(format!(
-                        "cannot record derived_from to {}: it is archived",
-                        link.target_id
-                    )));
-                }
-            }
-            self.conn
-                .execute(
-                    "INSERT INTO memory_links
-                        (source_id, target_id, link_type, strength, base_strength, reason, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    rusqlite::params![
-                        link.source_id.to_string(),
-                        link.target_id.to_string(),
-                        link.link_type.as_str(),
-                        link.strength as f64,
-                        // Baseline equals the created strength; decay never mutates
-                        // it, so the pass stays idempotent.
-                        link.strength as f64,
-                        link.reason,
-                        link.created_at.timestamp(),
-                    ],
-                )
-                // A PK/UNIQUE violation means the (source,target,type) edge
-                // already exists. `MemoryEngine::link` is check-then-act, so a
-                // caller that loses the race to a concurrent insert reaches
-                // here; map it to the SAME deterministic validation-class error
-                // the pre-check produces ("already exists") instead of a
-                // generic Storage/"internal error". FK violations on a missing
-                // endpoint stay Storage (a different ConstraintViolation code).
-                .map_err(|e| map_link_constraint_err(e, link))?;
-            let details = serde_json::json!({
-                "type": link.link_type.as_str(),
-                "target": link.target_id.to_string(),
-            })
-            .to_string();
-            append_oplog(&self.conn, &self.site_id, "link", &link.source_id, &details)
-        })
+        self.insert_link(link, false)
     }
 
     fn record_access(&self, id: &MemoryId) -> Result<()> {
@@ -2575,7 +2666,8 @@ impl Store for SqliteStore {
                             origin_channel, trust_class, human_curated, legacy_unknown, choice_key
                      FROM memories
                      WHERE archived_at IS NULL
-                       AND (embedding_model <> ?1 OR embedding_input_version <> ?2)
+                       AND (embedding_model <> ?1 OR embedding_input_version <> ?2
+                            OR NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=memories.memory_id))
                      ORDER BY created_at ASC, memory_id ASC
                      LIMIT ?3",
                 )
@@ -4498,6 +4590,37 @@ mod list_filtered_tests {
     }
 
     #[test]
+    fn recall_revision_fts_foreign_terms_reverse_local_cutoff() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = insert(&store, |m| m.content = "walrus".into());
+        let b = insert(&store, |m| m.content = "penguin".into());
+        let add_foreign = |term: &str, count| {
+            for i in 0..count {
+                insert(&store, |m| {
+                    m.namespace = Namespace::Global;
+                    m.content = format!("{term} {i}");
+                });
+            }
+        };
+        let top = || {
+            store
+                .keyword_search_filtered(&ns(), "walrus penguin", 1, &RecallFilter::default())
+                .unwrap()
+        };
+        add_foreign("walrus", 8);
+        assert_eq!(top(), vec![b]);
+        let before = store.corpus_snapshot(&ns()).unwrap();
+        let ranked = store.recall_snapshot(&ns()).unwrap();
+        add_foreign("penguin", 32);
+        assert_eq!(top(), vec![a]);
+        assert_eq!(store.corpus_snapshot(&ns()).unwrap(), before);
+        let after = store.recall_snapshot(&ns()).unwrap();
+        assert!(after.generation > ranked.generation);
+        assert_eq!(after.memories, 2);
+        assert_eq!(after.last_write_epoch_s, ranked.last_write_epoch_s);
+    }
+
+    #[test]
     fn keyword_search_filtered_scopes_archived_rows() {
         let store = SqliteStore::open_in_memory(8).unwrap();
         let active = insert(&store, |m| m.content = "tokio runtime decision".into());
@@ -4692,7 +4815,7 @@ mod update_tests {
         let mut m = MemoryNote::new(proj, "body".into(), MemoryType::Insight, 5);
         m.embedding_model = "model-x".into();
         m.embedding_input_version = "v2-composite".into();
-        store.insert_memory(&m, None).unwrap();
+        store.insert_memory(&m, Some(&[1.; 8])).unwrap();
 
         // Up to date: not a reembed candidate.
         assert!(store
@@ -4733,7 +4856,7 @@ mod update_tests {
         let mut m = MemoryNote::new(proj, "body".into(), MemoryType::Insight, 5);
         m.embedding_model = "model-x".into();
         m.embedding_input_version = "v2-composite".into();
-        store.insert_memory(&m, None).unwrap();
+        store.insert_memory(&m, Some(&[1.; 8])).unwrap();
 
         store
             .update_memory(
@@ -5839,14 +5962,43 @@ mod near_duplicates_tests {
         id
     }
 
+    #[test]
+    fn similarity_hint_only_generated_references_allow_collapse() {
+        for generated in [false, true] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let ns = Namespace::Global;
+            let a = insert_vec(&store, ns.clone(), "same", [1.; 8]);
+            let b = insert_vec(&store, ns.clone(), "same", [1.; 8]);
+            let link = MemoryLink {
+                source_id: a.clone(),
+                target_id: b.clone(),
+                link_type: rb_types::LinkType::References,
+                strength: 1.0,
+                reason: "similar".into(),
+                created_at: chrono::Utc::now(),
+            };
+            if generated {
+                store.add_generated_link(&link).unwrap();
+            } else {
+                store.add_link(&link).unwrap();
+            }
+            assert_eq!(
+                store
+                    .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+                    .unwrap()
+                    .is_some(),
+                generated
+            );
+        }
+    }
     /// Body identity cannot erase qualifiers or cross a safety boundary.
     #[test]
     fn automatic_duplicates_preserve_distinct_metadata_without_mutation() {
         let ns = Namespace::Project("qualified-facts".into());
         let vector = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        for case in 0..12 {
+        for case in 0..29 {
             let store = SqliteStore::open_in_memory(8).unwrap();
-            let a = MemoryNote::new(
+            let mut a = MemoryNote::new(
                 ns.clone(),
                 "Retry checkout requests.".into(),
                 MemoryType::Insight,
@@ -5870,6 +6022,45 @@ mod near_duplicates_tests {
                 9 => b.trust_class = rb_types::TrustClass::HumanConfirmed,
                 10 => b.confidence = 0.0,
                 11 => b.session_id = Some("session-scoped".into()),
+                12 => {
+                    a.session_id = Some("dev".into());
+                    b.session_id = Some("prod".into());
+                }
+                13 => b.origin_host = Some("build".into()),
+                14 => b.origin_user = Some("joe".into()),
+                15 => b.origin_agent = Some("agent".into()),
+                16..=21 => {
+                    for n in [&mut a, &mut b] {
+                        match case {
+                            16 => n.confidence = 0.0,
+                            17 => n.origin_channel = Some(rb_types::WriteChannel::Http),
+                            18 => n.memory_type = MemoryType::ArchitectureDecision,
+                            19 => n.memory_type = MemoryType::Preference,
+                            20 => n.memory_type = MemoryType::Constraint,
+                            _ => n.tags.push("  Confirmed-DECISION  ".into()),
+                        }
+                    }
+                }
+                22 => b.content = "Never retry checkout requests.".into(),
+                23 => b.content = "Retry checkout requests!".into(),
+                24 => b.confidence = 0.9,
+                25 => {
+                    a.context = "production".into();
+                    b.context = "staging".into();
+                }
+                26..=28 => {
+                    let mut anchor =
+                        rb_types::MemoryAnchor::parse_file_spec("src/retry.rs:12-20").unwrap();
+                    anchor.file_hash = Some("a".repeat(64));
+                    anchor.range_hash = Some("b".repeat(64));
+                    a.anchors.push(anchor.clone());
+                    match case {
+                        26 => anchor.end_line = Some(21),
+                        27 => anchor.file_hash = Some("c".repeat(64)),
+                        _ => anchor.range_hash = Some("d".repeat(64)),
+                    }
+                    b.anchors.push(anchor);
+                }
                 _ => unreachable!(),
             }
             store.insert_memory(&a, Some(&vector)).unwrap();
@@ -5878,16 +6069,27 @@ mod near_duplicates_tests {
                 store.near_duplicates(&ns, &a.id, 0.97, 10).unwrap()[0].0,
                 b.id
             );
-            assert!(store
-                .equivalent_duplicates(&ns, &a.id, 0.97, 10)
-                .unwrap()
-                .is_empty());
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                let before = store.last_oplog_seq().unwrap();
+                assert!(
+                    store
+                        .supersede_duplicate_planned(&ns, &x.id, &y.id, 0.95)
+                        .unwrap()
+                        .is_none(),
+                    "case {case}"
+                );
+                assert_eq!(store.last_oplog_seq().unwrap(), before);
+                assert!(store
+                    .equivalent_duplicates(&ns, &x.id, 0.97, 10, DuplicateIntent::Consolidation)
+                    .unwrap()
+                    .is_empty());
+            }
             let before = store.last_oplog_seq().unwrap();
             let a_before = store.get_memory(&a.id).unwrap().unwrap();
             let b_before = store.get_memory(&b.id).unwrap().unwrap();
             assert!(
                 store
-                    .supersede_duplicate(&ns, &a.id, &b.id)
+                    .supersede_duplicate_planned(&ns, &a.id, &b.id, 0.95)
                     .unwrap()
                     .is_none(),
                 "case {case}"
@@ -5900,9 +6102,10 @@ mod near_duplicates_tests {
             assert_eq!(store.get_memory(&a.id).unwrap().unwrap(), a_before);
             assert_eq!(store.get_memory(&b.id).unwrap().unwrap(), b_before);
             let recovered = store.keyword_search(&ns, "checkout", 10).unwrap();
-            assert!(recovered.contains(&a.id));
             let vectors = store.vector_search(&ns, &vector, 10).unwrap();
-            assert!(vectors.iter().any(|(id, _)| id == &a.id));
+            let eligible = !a.is_quarantined() && !a.below_recall_confidence_floor();
+            assert_eq!(recovered.contains(&a.id), eligible);
+            assert_eq!(vectors.iter().any(|(id, _)| id == &a.id), eligible);
             if b.is_quarantined() || b.below_recall_confidence_floor() {
                 assert!(
                     !recovered.contains(&b.id),
@@ -5913,6 +6116,147 @@ mod near_duplicates_tests {
                 assert!(recovered.contains(&b.id));
                 assert!(vectors.iter().any(|(id, _)| id == &b.id));
             }
+        }
+    }
+
+    #[test]
+    fn undefined_distances_cannot_hide_a_finite_twin() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let ns = Namespace::Global;
+        for _ in 0..20 {
+            insert_vec(&store, ns.clone(), "same", [0.; 8]);
+        }
+        let v = [1., 0., 0., 0., 0., 0., 0., 0.];
+        let anchor = insert_vec(&store, ns.clone(), "same", v);
+        let twin = insert_vec(&store, ns.clone(), "same", v);
+        let other = insert_vec(
+            &store,
+            ns.clone(),
+            "other",
+            [0., 1., 0., 0., 0., 0., 0., 0.],
+        );
+        insert_vec(&store, Namespace::Project("other".into()), "same", v);
+        for (threshold, limit) in [(0.95, 1), (0.0, 1), (0.95, 10)] {
+            assert_eq!(
+                store
+                    .near_duplicates(&ns, &anchor, threshold, limit)
+                    .unwrap(),
+                vec![(twin.clone(), 1.0)]
+            );
+        }
+        assert_eq!(
+            store.near_duplicates(&ns, &anchor, 0.0, 10).unwrap(),
+            vec![(twin, 1.0), (other, 0.0)]
+        );
+    }
+
+    #[test]
+    fn undefined_distances_cannot_hide_a_policy_review_pair() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let ns = Namespace::Global;
+        for _ in 0..90 {
+            insert_vec(&store, ns.clone(), "same", [0.; 8]);
+        }
+        let v = [1., 0., 0., 0., 0., 0., 0., 0.];
+        // Either protected group would crowd out the eligible review neighbor.
+        for i in 0..18 {
+            let mut protected = MemoryNote::new(ns.clone(), "same".into(), MemoryType::Insight, 5);
+            if i < 9 {
+                protected.human_curated = true;
+            } else {
+                protected.choice_key = Some(format!("choice-{i}"));
+            }
+            store.insert_memory(&protected, Some(&v)).unwrap();
+        }
+        let twin = insert_vec(
+            &store,
+            ns.clone(),
+            "same",
+            [1., 0.1, 0., 0., 0., 0., 0., 0.],
+        );
+        let since = store.last_oplog_seq().unwrap();
+        let anchor = insert_vec(&store, ns.clone(), "same", v);
+        let params = ReviewQueueParams {
+            threshold: 0.95,
+            limit: 1,
+            since: Some(since),
+            evidence_items: false,
+        };
+        let plan = store
+            .review_queue(&ns, &params, chrono::Utc::now())
+            .unwrap();
+        assert_eq!(plan.totals.near_duplicates, 1);
+        for id in [anchor, twin] {
+            assert!(plan.items[0].members.iter().any(|m| m.id == id));
+        }
+    }
+
+    #[test]
+    fn automatic_duplicates_refuse_zero_or_nonfinite_stored_vectors() {
+        for bad in [0., f32::NAN, f32::INFINITY] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let a = insert_vec(&store, Namespace::Global, "same", [1.; 8]);
+            let b = insert_vec(&store, Namespace::Global, "same", [1.; 8]);
+            store
+                .conn
+                .execute(
+                    "UPDATE memory_vectors SET embedding=?1 WHERE memory_id=?2",
+                    rusqlite::params![embedding_bytes(&[bad; 8]), b.to_string()],
+                )
+                .unwrap();
+            let before = store.last_oplog_seq().unwrap();
+            assert!(store
+                .supersede_duplicate_planned(&Namespace::Global, &a, &b, 0.95)
+                .unwrap()
+                .is_none());
+            for id in [&a, &b] {
+                assert!(store
+                    .equivalent_duplicates(
+                        &Namespace::Global,
+                        id,
+                        0.95,
+                        8,
+                        DuplicateIntent::Consolidation
+                    )
+                    .unwrap()
+                    .is_empty());
+            }
+            assert_eq!(before, store.last_oplog_seq().unwrap());
+        }
+    }
+
+    #[test]
+    fn automatic_duplicates_never_join_histories_or_missing_vectors() {
+        for predecessors in 0..=2 {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let ns = Namespace::Global;
+            let v = [1.; 8];
+            let a = insert_vec(&store, ns.clone(), "fact", v);
+            let b = insert_vec(&store, ns.clone(), "fact", v);
+            for endpoint in [&a, &b].into_iter().take(predecessors) {
+                let old = insert_vec(&store, ns.clone(), "old", v);
+                store.supersede(&old, endpoint).unwrap();
+            }
+            if predecessors == 0 {
+                store
+                    .conn
+                    .execute(
+                        "DELETE FROM memory_vectors WHERE memory_id=?1",
+                        [a.to_string()],
+                    )
+                    .unwrap();
+            } else {
+                assert_eq!(store.near_duplicates(&ns, &a, 0.97, 8).unwrap()[0].0, b);
+            }
+            let before = store.last_oplog_seq().unwrap();
+            for (x, y) in [(&a, &b), (&b, &a)] {
+                assert!(store
+                    .supersede_duplicate_planned(&ns, x, y, 0.95)
+                    .unwrap()
+                    .is_none());
+                assert!(store.get_memory(x).unwrap().unwrap().archived_at.is_none());
+            }
+            assert_eq!(before, store.last_oplog_seq().unwrap());
         }
     }
 
@@ -5935,7 +6279,10 @@ mod near_duplicates_tests {
             vector,
         );
         assert_eq!(
-            store.equivalent_duplicates(&ns, &a, 0.95, 10).unwrap()[0].0,
+            store
+                .equivalent_duplicates(&ns, &a, 0.95, 10, DuplicateIntent::Consolidation)
+                .unwrap()[0]
+                .0,
             b
         );
         store
@@ -5949,7 +6296,10 @@ mod near_duplicates_tests {
             )
             .unwrap();
         let before = store.last_oplog_seq().unwrap();
-        assert!(store.supersede_duplicate(&ns, &a, &b).unwrap().is_none());
+        assert!(store
+            .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+            .unwrap()
+            .is_none());
         assert_eq!(store.last_oplog_seq().unwrap(), before);
         let note = store.get_memory(&a).unwrap().unwrap();
         assert_eq!(note.content, "Retry checkout at most 5 times.");
@@ -5970,7 +6320,10 @@ mod near_duplicates_tests {
         let a = insert_vec(&store, ns.clone(), "Retry checkout.", vector);
         let b = insert_vec(&store, ns.clone(), "Retry checkout.", vector);
         assert_eq!(
-            store.equivalent_duplicates(&ns, &a, 0.95, 10).unwrap()[0].0,
+            store
+                .equivalent_duplicates(&ns, &a, 0.95, 10, DuplicateIntent::Consolidation)
+                .unwrap()[0]
+                .0,
             b
         );
 
@@ -5983,7 +6336,10 @@ mod near_duplicates_tests {
                 },
             )
             .unwrap();
-        assert!(store.supersede_duplicate(&ns, &a, &b).unwrap().is_some());
+        assert!(store
+            .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+            .unwrap()
+            .is_some());
 
         let kept = store.get_memory(&b).unwrap().unwrap();
         assert!(kept.human_curated && kept.archived_at.is_none());
@@ -6005,7 +6361,7 @@ mod near_duplicates_tests {
         curated.created_at = chrono::Utc::now() - chrono::Duration::days(1);
         curated.updated_at = curated.created_at;
         curated.human_curated = true;
-        store.insert_memory(&curated, None).unwrap();
+        store.insert_memory(&curated, Some(&[1.; 8])).unwrap();
 
         let mut distractor = curated.clone();
         distractor.id = MemoryId::new();
@@ -6013,9 +6369,9 @@ mod near_duplicates_tests {
         distractor.created_at = chrono::Utc::now();
         distractor.updated_at = distractor.created_at;
         distractor.human_curated = false;
-        store.insert_memory(&distractor, None).unwrap();
+        store.insert_memory(&distractor, Some(&[1.; 8])).unwrap();
         assert!(store
-            .supersede_duplicate(&ns, &curated.id, &distractor.id)
+            .supersede_duplicate_planned(&ns, &curated.id, &distractor.id, 0.95)
             .unwrap()
             .is_some());
         let survivor = store.get_memory(&curated.id).unwrap().unwrap();
@@ -6033,10 +6389,12 @@ mod near_duplicates_tests {
         another_curated.id = MemoryId::new();
         another_curated.created_at = chrono::Utc::now();
         another_curated.updated_at = another_curated.created_at;
-        store.insert_memory(&another_curated, None).unwrap();
+        store
+            .insert_memory(&another_curated, Some(&[1.; 8]))
+            .unwrap();
         let before = store.last_oplog_seq().unwrap();
         assert!(store
-            .supersede_duplicate(&ns, &curated.id, &another_curated.id)
+            .supersede_duplicate_planned(&ns, &curated.id, &another_curated.id, 0.95)
             .unwrap()
             .is_none());
         assert_eq!(store.last_oplog_seq().unwrap(), before);
@@ -6105,7 +6463,20 @@ mod near_duplicates_tests {
             4,
         );
         store.insert_memory(&old, None).unwrap();
-        assert!(store.purge_memory_for_retention(&old.id, "").unwrap());
+        let policy = rb_types::RetentionPolicy {
+            enabled: true,
+            max_age_days: Some(1),
+            ..Default::default()
+        };
+        let (out, _) = store
+            .retention_sweep(
+                &ns,
+                &policy,
+                rb_types::ForgetMode::Hard,
+                old.created_at + chrono::Duration::days(2),
+            )
+            .unwrap();
+        assert_eq!(out.purged, 1);
         let before = store.last_oplog_seq().unwrap();
         let replacement = MemoryNote::new(
             ns.clone(),
@@ -6213,13 +6584,16 @@ mod near_duplicates_tests {
             })
             .unwrap();
         let before = store.last_oplog_seq().unwrap();
-        assert!(store.supersede_duplicate(&ns, &a, &b).unwrap().is_none());
+        assert!(store
+            .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+            .unwrap()
+            .is_none());
         assert!(matches!(
-            store.supersede_duplicate(&ns, &b, &foreign),
+            store.supersede_duplicate_planned(&ns, &b, &foreign, 0.95),
             Err(Error::NotFound(id)) if id == foreign
         ));
         assert!(matches!(
-            store.supersede_duplicate(&ns, &foreign, &b),
+            store.supersede_duplicate_planned(&ns, &foreign, &b, 0.95),
             Err(Error::NotFound(id)) if id == foreign
         ));
         assert_eq!(store.last_oplog_seq().unwrap(), before);
@@ -6246,7 +6620,9 @@ mod near_duplicates_tests {
              WHEN NEW.op = 'supersede' BEGIN SELECT RAISE(ABORT, 'audit refused'); END;",
             )
             .unwrap();
-        assert!(store.supersede_duplicate(&ns, &a, &b).is_err());
+        assert!(store
+            .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+            .is_err());
         assert_eq!(store.last_oplog_seq().unwrap(), before);
         let note = store.get_memory(&a).unwrap().unwrap();
         assert!(note.archived_at.is_none() && note.superseded_by.is_none());
@@ -6259,17 +6635,20 @@ mod near_duplicates_tests {
             .conn
             .execute_batch("DROP TRIGGER refuse_duplicate_audit")
             .unwrap();
-        assert!(store.supersede_duplicate(&ns, &a, &b).unwrap().is_some());
+        assert!(store
+            .supersede_duplicate_planned(&ns, &a, &b, 0.95)
+            .unwrap()
+            .is_some());
         assert!(matches!(
-            store.supersede_duplicate(&ns, &a, &b),
+            store.supersede_duplicate_planned(&ns, &a, &b, 0.95),
             Err(Error::StalePlan(_))
         ));
         assert!(matches!(
-            store.supersede_duplicate(&ns, &b, &a),
+            store.supersede_duplicate_planned(&ns, &b, &a, 0.95),
             Err(Error::StalePlan(_))
         ));
         assert!(matches!(
-            store.supersede_duplicate(&ns, &b, &b),
+            store.supersede_duplicate_planned(&ns, &b, &b, 0.95),
             Err(Error::InvalidArgument(_))
         ));
         let page = store.oplog_changes_since(&ns, before, 10).unwrap();
@@ -6948,6 +7327,37 @@ mod vector_write_hygiene_tests {
         let id = m.id.clone();
         store.insert_memory(&m, Some(v)).unwrap();
         id
+    }
+
+    #[test]
+    fn recall_revision_same_stamp_vector_replacement_changes_nearest() {
+        let s = SqliteStore::open_in_memory(DIM).unwrap();
+        let ns = Namespace::Global;
+        let v = [1.0; DIM];
+        let a = insert_vec(&s, &ns, "first", &v);
+        let b = insert_vec(&s, &ns, "second", &[1., 1., 1., 1., 0., 0., 0., 0.]);
+        assert_eq!(s.vector_search(&ns, &v, 1).unwrap()[0].0, a);
+        let note = s.get_memory(&a).unwrap().unwrap();
+        let before = s.corpus_snapshot(&ns).unwrap();
+        let revision = s.recall_revision().unwrap();
+        s.update_vector(
+            &a,
+            &[-1.; DIM],
+            &note.embedding_model,
+            &note.embedding_input_version,
+            (&note).into(),
+        )
+        .unwrap();
+        assert_eq!(s.vector_search(&ns, &v, 1).unwrap()[0].0, b);
+        let current = s.recall_revision().unwrap();
+        let stale = s.get_memory(&b).unwrap().unwrap();
+        assert!(matches!(
+            s.update_vector(&a, &v, "model", "stamp", (&stale).into()),
+            Err(Error::StalePlan(_))
+        ));
+        assert_eq!(s.recall_revision().unwrap(), current);
+        assert_eq!(s.corpus_snapshot(&ns).unwrap(), before);
+        assert!(s.recall_snapshot(&ns).unwrap().generation > revision);
     }
 
     fn vector_row_count(store: &SqliteStore, id: &MemoryId) -> i64 {

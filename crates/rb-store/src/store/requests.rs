@@ -79,6 +79,26 @@ impl SqliteStore {
         now: i64,
     ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
         rb_types::validate_request_id(&key.id)?;
+        self.insert_with_receipt(note, embedding, supersedes, Some((key, now)))
+    }
+
+    /// Commit an ordinary hook insert and its actual survivor in one transaction.
+    pub fn insert_hook(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        supersedes: Option<(&MemoryId, bool)>,
+    ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
+        self.insert_with_receipt(note, embedding, supersedes, None)
+    }
+
+    fn insert_with_receipt(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        supersedes: Option<(&MemoryId, bool)>,
+        request: Option<(&RequestKey, i64)>,
+    ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
         if let Some((old, _)) = supersedes {
             if note.id == *old {
                 return Err(Error::InvalidArgument(
@@ -92,9 +112,11 @@ impl SqliteStore {
             anchor.validate()?;
         }
         immediate_tx(&self.conn, || {
-            self.prune_request_ledger_in_tx(now)?;
-            if let Some(record) = self.request_record(&note.namespace, &key.id, now)? {
-                return Ok((KeyedWrite::Replay(record.replay(key)?), None));
+            if let Some((key, now)) = request {
+                self.prune_request_ledger_in_tx(now)?;
+                if let Some(record) = self.request_record(&note.namespace, &key.id, now)? {
+                    return Ok((KeyedWrite::Replay(record.replay(key)?), None));
+                }
             }
             let seqs = match supersedes {
                 Some((old, allow_curated_supersede)) => self.insert_superseding_tx_body(
@@ -124,29 +146,37 @@ impl SqliteStore {
                     &note.id,
                     Self::HOOK_NEAR_DUP_THRESHOLD,
                     Self::HOOK_NEAR_DUP_LIMIT,
+                    DuplicateIntent::Hook,
                 )? {
-                    if let Some(receipt) =
-                        self.supersede_duplicate_tx_body(ns, &candidate, &survivor, false)?
-                    {
+                    if let Some(receipt) = self.supersede_duplicate_tx_body(
+                        ns,
+                        &candidate,
+                        &survivor,
+                        DuplicateIntent::Hook,
+                        Self::HOOK_NEAR_DUP_THRESHOLD,
+                    )? {
                         survivor = receipt.survivor.clone();
                         collapses.push(receipt);
+                        break; // The survivor now has a predecessor.
                     }
                 }
             }
-            self.conn
-                .execute(
-                    "INSERT INTO remember_requests
+            if let Some((key, now)) = request {
+                self.conn
+                    .execute(
+                        "INSERT INTO remember_requests
                        (namespace, request_id, memory_id, args_digest, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        note.namespace.as_db_string(),
-                        key.id,
-                        survivor.to_string(),
-                        key.args_digest,
-                        now
-                    ],
-                )
-                .map_err(storage_err)?;
+                        rusqlite::params![
+                            note.namespace.as_db_string(),
+                            key.id,
+                            survivor.to_string(),
+                            key.args_digest,
+                            now
+                        ],
+                    )
+                    .map_err(storage_err)?;
+            }
             let outcome = if survivor == note.id {
                 KeyedWrite::Stored
             } else {
@@ -465,6 +495,76 @@ mod tests {
     }
 
     #[test]
+    fn keyed_hook_and_ordinary_hook_keep_guarded_pairs_in_both_orders() {
+        for keyed in [false, true] {
+            for reverse in [false, true] {
+                for case in 0..5 {
+                    let s = store();
+                    let ns = Namespace::Project("matrix".into());
+                    let v = [1., 0., 0., 0.];
+                    let mut left = note(&ns, "retry checkout at most three times");
+                    left.origin_source = Some("hook".into());
+                    left.session_id = Some("dev".into());
+                    let mut right = left.clone();
+                    right.id = MemoryId::new();
+                    match case {
+                        0 => right.session_id = Some("prod".into()),
+                        1 => right.content = "never retry checkout".into(),
+                        2 => {
+                            left.tags.push("confirmed-decision".into());
+                            right.tags = left.tags.clone();
+                        }
+                        3 => right.confidence = 0.6,
+                        _ => {}
+                    }
+                    let (a, b) = if reverse {
+                        (&right, &left)
+                    } else {
+                        (&left, &right)
+                    };
+                    s.insert_memory(a, Some(&v)).unwrap();
+                    if case == 4 {
+                        let x = note(&ns, "external dispute");
+                        s.insert_memory(&x, None).unwrap();
+                        s.add_link(&MemoryLink {
+                            source_id: a.id.clone(),
+                            target_id: x.id,
+                            link_type: rb_types::LinkType::Contradicts,
+                            strength: 1.,
+                            reason: "similar".into(),
+                            created_at: chrono::Utc::now(),
+                        })
+                        .unwrap();
+                    }
+                    let before = s.last_oplog_seq().unwrap();
+                    if keyed {
+                        let key = key("guarded", "args");
+                        let write = || s.insert_memory_keyed(b, Some(&v), None, &key, NOW);
+                        let (outcome, receipt) = write().unwrap();
+                        assert_eq!(outcome, KeyedWrite::Stored);
+                        assert!(receipt.unwrap().2.is_empty());
+                        assert_eq!(write().unwrap(), (KeyedWrite::Replay(b.id.clone()), None));
+                    } else {
+                        let (outcome, receipt) = s.insert_hook(b, Some(&v), None).unwrap();
+                        assert_eq!(outcome, KeyedWrite::Stored);
+                        assert!(receipt.unwrap().2.is_empty());
+                    }
+                    assert_eq!(s.last_oplog_seq().unwrap(), before + 1);
+                    assert_eq!(s.near_duplicates(&ns, &a.id, 0.97, 8).unwrap()[0].0, b.id);
+                    let both = [a.id.clone(), b.id.clone()];
+                    let contested = s.active_contradicts(&ns, &both).unwrap();
+                    assert_eq!(contested.contains(&a.id), case == 4);
+                    let hits = s.keyword_search(&ns, "checkout", 8).unwrap();
+                    for id in both {
+                        let current = s.get_memory(&id).unwrap().unwrap();
+                        assert!(current.archived_at.is_none() && current.superseded_by.is_none());
+                        assert!(hits.contains(&id));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn keyed_hook_survivor_is_committed_with_the_ledger() {
         let s = store();
         let ns = Namespace::Project("req".into());
@@ -499,6 +599,17 @@ mod tests {
         let after = s.last_oplog_seq().unwrap();
         assert_eq!(write().unwrap(), (KeyedWrite::Replay(survivor.id), None));
         assert_eq!(s.last_oplog_seq().unwrap(), after);
+        let mut third = written.clone();
+        third.id = MemoryId::new();
+        let write_third =
+            || s.insert_memory_keyed(&third, Some(&vector), None, &key("r2", "a"), NOW);
+        let (outcome, seqs) = write_third().unwrap();
+        assert_eq!(outcome, KeyedWrite::Stored);
+        assert!(seqs.unwrap().2.is_empty());
+        assert_eq!(
+            write_third().unwrap(),
+            (KeyedWrite::Replay(third.id.clone()), None)
+        );
     }
 
     #[test]

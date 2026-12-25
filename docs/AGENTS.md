@@ -76,8 +76,20 @@ succeeding.
   Matching uses persisted redacted subject/source identities, including replacement lineage.
   Ambiguous conflicts remain unresolved. Compaction custom instructions alone
   have no verified conversational role.
-  If retention hard-purges a session's prior summary, the next fold still saves
-  its replacement and advances scratch without emitting an archive for the missing row.
+  If the latest matching predecessor is curated, a refused correction is not
+  retried as an independent fact or presented as settled policy. Resolve the
+  conflict explicitly; a subsequent fold can retry the original request.
+- A summary needs a retained human task or decision, a session-attributed file
+  mutation, a named command or a useful redacted failure. Statuses, proposals,
+  generic errors, window diagnostics and reads alone are not activity. Only
+  reported paths appear in the summary and its file anchors; a dirty working
+  tree does not identify who made an edit. Shell commands do not imply paths.
+  An unavailable transcript need not prevent the first useful scratch summary,
+  but it cannot replace a prior transcript-backed summary with a partial copy.
+- Repeated boundaries reuse an acknowledged summary. Changed evidence, listed
+  file hashes or selected dependencies can supersede it, but changed diagnostic
+  counts alone do not. If retention purges a summary, only new work can replace
+  it; a missing predecessor creates no synthetic archive.
 - Source context carries actual message IDs when supplied, record byte offsets
   or OMP branch positions, text-line order and window/status metadata; missing
   IDs are not invented. Attribution is not authority: hook-confirmed user facts
@@ -88,9 +100,13 @@ succeeding.
   otherwise they record `tool reported an error`, including for nonmutation tools.
 - A per-session 128-source identity ledger survives end/checkpoint resets.
   Repeated source facts keep their IDs; exhaustion is reported and stops new
-  fact admission instead of evicting identities. Scratch remains best-effort
-  with overlapping-hook last-writer-wins behavior. Redaction and instruction
-  filtering precede persistence; directive-shaped legitimate constraints can
+  fact admission instead of evicting identities. Active scratch reserves request
+  identities before sending. A lost reply can be replayed across different
+  boundaries, including for facts whose source statement is still available.
+  Replay is best-effort, not exactly once: expiry, lost scratch, missing future
+  callbacks or an older daemon without replay support can prevent recovery.
+  Redaction and instruction filtering precede summary persistence;
+  directive-shaped legitimate constraints can
   still be dropped by the retained safety filter.
   Hook remember receipts name the final survivor after write-time deduplication,
   including an older curated row, so the ledger does not record a suppressed row.
@@ -235,6 +251,40 @@ installers and skip OMP.
   deadline, bounded I/O, and fail open on missing binaries, errors or malformed
   output. A crash/forced kill can bypass shutdown; this is best-effort capture,
   not a durable event journal.
+
+**Capture attribution (v1; reinstall the project-local extension after upgrading
+hooks).** OMP 19.8.14 was checked offline, not through a live model. The
+installed macOS arm64 bundle contains the prompt producer, task runner, session
+manager and extension event producer. In isolation, the prompt's attribution
+expression and message constructor, then `appendMessage`, were exercised with
+identical synthetic text, fixed timestamp and entry ID. Direct non-synthetic
+input gave `role: user, attribution: user`; the initial task dispatch options
+produced `role: user, attribution: agent`. Synthetic input was developer/agent.
+The installed cancellation path returned before emitting a branch event;
+the positive path emitted before-branch and branch in that order. The branch
+and tool event constructors were exercised with synthetic names,
+paths and results. The installed MCP name producer emits `mcp__rusty_brain_get`,
+`mcp__rusty_brain_recall` and `mcp__rusty_brain_context`. Its result producer
+can append a fenced duplicate view; `details.structuredContent` is authoritative.
+The callback emits `toolCallId`, `toolName`, `input`, `content` and
+`isError`. The task producer sets header `forkTrigger: task` for persisted task
+sessions. The bridge skips those sessions. Unsupported: unmarked delegated
+traffic, missing attribution, shell-indirect MCP, and proof of host delivery.
+Host attribution is not authentication: programmatic prompts can default to
+user attribution too. No session history, credentials, or inference were used.
+
+`scripts/tests/omp-extension.test.ts` replays the sanitized v1 shapes. Its
+cancellation, cold resume, tree divergence, absent ID and disposal sequences
+are synthetic callback tests, not live transition traces. A first observation
+quarantines the retained prefix. Before tree navigation, the extension
+checkpoints the current branch without closing it. Cancelling keeps the
+session open; rewinding or jumping to an existing descendant excludes the
+destination history and admits only subsequent local turns.
+A role alone, an anonymous session or a
+legacy/contradictory JSONL window cannot confirm policy. Claude Code also
+excludes sidechains, foreign sessions and copied prefixes. Ambiguous trailing
+parent input is dropped until a local request marker. Claude transcript
+ownership cases are synthetic; see the fixture README for recorded hooks.
 
 **Historical live verification:** OMP 18.2.4, Bun 1.4.2, separate bounded
 `openai-codex/gpt-5.6-luna` and `openai-codex/gpt-5.6-terra` live pairs. Native
@@ -453,14 +503,15 @@ those memories with `derived_from`, so that if one of them is later
 superseded, archived or marked wrong, the summary comes up in
 `rusty-brain review` as resting on it.
 
-- **Injected:** every memory the session-start and prompt-submission hooks
-  put into the agent's context. The list is read from the text actually
-  delivered, so a memory that was fetched but cut by the token budget is not
-  counted.
+- **Injected:** whole memory entries in prepared context. Fetched entries
+  cut by the token budget are not counted. Preparation is not evidence of
+  host acknowledgement, attention, or causal use.
 - **Recalled:** every memory returned by a rusty-brain `recall`, `get` or
   `context` tool call, when the harness reports tool results to hooks. A
   harness that does not simply contributes no recalled entries; the read set
-  is a lower bound, never a guess.
+  is a lower bound, never a guess. OMP forwards only complete, successful
+  lookup text blocks (256 KiB cap) to the local hook, without query arguments.
+  No inference from shell text, requested IDs, failures or quoted IDs.
 - **At session end:** the summary is linked to at most 50 of them, recalled
   before injected and the most recently surfaced first. A memory that can no
   longer be linked (archived since, for one) is skipped. The summary's text is
@@ -478,12 +529,16 @@ superseded, archived or marked wrong, the summary comes up in
   100 ms, extending only while this session's scratch changes, up to 500 ms
   total. A timeout or failed write skips that update, never writes unlocked,
   and does not fail the hook. Incomplete linking leaves the stored summary in
-  place and logs a warning with the linked and requested counts only.
-- **Lifetime.** The read set is removed when the session end is stored. If
-  that write fails and the scratch is kept for a retry, the read set is kept
-  with it and the retry links to it. A checkpoint (harnesses without a true
-  session end) keeps it, so each later summary is linked as well. A session
-  with nothing to summarize stores no links and its read set is discarded.
+  place and logs a warning with the linked and requested counts only. The
+  original selection is frozen before the write. Once progress is saved, a
+  retry spends its time only on unresolved targets for the same summary ID.
+  It never appends a second selection to that summary.
+- **Lifetime.** A successful end clears only observations and reads it consumed;
+  concurrent activity, including a refreshed ID, survives. A checkpoint or
+  pre-compaction retains them. Failed delivery, incomplete linking or uncertain
+  history keeps retryable work. A genuinely empty end discards the snapshot
+  without writing links. Active reservations and replay fingerprints expire
+  along with observations and source identities.
   After 24 hours of inactivity, cleanup keeps only the fold counter, prior
   summary ID and read-order counter for a settled fold until the 30-day
   request-ID window expires. The counter keeps concurrent reads ordered

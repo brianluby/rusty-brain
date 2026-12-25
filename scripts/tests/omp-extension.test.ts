@@ -9,6 +9,7 @@ type JsonObject = Record<string, unknown>;
 type Handler = (event: JsonObject, context: ExtensionContext) => unknown;
 type FixtureRecord = { phase: string; envelope?: JsonObject; session_id?: string };
 type CaptureWindow = {
+  branch_domain?: string;
   incomplete: boolean;
   byte_cap: number;
   branch_entries?: number;
@@ -171,7 +172,7 @@ test("placebo matches UTF-8 token estimates and never starts hooks across lifecy
   }
   expect(messages).toEqual(sourceMessages.map((message) => ".".repeat(Math.ceil(Buffer.byteLength(message) / 4) * 4)));
   expect(await receiptMessages()).toEqual(messages);
-  for (const event of ["session_before_switch", "session_switch", "session_before_branch", "session_branch", "session_tree"]) {
+  for (const event of ["session_before_switch", "session_switch", "session_before_branch", "session_branch", "session_before_tree", "session_tree"]) {
     await instance.emit(event);
   }
   await instance.emit("session_shutdown");
@@ -303,9 +304,221 @@ test("receipt I/O failure is distinguishable from absent recall without blocking
   expect(await receiptMessages()).toEqual(["Stored β decision 𐐀"]);
 });
 
+// OMP 19.8.14, v1. Offline producer expressions with synthetic text/ids (docs/AGENTS.md).
+const user = (id: string, text: string, attribution = "user") => ({
+  type: "message", id, message: { role: "user", attribution, timestamp: 1, content: [{ type: "text", text }] },
+});
+
+test("ownership: cancellation, inherited prefix, changed path and known resume", async () => {
+  const parent = [user("cold", "Decision: unverified")];
+  const instance = host("parent", parent);
+  await instance.emit("session_start");
+  parent.push(user("owned", "Decision: local"));
+  await instance.emit("session_before_branch", { reason: "fork", entryId: "owned" });
+  parent.push(user("after-cancel", "Decision: still local"));
+  await instance.emit("session_before_branch");
+  const child = [...parent];
+  instance.switchTo("child", child);
+  await instance.emit("session_branch", { reason: "fork", previousSessionFile: "session.jsonl" });
+  child.push(user("delegated", "Decision: same", "agent"), user("direct", "Decision: same"));
+  await instance.emit("session_before_switch");
+  child.splice(0, child.length, user("foreign", "Decision: tree"));
+  await instance.emit("session_tree");
+  child.push(user("tree-local", "Decision: new"));
+  await instance.emit("session_before_switch");
+  instance.switchTo("parent", parent);
+  await instance.emit("session_switch");
+  await instance.emit("session_shutdown");
+  const ids = (await fixtureRecords()).filter(r => r.envelope?.transcript_jsonl)
+    .map(r => capturedTranscript(r.envelope?.transcript_jsonl).messages.map(m => m.id));
+  expect(ids).toEqual([["owned"], ["owned", "after-cancel"], ["direct"], ["tree-local"], ["owned", "after-cancel"]]);
+  const domains = (await fixtureRecords()).filter(r => r.envelope?.transcript_jsonl)
+    .map(r => capturedTranscript(r.envelope?.transcript_jsonl).window.branch_domain);
+  expect(domains[0]).toBe(domains[1]);
+  expect(domains[0]).toBe(domains[4]);
+  expect(domains[2]).not.toBe(domains[3]);
+});
+
+test("ownership: tree checkpoints keep cancelled work and quarantine both rewinds and forward jumps", async () => {
+  const branch: unknown[] = [];
+  const instance = host("tree", branch);
+  await instance.emit("session_start");
+  branch.push(user("decision", "Decision: local"),
+    { type: "message", id: "reply", message: { role: "assistant", content: "Noted" } },
+    user("tail", "Explain the change"));
+  await instance.emit("session_before_tree"); // cancelled; no session_tree
+  branch.push(user("continued", "Decision: still local"));
+  await instance.emit("session_before_tree");
+  branch.length = 2;
+  await instance.emit("session_tree");
+  branch.push(user("after", "Decision: after rewind"));
+  await instance.emit("session_before_tree");
+  branch.push(user("inherited", "Decision: previously existing descendant"));
+  await instance.emit("session_tree");
+  branch.push(user("fresh", "Decision: after forward jump"));
+  await instance.emit("session_shutdown");
+  const folds = (await fixtureRecords()).filter(r => r.envelope?.transcript_jsonl)
+    .map(r => capturedTranscript(r.envelope?.transcript_jsonl));
+  expect(folds.map(fold => fold.messages.map(m => m.id))).toEqual([
+    ["decision", "reply", "tail"], ["decision", "reply", "tail", "continued"], ["after"], ["fresh"],
+  ]);
+  expect(folds[0].window.branch_domain).toBe(folds[1].window.branch_domain);
+  expect(folds[1].window.branch_domain).not.toBe(folds[2].window.branch_domain);
+  expect(folds[2].window.branch_domain).not.toBe(folds[3].window.branch_domain);
+});
+
+test("ownership: anonymous and task sessions do not attribute history", async () => {
+  const branch: unknown[] = [];
+  const instance = host(null, branch);
+  await instance.emit("session_start");
+  branch.push(user("unknown", "Decision: anonymous"));
+  await instance.emit("session_shutdown");
+  const task = host("task");
+  Object.assign(task.context.sessionManager, { getHeader: () => ({ id: "task", forkTrigger: "task" }) });
+  await task.emit("session_start");
+  await task.emit("tool_result", successfulTool);
+  await task.emit("session_shutdown");
+  const records = await fixtureRecords();
+  expect(records).toHaveLength(1);
+  expect(capturedTranscript(records[0].envelope?.transcript_jsonl).messages).toEqual([]);
+});
+
+test("structural_noise: exclude machinery before selecting first goal and preserve adjacent prose", async () => {
+  const branch: unknown[] = [];
+  const instance = host("machine", branch);
+  await instance.emit("session_start");
+  branch.push(user("assignment", "Complete assignment thoroughly:\n# Target src/lib.rs\nDecision: machine"),
+    user("injected", "# Rusty Brain — Memories relevant to this prompt\nDecision: injected"),
+    user("mixed", "<system-reminder>secret<task-notification>hidden</task-notification></system-reminder>\nExplain the assignment"),
+    ...Array.from({ length: 8 }, (_, i) => user(String(i), "x".repeat(66000))),
+    user("late", "Decision: keep\n<hook_prompt>\nDecision: unclosed"));
+  await instance.emit("session_shutdown");
+  const raw = (await fixtureRecords())[0].envelope?.transcript_jsonl;
+  const rows = capturedTranscript(raw).messages;
+  expect(rows[0].id).toBe("mixed");
+  expect(rows.at(-1)?.id).toBe("late");
+  expect(raw).toContain("Explain the assignment");
+  expect(raw).toContain("Decision: keep");
+  expect(raw).not.toMatch(/secret|hidden|Decision: unclosed/);
+});
+
+test("structural_noise: preserve comparisons across lines and blocks but suppress split host tags", async () => {
+  const branch: unknown[] = [];
+  const instance = host("comparisons", branch);
+  await instance.emit("session_start");
+  const latency = "Constraint: latency: p99 must stay <100 ms";
+  const mixed = user("mixed", "Constraint: size: n < 10\nDecision: keep this\nBudget <= 5");
+  mixed.message.content.push({ type: "text", text: "Decision: keep the next block" });
+  const split = user("split", "<system-rem\ninder>secret</system-reminder>\n<hook_pro");
+  split.message.content.push({ type: "text", text: "mpt>hidden</hook_prompt>\nDecision: genuine" });
+  branch.push(user("single", latency), mixed, split, user("delimited", "<\nsystem-reminder>secret</system-reminder>"));
+  await instance.emit("session_shutdown");
+  const rows = capturedTranscript((await fixtureRecords())[0].envelope?.transcript_jsonl).messages;
+  expect(rows.map(row => row.id)).toEqual(["single", "mixed", "split"]);
+  expect(rows[0].message.content).toEqual([{ type: "text", capture_block: 0, text: latency }]);
+  expect(rows[1].message.content).toEqual(mixed.message.content.map((part, capture_block) => ({ ...part, capture_block })));
+  expect(rows[2].message.content).toEqual([
+    { type: "text", capture_block: 0, text: "\n\n" },
+    { type: "text", capture_block: 1, text: "\nDecision: genuine" },
+  ]);
+});
+
+test("structural_noise: a fenced memory example cannot suppress later human decisions", async () => {
+  const branch: unknown[] = [];
+  const instance = host("fences", branch);
+  await instance.emit("session_start");
+  const heading = "# Rusty Brain — Stable project context";
+  for (const fence of ["```", "~~~"]) {
+    branch.push(user(fence === "```" ? "backticks" : "tildes", `${fence}md\n${heading}\nDecision: example\n${fence}\nDecision: genuine\n${heading}\nDecision: injected`));
+  }
+  await instance.emit("session_shutdown");
+  const rows = capturedTranscript((await fixtureRecords())[0].envelope?.transcript_jsonl).messages;
+  expect(rows.map(row => row.id)).toEqual(["backticks", "tildes"]);
+  for (const row of rows) {
+    expect(row.message.content).toEqual([{ type: "text", capture_block: 0, text: "\n\n\n\nDecision: genuine\n\n" }]);
+  }
+});
+
+test("structural_noise: abstention detail pointer never takes the initial goal slot", async () => {
+  const branch: unknown[] = [];
+  const instance = host("abstention", branch);
+  await instance.emit("session_start");
+  const footer = "Incomplete subjects, not complete policy. MCP get(id), or `rusty-brain get <id>` for caveats; history: full MCP toolset or `rusty-brain history <id>`. Same namespace; locators unverified.";
+  branch.push(user("notice", "# Rusty Brain — No memory injected\n\nRecall abstained (no_candidates): the corpus has no candidate for this prompt.\n\n" + footer),
+    user("own", "What happened?"));
+  await instance.emit("session_shutdown");
+  const transcript = capturedTranscript((await fixtureRecords())[0].envelope?.transcript_jsonl);
+  expect(transcript.messages.map(m => m.id)).toEqual(["own"]);
+});
+
+test("lookup: reject conflicting status at event, details and block boundaries", async () => {
+  const instance = host();
+  const block = { type: "text", text: '{"memory":{"id":"bb1784ac-6d78-4dad-92c6-83a1b735c4c8"}}' };
+  const event = { toolName: "mcp__rusty_brain_get", input: {}, isError: false, content: [block] };
+  for (const veto of [{ partial: true }, { complete: false }, { exitCode: 1 }, { exit_code: 2 },
+    { success: false }, { isTruncated: true }, { content_complete: false }, { error: "failed" }, { is_error: true }]) {
+    await instance.emit("tool_result", { ...event, ...veto });
+    await instance.emit("tool_result", { ...event, details: veto });
+    await instance.emit("tool_result", { ...event, content: [block, { ...block, ...veto }] });
+  }
+  expect((await fixtureRecords()).filter(record => record.envelope)).toHaveLength(0);
+});
+
+test("lookup: OMP 19.8.14 producer names, structured result and mismatched metadata", async () => {
+  const instance = host();
+  for (const op of ["recall", "context", "get"]) {
+    const structuredContent = op === "recall" ? { results: [] } : op === "context" ? { stable: [] } : { memory: null };
+    const rawContent = [{ type: "text", text: op === "get" ? JSON.stringify(structuredContent) : "rendered" }];
+    const content = [...rawContent, { type: "text", text: "```json\n" + JSON.stringify(structuredContent, null, 2) + "\n```" }];
+    const details = { serverName: "rusty-brain", mcpToolName: op, rawContent, structuredContent };
+    const event = { toolName: "mcp__rusty_brain_" + op, toolCallId: "lookup-1", input: {}, content, details, isError: false };
+    await instance.emit("tool_result", event);
+    await instance.emit("tool_result", { ...event, details: { ...details, serverName: "other" } });
+    await instance.emit("tool_result", { ...event, details: { ...details, mcpToolName: "remember" } });
+    await instance.emit("tool_result", { ...event, details: { ...details, meta: { truncation: { artifactId: "oversize" } } } });
+  }
+  const outputs = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!.tool_response as JsonObject);
+  expect(outputs.map(o => o.structuredContent)).toEqual([{results: []}, {stable: []}, {memory: null}]);
+  expect(outputs.every(o => Array.isArray(o.content) && o.content.length === 2)).toBe(true);
+});
+
+test("lookup: share the exact Rust namespace and operation matrix", async () => {
+  const names = await Bun.file(new URL("../../crates/rb-hooks/tests/fixtures/lookup-names-v1.json", import.meta.url)).json() as { accepted: string[]; rejected: string[] };
+  const instance = host();
+  for (const toolName of [...names.accepted, ...names.rejected]) {
+    await instance.emit("tool_result", { toolName, input: {}, isError: false, content: [{ type: "text", text: "{}" }] });
+  }
+  const reads = (await fixtureRecords()).filter(record => Array.isArray((record.envelope?.tool_response as JsonObject | undefined)?.content));
+  expect(reads.map(r => r.envelope?.tool_name)).toEqual(names.accepted);
+});
+
+test("lookup: forward only complete successful Rusty Brain text blocks and no query", async () => {
+  const instance = host();
+  const block = { type: "text", text: '{"memory":null}' };
+  const event = { toolName: "mcp__rusty_brain__get", toolCallId: "lookup-1", input: { query: "query-secret" }, content: [block], isError: false };
+  for (const op of ["get", "recall", "context"]) await instance.emit("tool_result", { ...event, toolName: "mcp__rusty_brain__" + op });
+  const forwarded = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(forwarded.map(call => call.tool_name)).toEqual(["mcp__rusty_brain__get", "mcp__rusty_brain__recall", "mcp__rusty_brain__context"]);
+  for (const call of forwarded) {
+    expect(call.tool_call_id).toBe("lookup-1");
+    expect(call.tool_input).toEqual({});
+    expect(call.tool_response).toEqual({ content: [block], is_error: false });
+  }
+  await instance.emit("tool_result", { ...event, toolCallId: "oversized", content: [{ ...block, text: "x".repeat(262144) }] });
+  expect((await fixtureRecords()).filter(r => r.envelope)).toHaveLength(forwarded.length);
+  for (const extra of [{ isError: true }, { isError: undefined }, { content: [block, { type: "image" }] },
+    { toolName: "other-rusty_brain.get" },
+    { toolName: "bash", input: { command: "mcp__rusty_brain__get" } }, { toolName: "other" }]) {
+    await instance.emit("tool_result", { ...event, ...extra });
+  }
+  const calls = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(JSON.stringify(calls)).not.toContain("query-secret");
+  expect(JSON.stringify(calls.slice(forwarded.length))).not.toContain("memory");
+});
+
 test("shutdown waits for actual capture, preserves hashline input and sends text-only inline transcript", async () => {
   const branch = [
-    { type: "message", message: { role: "user", content: "Choose option B" } },
+    { type: "message", message: { role: "user", attribution: "user", content: "Choose option B" } },
     { type: "message", message: { role: "assistant", content: [
       { type: "thinking", thinking: "private reasoning" }, { type: "text", text: "Option B" },
       { type: "text", text: "selected" },
@@ -317,7 +530,9 @@ test("shutdown waits for actual capture, preserves hashline input and sends text
     { type: "custom_message", content: "injected memory secret" },
     { type: "message", message: { role: "custom", content: "custom secret" } },
   ];
-  const instance = host("session-capture", branch);
+  const instance = host("session-capture");
+  await instance.emit("session_start");
+  instance.switchTo("session-capture", branch);
   const patch = "*** Begin Patch\n[src/result.ts#ABCD]\nPUT 1.=1:\n+changed\n*** End Patch\n";
   const capture = instance.emit("tool_result", {
     toolName: "edit", input: { input: patch }, content: [{ type: "text", text: "edited" }], isError: false,
@@ -334,7 +549,7 @@ test("shutdown waits for actual capture, preserves hashline input and sends text
   expect(transcript.window).toMatchObject({ incomplete: true, branch_entries: branch.length, selected_entries: 2 });
   expect(transcript.messages.map((record) => record.message)).toEqual([
     { role: "user", content: "Choose option B" },
-    { role: "assistant", content: "Option B\nselected" },
+    { role: "assistant", content: [{ type: "text", text: "Option B", capture_block: 1 }, { type: "text", text: "selected", capture_block: 2 }] },
   ]);
   expect(transcript.messages.every((record) => record.content_complete)).toBe(true);
   expect((await readdir(directory)).sort()).toEqual(["fixture-hook.ts", "hook-events.jsonl"]);
@@ -361,10 +576,12 @@ test("large writes retain mutation paths and error captures retain bounded error
 });
 
 test("transcript cap preserves initial goal and recent text within escaped UTF-8 byte bounds", async () => {
-  const instance = host("bounded", [
-    { type: "message", id: "initial-goal", message: { role: "user", content: "old".repeat(200_000) } },
+  const instance = host("bounded");
+  await instance.emit("session_start");
+  instance.switchTo("bounded", [
+    { type: "message", id: "initial-goal", message: { role: "user", attribution: "user", content: "old".repeat(200_000) } },
     { type: "message", id: "recent-evidence", message: { role: "assistant", content: "é𐐀\u0000\"".repeat(80_000) } },
-    { type: "message", id: "latest-question", message: { role: "user", content: "Newest question" } },
+    { type: "message", id: "latest-question", message: { role: "user", attribution: "user", content: "Newest question" } },
   ]);
   await instance.emit("session_shutdown");
   const inline = (await fixtureRecords())[0].envelope?.transcript_jsonl;
@@ -390,9 +607,11 @@ test("transcript cap preserves initial goal and recent text within escaped UTF-8
 
 test("a long final assistant response cannot crowd out the preceding user correction", async () => {
   const correction = "Correction: storage: use SQLite instead of PostgreSQL";
-  const instance = host("adjacent-correction", [
-    { type: "message", id: "old-policy", message: { role: "user", content: "Decision: storage: use PostgreSQL" } },
-    { type: "message", id: "user-correction", message: { role: "user", content: correction } },
+  const instance = host("adjacent-correction");
+  await instance.emit("session_start");
+  instance.switchTo("adjacent-correction", [
+    { type: "message", id: "old-policy", message: { role: "user", attribution: "user", content: "Decision: storage: use PostgreSQL" } },
+    { type: "message", id: "user-correction", message: { role: "user", attribution: "user", content: correction } },
     { type: "message", id: "long-response", message: { role: "assistant", content: "Implementation detail. ".repeat(20_000) } },
   ]);
   await instance.emit("session_shutdown");
@@ -405,8 +624,10 @@ test("a long final assistant response cannot crowd out the preceding user correc
 
 
 test("cancel-safe transition checkpoints use the old session and drain prior captures without closing it", async () => {
-  const instance = host("old-session", [
-    { type: "message", message: { role: "user", content: "Old conversation" } },
+  const instance = host("old-session");
+  await instance.emit("session_start");
+  instance.switchTo("old-session", [
+    { type: "message", message: { role: "user", attribution: "user", content: "Old conversation" } },
   ]);
   const capture = instance.emit("tool_result", successfulTool);
   const checkpoint = instance.emit("session_before_switch");
@@ -429,7 +650,7 @@ test("cancel-safe transition checkpoints use the old session and drain prior cap
     .toEqual([{ role: "user", content: "Old conversation" }]);
   expect(records[7].envelope?.session_id).toBe("new-session");
   expect(capturedTranscript(records[7].envelope?.transcript_jsonl).messages.map((record) => record.message))
-    .toEqual([{ role: "user", content: "New conversation" }]);
+    .toEqual([]); // Already present at branch entry: not owned.
 });
 
 test("unavailable branch reports an incomplete window without losing shutdown identity", async () => {

@@ -59,11 +59,8 @@ pub struct RememberInput {
 
 /// What `recall_with_status` returns (W1.6d + Vikunja #62): the ranked
 /// results, whether retrieval DEGRADED to keyword + graph because the
-/// embedder errored, whether recall ABSTAINED (and why), and the read-time
-/// corpus snapshot the results were drawn from. The daemon forwards
-/// `degraded`/`abstained`/`snapshot` on the wire so clients can warn, render
-/// an explicit no-memory path, and pin eval runs instead of silently serving
-/// vector-blind or below-threshold results.
+/// embedder errored, whether recall ABSTAINED (and why), and optional
+/// evidence that persisted inputs stayed stable throughout this read.
 #[derive(Debug, Clone)]
 pub struct RecallOutcome {
     pub results: Vec<rb_types::SearchResult>,
@@ -73,9 +70,8 @@ pub struct RecallOutcome {
     /// `filter_excluded`, `degraded_backend`, or `below_threshold` (the
     /// calibrated gate over the weighted blend). `None` on a served recall.
     pub abstained: Option<rb_types::AbstainReason>,
-    /// Read-time corpus snapshot fingerprint (Vikunja #62): `None` on
-    /// backends without a cheap derivation (tests' in-memory mocks) or when
-    /// the derivation errors — snapshot is observability, never a gate.
+    /// Ranked store-wide revision plus namespace count and latest update.
+    /// None means unverified, never a reason to repeat or reject retrieval.
     pub snapshot: Option<rb_types::CorpusSnapshot>,
 }
 
@@ -335,12 +331,22 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         {
             return Ok((record.replay(&key)?, true));
         }
+        self.remember_with_receipt(input, supersedes, Some(key))
+            .await
+    }
+
+    async fn remember_with_receipt(
+        &self,
+        input: RememberInput,
+        supersedes: Option<(MemoryId, bool)>,
+        key: Option<rb_types::RequestKey>,
+    ) -> rb_types::Result<(MemoryId, bool)> {
         let (note, embedding) = self.compose_note(input).await?;
         let id = note.id.clone();
         let embedding_for_links = embedding.clone();
         match self
             .backend
-            .write_keyed(note, embedding, supersedes, key)
+            .write_with_receipt(note, embedding, supersedes, key)
             .await?
         {
             rb_types::KeyedWrite::Replay(original) => Ok((original, true)),
@@ -361,6 +367,12 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         input: RememberInput,
         supersedes: Option<(MemoryId, bool)>,
     ) -> rb_types::Result<MemoryId> {
+        if self.fixed_now.is_none() && input.provenance.origin_source.as_deref() == Some("hook") {
+            return self
+                .remember_with_receipt(input, supersedes, None)
+                .await
+                .map(|(id, _)| id);
+        }
         let (note, embedding) = self.compose_note(input).await?;
         let id = note.id.clone();
         let embedding_for_links = embedding.clone();
@@ -407,16 +419,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // checked so a rejected write costs no enrichment or embedding work.
         // The structured rejection carries its machine-readable code
         // (`[write-gate:<code>]`) through `InvalidArgument`.
-        rb_types::validate_write(
-            self.write_gate.policy_for(&self.namespace),
-            &self.namespace,
+        self.validate_note_write(
             input.provenance.channel,
             &input.memory_type,
             &input.content,
             input.context.as_deref(),
             input.anchors.len(),
-        )
-        .map_err(|rejection| rb_types::Error::InvalidArgument(rejection.to_string()))?;
+        )?;
         rb_types::validate_importance(input.importance)?;
         // Fail-closed confidence range check on an EXPLICIT caller prior
         // (mirrors the storage CHECK, but surfaces as a clean validation error
@@ -531,6 +540,67 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 }
             }
         }
+        self.embed_note(note).await
+    }
+
+    fn validate_note_write(
+        &self,
+        channel: Option<rb_types::WriteChannel>,
+        memory_type: &rb_types::MemoryType,
+        content: &str,
+        context: Option<&str>,
+        anchors: usize,
+    ) -> rb_types::Result<()> {
+        rb_types::validate_write(
+            self.write_gate.policy_for(&self.namespace),
+            &self.namespace,
+            channel,
+            memory_type,
+            content,
+            context,
+            anchors,
+        )
+        .map_err(|rejection| rb_types::Error::InvalidArgument(rejection.to_string()))
+    }
+
+    /// Re-embed the common evidence without enriching it or attributing it to the reviewer.
+    pub async fn compose_policy_merge(
+        &self,
+        source: &MemoryNote,
+        importance: u8,
+        actor: Option<rb_types::WriteChannel>,
+    ) -> rb_types::Result<(MemoryNote, Option<Vec<f32>>)> {
+        self.validate_note_write(
+            actor,
+            &source.memory_type,
+            &source.content,
+            Some(&source.context),
+            source.anchors.len(),
+        )?;
+        rb_types::validate_importance(importance)?;
+        let now = self.fixed_now.unwrap_or_else(chrono::Utc::now);
+        let note = MemoryNote {
+            id: MemoryId::new(),
+            created_at: now,
+            updated_at: now,
+            importance,
+            access_count: 0,
+            last_accessed_at: None,
+            links: Vec::new(),
+            contested: false,
+            archived_at: None,
+            superseded_by: None,
+            human_curated: false,
+            choice_key: None,
+            ..source.clone()
+        };
+        self.embed_note(note).await
+    }
+
+    async fn embed_note(
+        &self,
+        mut note: MemoryNote,
+    ) -> rb_types::Result<(MemoryNote, Option<Vec<f32>>)> {
         note.embedding_model = self.embedder.model_id().to_string();
         // Stamp the composition version alongside the model so the `reembed`
         // batch can detect rows built from an older representation (Feature A).
@@ -590,7 +660,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             })
             .collect();
         for link in self.linker.link(&new_note, &candidates) {
-            if let Err(e) = self.backend.add_link(link).await {
+            if let Err(e) = self.backend.add_generated_link(link).await {
                 tracing::warn!(error = %e, "add_link failed; skipping one link");
             }
         }
@@ -664,6 +734,8 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             }
         };
 
+        // External provider work is outside the audited interval.
+        let mut opening = self.backend.recall_revision().await.ok().flatten();
         let keyword = self
             .backend
             .keyword(
@@ -916,8 +988,9 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // rule decides, exactly as before they existed.
         let observations = match self.observations_for(notes.values(), repo_snapshot).await {
             Ok(observations) => observations,
-            Err(e) => {
-                tracing::warn!("anchor observations unavailable for recall staleness: {e}");
+            Err(_) => {
+                opening = None;
+                tracing::warn!("anchor observations unavailable for recall staleness");
                 Default::default()
             }
         };
@@ -1002,8 +1075,9 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                         result.dependency_review = pending.contains(&result.memory.id);
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("dependency reviews unavailable for recall: {e}");
+                Err(_) => {
+                    opening = None;
+                    tracing::warn!("dependency reviews unavailable for recall");
                 }
             }
         }
@@ -1022,7 +1096,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // 0.2724 → 0.218 at 0.80, under the 0.22 bar; PR #89 review).
         // `Linear` only: `Rrf` scores live on a different, uncalibrated scale
         // (the SCORE_FLOOR precedent).
-        let mut abstained: Option<rb_types::AbstainReason> = None;
+        let mut gated = false;
         if self.fusion_mode == FusionMode::Linear {
             if let (Some(threshold), Some(top)) = (self.abstain_threshold, results.first()) {
                 let bar = if top.memory.session_id.is_some() {
@@ -1036,7 +1110,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                         bar,
                         "recall abstains: best candidate below the calibrated threshold"
                     );
-                    abstained = Some(rb_types::AbstainReason::BelowThreshold);
+                    gated = true;
                     // Withhold everything: partial results below an
                     // under-bar top would still be unsupported-memory
                     // injection.
@@ -1049,33 +1123,24 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // set. Precedence (PR #89 review, most conservative first): the
         // backend was DEGRADED → warn/retry before concluding anything about
         // the corpus (a down channel hid hits; "no candidates" is not
-        // established); observed filter exclusion → query may be answerable
-        // without the metadata filter; no eligible candidates → no_candidates;
-        // otherwise the calibrated gate or score floor withheld the evidence.
+        // established); a healthy gate refusal means an eligible candidate
+        // survived filtering. Only then distinguish excluded candidates,
+        // lack of eligible candidates, and rejection by the score floor.
         // Quarantine/namespace/confidence drops are never filter decisions.
-        if results.is_empty() && abstained.is_none() {
-            abstained = Some(if degraded {
+        let abstained = results.is_empty().then_some({
+            if degraded {
                 rb_types::AbstainReason::DegradedBackend
+            } else if gated {
+                rb_types::AbstainReason::BelowThreshold
             } else if filter_dropped_any {
                 rb_types::AbstainReason::FilterExcluded
             } else if order.is_empty() || notes.is_empty() {
                 rb_types::AbstainReason::NoCandidates
             } else {
                 rb_types::AbstainReason::BelowThreshold
-            });
-        }
-
-        // Read-time corpus snapshot (Vikunja #62): one cheap backend read so
-        // a response/eval run can pin the corpus state it was computed
-        // against. FAIL-OPEN: a derivation error omits the snapshot — it is
-        // observability, never a gate on retrieval.
-        let snapshot = match self.backend.corpus_snapshot(self.namespace.clone()).await {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                tracing::debug!(error = %e, "corpus snapshot failed; omitting");
-                None
             }
-        };
+        });
+
         let returned_ids: Vec<MemoryId> = results.iter().map(|r| r.memory.id.clone()).collect();
 
         // Contradiction surfacing (Feature C): for the returned (post-ranking,
@@ -1084,12 +1149,26 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // rather than failing recall. When a contested FILTER already resolved
         // the set (fail-closed above), reuse it instead of a second lookup.
         let contested = match contested_for_annotation {
-            Some(set) => set,
+            Some(set) => Some(set),
             None => self.contested_set(&returned_ids).await,
         };
         for r in &mut results {
-            r.memory.contested = contested.contains(&r.memory.id);
+            r.memory.contested = contested
+                .as_ref()
+                .is_some_and(|set| set.contains(&r.memory.id));
         }
+
+        // Close after the last disclosure, including an honestly empty result.
+        let snapshot = if let Some(before) = opening.filter(|_| contested.is_some()) {
+            self.backend
+                .recall_snapshot(self.namespace.clone())
+                .await
+                .ok()
+                .flatten()
+                .filter(|after| after.generation == before)
+        } else {
+            None
+        };
 
         // Best-effort batch access tracking. W1.8: the daemon backend BUFFERS
         // these bumps and flushes them off the recall path, so this call costs
@@ -1109,22 +1188,20 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
     }
 
     /// Batch-load the subset of `ids` that have an active `contradicts` link
-    /// (Feature C). FAIL-OPEN: on a lookup error this returns an empty set (so
-    /// results surface unflagged), logging at debug — surfacing contested state
-    /// is best-effort enrichment, never a gate on retrieval.
-    async fn contested_set(&self, ids: &[MemoryId]) -> std::collections::HashSet<MemoryId> {
+    /// None distinguishes unavailable evidence from verified absence.
+    async fn contested_set(&self, ids: &[MemoryId]) -> Option<std::collections::HashSet<MemoryId>> {
         if ids.is_empty() {
-            return std::collections::HashSet::new();
+            return Some(std::collections::HashSet::new());
         }
         match self
             .backend
             .active_contradicts(self.namespace.clone(), ids.to_vec())
             .await
         {
-            Ok(set) => set,
-            Err(e) => {
-                tracing::debug!(error = %e, "contradiction lookup failed; returning unflagged");
-                std::collections::HashSet::new()
+            Ok(set) => Some(set),
+            Err(_) => {
+                tracing::debug!("contradiction lookup failed; returning unflagged");
+                None
             }
         }
     }
@@ -1137,7 +1214,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             return;
         }
         let ids: Vec<MemoryId> = notes.iter().map(|n| n.id.clone()).collect();
-        let contested = self.contested_set(&ids).await;
+        let contested = self.contested_set(&ids).await.unwrap_or_default();
         for n in notes.iter_mut() {
             n.contested = contested.contains(&n.id);
         }
@@ -1229,7 +1306,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         if let Some(note) = found.as_mut() {
             // Surface the contested flag on the get payload (Feature C, fail-open).
             let contested = self.contested_set(std::slice::from_ref(&id)).await;
-            note.contested = contested.contains(&id);
+            note.contested = contested.is_some_and(|set| set.contains(&id));
             if let Err(e) = self.backend.record_access(id.clone()).await {
                 tracing::debug!(error = %e, memory_id = %id, "record_access failed; ignoring");
             }
@@ -1964,6 +2041,9 @@ mod tests {
             .collect();
         assert_eq!(got, vec![ids[2].clone()]);
         assert!(uncontested_only.iter().all(|r| !r.memory.contested));
+        // Per query: two filtered channels, graph seed, hydrated candidates.
+        // Final annotations must reuse the mandatory candidate answer.
+        assert_eq!(eng.backend().dispute_reads.load(Ordering::SeqCst), 8);
     }
 
     #[tokio::test]
@@ -2750,6 +2830,7 @@ mod tests {
             .await
             .unwrap();
         assert!(outcome.degraded, "embedder error must flag degradation");
+        assert_eq!(outcome.snapshot.unwrap().memories, 1);
         assert!(
             !outcome.results.is_empty(),
             "the keyword channel must still serve the stored memory"
@@ -2762,6 +2843,15 @@ mod tests {
             outcome.results.iter().any(|r| r.channels.fts),
             "the surviving keyword channel attributes the hits"
         );
+
+        *eng.backend().audit_fault.lock().unwrap() = Some("changing");
+        let moving = eng
+            .recall_with_status("sqlite checkpoint", 10, &Default::default())
+            .await
+            .unwrap();
+        assert!(moving.degraded && moving.snapshot.is_none());
+        assert_eq!(moving.results[0].memory.id, outcome.results[0].memory.id);
+        assert_eq!(moving.results[0].channels, outcome.results[0].channels);
 
         // The thin recall() wrapper serves the same degraded results.
         let results = eng
@@ -3189,6 +3279,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_abstention_serves_equality_and_the_lower_runner_up() {
+        // Fresh importance 5 + perfect vector: 0.45 + 0.05 + 0.05 = 0.55.
+        let eng = engine()
+            .with_fixed_now(chrono::Utc::now())
+            .with_abstain_threshold(Some(0.55));
+        let top = eng.remember(input("bright lantern", 5)).await.unwrap();
+        let next = eng.remember(input("quiet stream", 5)).await.unwrap();
+        eng.backend().set_keyword_results(vec![]);
+        eng.backend()
+            .set_vector_results(vec![(top.clone(), 0.0), (next.clone(), 0.8)]);
+        let outcome = eng
+            .recall_with_status("unrelated query", 10, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome.abstained, None);
+        assert_eq!(outcome.results.len(), 2);
+        let (first, second) = (&outcome.results[0], &outcome.results[1]);
+        assert_eq!(first.memory.id, top);
+        assert_eq!(second.memory.id, next);
+        let bar = 0.55 * first.memory.trust_class.score_multiplier();
+        assert_eq!(first.score, bar);
+        assert!(second.score < bar);
+        assert_eq!(eng.backend().note_of(&top).unwrap().access_count, 1);
+        assert_eq!(eng.backend().note_of(&next).unwrap().access_count, 1);
+    }
+
+    #[tokio::test]
+    async fn abstain_threshold_degraded_gate() {
+        let eng = MemoryEngine::new(
+            MockBackend::default(),
+            QueryFailingProvider,
+            Namespace::Project("rb".into()),
+        );
+        let id = eng
+            .remember(input("sqlite wal checkpoint", 5))
+            .await
+            .unwrap();
+        let filter = rb_types::RecallFilter::default();
+        let served = eng.recall_with_status("sqlite", 5, &filter).await.unwrap();
+        assert!(served.degraded && served.abstained.is_none());
+        assert_eq!(served.results[0].memory.id, id);
+        assert!(served.results[0].channels.fts && !served.results[0].channels.vector);
+        let before = eng.backend().record_access_count();
+        let eng = eng.with_abstain_threshold(Some(1.0));
+        let refused = eng.recall_with_status("sqlite", 5, &filter).await.unwrap();
+        assert!(refused.degraded && refused.results.is_empty());
+        assert_eq!(
+            refused.abstained,
+            Some(rb_types::AbstainReason::DegradedBackend)
+        );
+        assert_eq!(eng.backend().record_access_count(), before);
+    }
+
+    #[tokio::test]
     async fn recall_does_not_abstain_on_a_strong_top_match() {
         // Keyword rank 0 + importance 9 + fresh: ~= 0.44, comfortably over
         // the gate. A served recall carries abstained = None.
@@ -3410,6 +3554,70 @@ mod tests {
             "RRF is not gated by the Linear bar"
         );
         assert_eq!(outcome.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recall_audit_faults_do_not_rerank_retry_or_credit_withheld_hits() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let eng = MemoryEngine::new(
+            MockBackend::default(),
+            CountingProvider {
+                calls: calls.clone(),
+            },
+            Namespace::Global,
+        )
+        .with_fixed_now(chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap());
+        let id = eng.remember(input("ranked audit", 5)).await.unwrap();
+        let mut control = None;
+        for (fault, closes) in [
+            (Some("unsupported"), 0),
+            (Some("open"), 0),
+            (Some("close"), 1),
+            (Some("missing"), 1),
+            (Some("changing"), 1),
+            (None, 1),
+        ] {
+            let backend = eng.backend();
+            *backend.audit_fault.lock().unwrap() = fault;
+            let before = backend.note_of(&id).unwrap().access_count;
+            let probes = backend.audit_closes.load(Ordering::SeqCst);
+            calls.store(0, Ordering::SeqCst);
+            let result = eng
+                .recall_with_status("ranked audit", 1, &Default::default())
+                .await
+                .unwrap();
+            let hit = &result.results[0];
+            let shape = (
+                hit.memory.id.clone(),
+                hit.score,
+                hit.channels,
+                result.abstained,
+                result.degraded,
+            );
+            assert_eq!(shape, *control.get_or_insert_with(|| shape.clone()));
+            assert_eq!(result.snapshot.is_some(), fault.is_none(), "{fault:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.note_of(&id).unwrap().access_count, before + 1);
+            assert_eq!(backend.audit_closes.load(Ordering::SeqCst) - probes, closes);
+        }
+        let eng = eng.with_abstain_threshold(Some(1.0));
+        let before = eng.backend().note_of(&id).unwrap().access_count;
+        for stable in [true, false] {
+            eng.backend().set_changing_snapshot(!stable);
+            calls.store(0, Ordering::SeqCst);
+            let refusal = eng
+                .recall_with_status("ranked audit", 1, &Default::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                refusal.abstained,
+                Some(rb_types::AbstainReason::BelowThreshold)
+            );
+            assert!(refusal.results.is_empty());
+            assert_eq!(refusal.snapshot.is_some(), stable);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(eng.backend().note_of(&id).unwrap().access_count, before);
+        }
     }
 
     #[tokio::test]
@@ -3764,10 +3972,12 @@ mod tests {
         eng.backend().link_contradicts(&a, &b);
         eng.backend().set_fail_contradicts(true);
 
-        let results = eng
-            .recall("claim", 10, &rb_types::RecallFilter::default())
+        let outcome = eng
+            .recall_with_status("claim", 10, &rb_types::RecallFilter::default())
             .await
             .unwrap();
+        assert!(outcome.snapshot.is_none());
+        let results = outcome.results;
         assert_eq!(results.len(), 2, "recall still succeeds on lookup error");
         assert!(
             results.iter().all(|r| !r.memory.contested),
@@ -4611,6 +4821,51 @@ mod tests {
     use crate::test_support::{FailingEnricher, FixedEnricher};
 
     #[tokio::test]
+    async fn policy_merge_keeps_authorship_and_gates_the_actor() {
+        let eng = engine()
+            .with_enricher(Arc::new(FixedEnricher))
+            .with_write_gate(rb_types::WriteGateConfig {
+                default: rb_types::WriteGatePolicy {
+                    permitted_channels: vec![rb_types::WriteChannel::Cli],
+                    ..Default::default()
+                },
+                namespaces: Default::default(),
+            });
+        let mut a = MemoryNote::new(
+            Namespace::Project("rb".into()),
+            "original".into(),
+            MemoryType::Insight,
+            3,
+        );
+        a.summary = "original summary".into();
+        a.origin_source = Some("hook".into());
+        a.origin_channel = Some(rb_types::WriteChannel::Hook);
+        a.session_id = Some("session".into());
+        a.confidence = 0.7;
+        a.access_count = 8;
+        let err = eng
+            .compose_policy_merge(&a, 8, Some(rb_types::WriteChannel::Http))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("channel_not_permitted"));
+        let (merged, vector) = eng
+            .compose_policy_merge(&a, 8, Some(rb_types::WriteChannel::Cli))
+            .await
+            .unwrap();
+        assert_ne!(merged.id, a.id);
+        assert_eq!(merged.summary, "original summary");
+        assert!(merged.tags.is_empty() && merged.keywords.is_empty());
+        assert_eq!(merged.access_count, 0);
+        assert_eq!(merged.importance, 8);
+        assert_eq!(merged.origin_source, a.origin_source);
+        assert_eq!(merged.origin_channel, a.origin_channel);
+        assert_eq!(merged.trust_class, a.trust_class);
+        assert_eq!(merged.session_id, a.session_id);
+        assert_eq!(merged.confidence, a.confidence);
+        assert_eq!(vector.unwrap().len(), 16);
+    }
+
+    #[tokio::test]
     async fn remember_with_enricher_fills_empty_keywords_tags_and_summary() {
         let eng = engine().with_enricher(Arc::new(FixedEnricher));
         // caller leaves keywords/tags empty -> enricher fills them.
@@ -4863,6 +5118,12 @@ mod tests {
             .set_anchor_observations(id.clone(), vec![observed(AnchorStatus::Unchanged)]);
         eng.backend().set_fail_observations(true);
         assert_eq!(reason().await, Some(StaleReason::RepoStateChanged));
+        assert!(eng
+            .recall_with_status("observed anchor probe", 10, &Default::default())
+            .await
+            .unwrap()
+            .snapshot
+            .is_none());
     }
 
     /// Task 4.6: a pending dependency review marks the result and nothing
@@ -4925,6 +5186,12 @@ mod tests {
         let with_marks = recall().await;
         assert!(with_marks.iter().any(|r| r.dependency_review));
         eng.backend().set_fail_dependency_reviews(true);
+        assert!(eng
+            .recall_with_status("dependency marker probe", 10, &Default::default())
+            .await
+            .unwrap()
+            .snapshot
+            .is_none());
         let degraded = recall().await;
         assert_eq!(shape(&degraded), shape(&with_marks));
         assert!(degraded.iter().all(|r| !r.dependency_review));

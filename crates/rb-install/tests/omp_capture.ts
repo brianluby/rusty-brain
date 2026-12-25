@@ -1,7 +1,7 @@
 // Run: bun crates/rb-install/tests/omp_capture.ts target/debug/rusty-brain target/debug/rusty-brain-hooks
 // Controlled native branch fixture; persistence, hook processes and recall are real.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import extension from "../assets/omp-extension.ts";
@@ -49,7 +49,9 @@ try {
   assert.ok(ready, "isolated daemon must become available");
   type Content = string | { type: string; text?: string }[];
   type Entry = { type: "message"; id: string; message: { role: string; content: Content } };
-  const entry = (id: string, role: string, content: Content): Entry => ({ type: "message", id, message: { role, content } });
+  const entry = (id: string, role: string, content: Content): Entry => ({
+    type: "message", id, message: { role, content, ...(role === "user" && { attribution: "user" }) },
+  });
   const qualification = " only in tests; production uses PostgreSQL.";
   const partialDecision = "Decision: storage: use SQLite";
   const multiblock = [
@@ -69,7 +71,8 @@ try {
     ]),
     entry("long-final-response", "assistant", "Analysis and implementation detail. ".repeat(20_000)),
   ];
-  const context = { cwd: root, sessionManager: { getSessionId: () => "omp-bounded-source", getBranch: () => branch } };
+  const live: Entry[] = [];
+  const context = { cwd: root, sessionManager: { getSessionId: () => "omp-bounded-source", getBranch: () => live } };
   type Handler = (event: unknown, context: unknown) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   // The fixture supplies only the native registration surface consumed by this asset.
@@ -80,6 +83,41 @@ try {
     assert.ok(handler, `native event ${name} must be registered`);
     return handler(payload, context);
   };
+  await event("session_start");
+  live.push(...branch);
+  // Synthetic result bodies through the real installed bridge and hooks. Check
+  // scratch before the first fold, then query edges including archived rows.
+  const seeds: string[] = [];
+  for (const label of ["lookup one", "lookup two", "lookup three", "decoy"]) {
+    const result = await run("--json", "remember", "Fixture " + label, "--type", "insight");
+    assert.ok(object(result) && typeof result.id === "string");
+    seeds.push(result.id);
+  }
+  const [one, two, three, decoy] = seeds;
+  const lookup = (toolName: string, response: unknown, isError = false) => event("tool_result", {
+    toolName, toolCallId: "lookup-1", input: { query: "private-query", id: decoy }, isError,
+    content: [{ type: "text", text: JSON.stringify(response) }],
+  });
+  const structuredContent = { results: [{ memory: { id: one, content: "private-response", links: [{ id: decoy }] } }] };
+  await event("tool_result", {
+    toolName: "mcp__rusty_brain_recall", toolCallId: "lookup-1", input: { query: "private-query" }, isError: false,
+    content: [{ type: "text", text: "1. [insight, imp 5, just now] incomplete subject: result (id " + one + "; get/history for full detail)" },
+      { type: "text", text: "```json\n" + JSON.stringify(structuredContent, null, 2) + "\n```" }],
+    details: { serverName: "rusty-brain", mcpToolName: "recall", structuredContent },
+  });
+  await lookup("rusty_brain.get", { memory: { id: two } });
+  await lookup("RustyBrain:Context", { stable: [{ id: three }], snapshot: { id: decoy } });
+  for (const name of ["notrusty_brain.get", "bash"]) await lookup(name, { memory: { id: decoy } });
+  await lookup("rusty_brain.get", { memory: { id: decoy } }, true);
+  await lookup("rusty_brain.get", { memory: { id: decoy }, truncated: true });
+  const cache = resolve(root, "rusty-brain");
+  const files = (await readdir(cache)).filter(name => name.startsWith("scratch-") && name.endsWith(".json"));
+  assert.equal(files.length, 1);
+  const raw = await Bun.file(resolve(cache, files[0])).text();
+  assert.doesNotMatch(raw, /private-query|private-response|lookup-1/);
+  const scratch = JSON.parse(raw) as { read_set: { id: string; channel: string; at: number }[] };
+  assert.deepEqual(scratch.read_set.map(read => [read.id, read.channel]), [[one, "recalled"], [two, "recalled"], [three, "recalled"]]);
+  assert.ok(scratch.read_set[0].at < scratch.read_set[1].at && scratch.read_set[1].at < scratch.read_set[2].at);
   await event("tool_result", {
     toolName: "read", input: { path: "missing.txt" }, isError: true,
     content: [{ type: "text", text: " \n " }],
@@ -103,10 +141,7 @@ try {
     "the 200-block clipped SQLite statement must not become a confirmed policy");
   assert.ok(!facts.some(note => note.content.includes("use MySQL")),
     "non-text blocks must not become confirmed policies");
-  const preparation = await event("before_agent_start", { prompt: "SQLite WAL ORCHID-OMP-7311" });
-  assert.ok(object(preparation) && object(preparation.message));
-  assert.ok(typeof preparation.message.content === "string" && preparation.message.content.includes("ORCHID-OMP-7311"));
-  assert.equal(preparation.message.display, false);
+  // A preparation here would add dependencies and legitimately supersede this checkpoint.
   await event("session_shutdown");
   const repeated = memories(await run("export", "--format", "json")).filter(note => note.tags.includes("confirmed-decision"));
   assert.deepEqual(repeated.map(note => note.id).sort(), facts.map(note => note.id).sort());
@@ -114,11 +149,23 @@ try {
   const storedDecision = facts.find(note => note.content.includes("ORCHID-OMP-7311"));
   assert.ok(storedDecision);
   assert.ok(Array.isArray(recall) && recall.some((hit: unknown) => object(hit) && note(hit.memory) && hit.memory.id === storedDecision.id));
+  const prepare = handlers.get("before_agent_start");
+  assert.ok(prepare);
+  const preparation = await prepare({ prompt: "SQLite WAL ORCHID-OMP-7311" }, {
+    cwd: root, sessionManager: { getSessionId: () => "omp-next-session", getBranch: () => [] },
+  });
+  assert.ok(object(preparation) && object(preparation.message));
+  assert.ok(typeof preparation.message.content === "string" && preparation.message.content.includes("ORCHID-OMP-7311"));
+  assert.equal(preparation.message.display, false);
   const checkpoint = async (session: string, entries: Entry[]) => {
     const child = Bun.spawn([hooks, "--agent", "omp"], { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     child.stdin.write(JSON.stringify({
       type: "session_checkpoint", session_id: session, cwd: root,
-      transcript_jsonl: entries.map(value => JSON.stringify(value)).join("\n"),
+      transcript_jsonl: [
+        { capture_window: { version: 1, adapter: "omp", session_id: session, coverage: "partial", reason: "bounded", incomplete: true, selected_entries: entries.length } },
+        ...entries.map((value, capture_order) => ({ ...value, capture_order, content_complete: true,
+          capture_origin: value.message.role === "user" ? "human" : "assistant" })),
+      ].map(value => JSON.stringify(value)).join("\n"),
     }));
     child.stdin.end();
     const [out, err, code] = await Promise.all([
@@ -342,6 +389,56 @@ try {
   assert.deepEqual(oldFacts.map(note => note.content).sort(), ledger.slice(0, 2).map(value => value.message.content).sort());
   const db = new Database(`${root}/rb.db`);
   try {
+    assert.ok(boundedSummary);
+    const edgeRows = db.query("SELECT target_id FROM memory_links WHERE source_id=? AND link_type='derived_from' ORDER BY target_id").all(boundedSummary.id);
+    assert.deepEqual(edgeRows, [one, two, three].sort().map(target_id => ({ target_id })));
+    const summaries = db.query("SELECT memory_id FROM memories WHERE session_id=? AND content LIKE 'Session summary%'").all("omp-bounded-source");
+    assert.deepEqual(summaries, [{ memory_id: boundedSummary.id }]);
+    assert.doesNotMatch(boundedSummary.content, /private-response|private-query/);
+    await run("--json", "remember", "Replaced first lookup", "--supersedes", one, "--evidence-confirmed", "fixture-user");
+    const review = await run("--json", "review");
+    assert.ok(object(review) && Array.isArray(review.items) && review.items.some((item: unknown) =>
+      object(item) && item.reason === "dependency_changed" && Array.isArray(item.members) && item.members.some((m: unknown) => object(m) && m.id === boundedSummary.id)
+      && Array.isArray(item.dependencies) && item.dependencies.some((d: unknown) => object(d) && d.id === one)));
+
+    // The first navigation attempt checkpoints local work; a retry must not duplicate it.
+    deliverySession = "omp-first-tree";
+    deliveryBranch = [];
+    await deliver("session_start");
+    const retained = "Decision: indexing: use ORCHID-TREE-INDEX";
+    deliveryBranch.push(entry("retained", "user", retained), entry("reply", "assistant", "Noted"),
+      entry("tail", "user", "Explain the indexing choice"));
+    await deliver("session_before_tree");
+    await deliver("session_before_tree");
+    deliveryBranch.length = 2;
+    await deliver("session_tree");
+    await deliver("session_shutdown");
+    const stored = db.query("SELECT content FROM memories WHERE session_id=? AND content=?").all(deliverySession, retained);
+    assert.deepEqual(stored, [{ content: retained }]);
+
+    // A tree jump can move the next local statement to an earlier position.
+    // Never compare that position against a correction on the previous path.
+    deliverySession = "omp-divergent-paths";
+    deliveryBranch = [];
+    await deliver("session_start");
+    deliveryBranch.push(...Array.from({ length: 20 }, (_, index) => entry("filler-" + index, "assistant", "Working")),
+      entry("old-domain", "user", "Correction: search: prefer ORCHID-OLD-PATH"));
+    await deliver("session_before_tree");
+    deliveryBranch = [entry("inherited", "user", "Decision: search: exclude ORCHID-INHERITED")];
+    await deliver("session_tree");
+    deliveryBranch.push(entry("owned", "user", "Correction: search: prefer ORCHID-NEW-PATH"));
+    await deliver("session_before_switch");
+    deliveryBranch.push(entry("same-path", "user", "Correction: search: prefer ORCHID-SAME-PATH"));
+    await deliver("session_shutdown");
+    const pathFacts = memories(await run("export", "--format", "json"))
+      .filter(note => note.session_id === deliverySession && note.tags.includes("confirmed-decision"));
+    assert.deepEqual(pathFacts.map(note => note.content).sort(), [
+      "Correction: search: prefer ORCHID-OLD-PATH", "Correction: search: prefer ORCHID-SAME-PATH",
+    ]);
+    const retired = db.query("SELECT superseded_by FROM memories WHERE session_id=? AND content=?")
+      .get(deliverySession, "Correction: search: prefer ORCHID-NEW-PATH");
+    assert.ok(object(retired) && retired.superseded_by === pathFacts.find(note => note.content.includes("SAME-PATH"))?.id);
+
     const redacted = [
       entry("redacted-old", "user", "Decision: password=hunter2: use PostgreSQL"),
       entry("redacted-new", "user", "Correction: password=hunter2: use SQLite"),

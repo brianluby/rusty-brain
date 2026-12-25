@@ -36,7 +36,10 @@ history. It reports capability failures separately from execution failure and
 does not score generated answers or change frozen gates. The observed baseline
 passes direct evidence, one-hop expansion, history and conflict cases; deployment
 region abstention and two-hop retrieval remain failed capabilities.
-See [the categorized baseline and reproduction commands](../../docs/eval/2026-10-13-coding-memory-baseline.md).
+`replay_coding_memory_recorded_vectors` runs by default. It gates the four
+supported cases and checks both diagnostics without requiring misses to persist.
+See the [offline gate commands](../../docs/eval/assertion-precision.md#milestone-1-trustworthy-memory)
+and [historical baseline](../../docs/eval/2026-10-13-coding-memory-baseline.md).
 
 
 ## Local session-replay dataset pipeline

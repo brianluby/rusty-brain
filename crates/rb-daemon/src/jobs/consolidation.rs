@@ -46,35 +46,10 @@ pub fn pick_survivor(candidates: &[Candidate]) -> Option<MemoryId> {
 
 /// Run ONE bounded, idempotent, namespace-isolated consolidation pass.
 ///
-/// Algorithm: read up to `batch_limit` active, non-superseded candidates
-/// (deterministic order). For each candidate `m` not already consumed by an
-/// earlier cluster, look up proven-equivalent near-neighbors WITHIN m's own
-/// namespace; if it has none, it is `skipped`. Otherwise form the cluster from
-/// `m` plus equivalent neighbors that also appear in this pass's candidate window, pick a
-/// deterministic survivor, and supersede each unprotected member into it,
-/// marking each consumed so it is never revisited. `scanned` counts candidates
-/// examined; `changed` counts supersede writes; `skipped` counts candidates
-/// with no duplicate PLUS members not merged because a concurrent writer got
-/// there first (#501): a member-side race loss skips just that member
-/// (debug-logged), while a resolved/purged SURVIVOR abandons the whole
-/// cluster (warn-logged with `event = "consolidation_stale_survivor"`) and
-/// leaves its unmerged members eligible to re-cluster around a fresh
-/// survivor on a later anchor or pass.
-///
-/// Idempotency: a superseded/archived member is excluded from the candidate scan
-/// AND from `near_duplicates` (both filter `archived_at IS NULL`), so a second
-/// run over unchanged data performs zero writes. Never merges across namespaces:
-/// `near_duplicates` is namespace-scoped, so a cluster only ever contains
-/// same-namespace members.
-///
-/// Convergence (bounded batches): both the candidate scan and `near_duplicates`
-/// are capped at `batch_limit`. When a namespace holds more active memories than
-/// `batch_limit`, a near-duplicate whose `created_at` sorts outside the candidate
-/// window is deferred, not dropped — it is scanned as its own anchor on a later
-/// pass and re-pairs with its still-active twin (similarity is symmetric), and
-/// every merge only shrinks the active set. The job therefore converges across
-/// repeated scheduled passes; set `batch_limit` >= the per-namespace active count
-/// for single-pass completeness.
+/// Consider only the globally oldest batch and its bounded, same-namespace
+/// neighbors. A successful fold gives the survivor a predecessor, so it must
+/// not absorb a second member. Unchanged data beyond the window can remain
+/// undiscovered even after repeated passes.
 pub async fn run(store: &StoreHandle, config: &ConsolidationConfig) -> Result<JobSummary> {
     let candidates = store
         .candidates_for_consolidation(config.batch_limit)
@@ -107,6 +82,7 @@ async fn consolidate_candidates(
                 cand.id.clone(),
                 config.similarity_threshold,
                 config.batch_limit,
+                rb_store::DuplicateIntent::Consolidation,
             )
             .await?;
 
@@ -130,7 +106,7 @@ async fn consolidate_candidates(
             continue;
         };
 
-        // Supersede every member that is not the survivor into the survivor.
+        // Try eligible members until one commits or the survivor goes stale.
         let mut survivor_stale = false;
         for member in &cluster {
             if member.id == survivor_id {
@@ -142,11 +118,20 @@ async fn consolidate_candidates(
                 summary.skipped += 1;
                 continue;
             }
-            match supersede_member(store, &cand.namespace, &member.id, &survivor_id).await? {
+            match supersede_member(
+                store,
+                &cand.namespace,
+                &member.id,
+                &survivor_id,
+                config.similarity_threshold,
+            )
+            .await?
+            {
                 MemberOutcome::Changed(receipt) => {
                     summary.changed += 1;
                     consumed.insert(receipt.archived.to_string());
                     survivor_id = receipt.survivor;
+                    break;
                 }
                 MemberOutcome::Preserved => {
                     summary.skipped += 1;
@@ -161,7 +146,7 @@ async fn consolidate_candidates(
                 // abandon the cluster. Unmerged members (and the anchor) stay
                 // UN-consumed so a later anchor in this pass — or the next
                 // scheduled pass — re-clusters them around a fresh survivor
-                // (the job's normal convergence). Distinct warn-level,
+                // if the window permits. Distinct warn-level,
                 // structured observability (#501 follow-up): a dead survivor
                 // is rarer and more surprising than a member race.
                 MemberOutcome::StaleSurvivor => {
@@ -225,16 +210,21 @@ enum MemberOutcome {
 ///   is archived/superseded, or `NotFound` naming the survivor (purged):
 ///   the group's target is dead and the cluster must be abandoned.
 ///
-/// Every other error (including a vanished MEMBER: `NotFound` naming it)
-/// still fails the pass.
+/// A vanished member loses only its own race. Other failures propagate.
 async fn supersede_member(
     store: &StoreHandle,
     namespace: &rb_types::Namespace,
     member: &MemoryId,
     survivor: &MemoryId,
+    threshold: f32,
 ) -> Result<MemberOutcome> {
     match store
-        .supersede_duplicate_planned(namespace.clone(), member.clone(), survivor.clone())
+        .supersede_duplicate_planned(
+            namespace.clone(),
+            member.clone(),
+            survivor.clone(),
+            threshold,
+        )
         .await
     {
         Ok(Some(receipt)) => Ok(MemberOutcome::Changed(receipt)),
@@ -265,6 +255,7 @@ async fn supersede_member(
         // side): a purged target is the same dead-end group state, not a
         // pass-fatal error.
         Err(rb_types::Error::NotFound(id)) if id == *survivor => Ok(MemberOutcome::StaleSurvivor),
+        Err(rb_types::Error::NotFound(id)) if id == *member => Ok(MemberOutcome::LostRace),
         Err(e) => Err(e),
     }
 }
@@ -472,6 +463,58 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consolidation_rechecks_actual_distance_and_late_predecessors() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = StoreHandle::start(dir.path().join("pair.db"), DIM, 2).unwrap();
+        let ns = Namespace::Global;
+        let a = vnote(&ns, "same", 3);
+        let b = vnote(&ns, "same", 9);
+        let anchor = vnote(&ns, "same", 5);
+        for (n, y) in [(&a, 0.2), (&b, -0.2), (&anchor, 0.0)] {
+            let mut vector = vec![0.; DIM];
+            vector[0] = 1.;
+            vector[1] = y;
+            handle.write(n.clone(), Some(vector)).await.unwrap();
+        }
+        // Both clear .97 against the anchor but only .923 against one another.
+        assert_eq!(
+            handle
+                .near_duplicates(ns.clone(), anchor.id.clone(), 0.97, 8)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            supersede_member(&handle, &ns, &a.id, &b.id, 0.97)
+                .await
+                .unwrap(),
+            MemberOutcome::Preserved
+        );
+        assert!(matches!(
+            supersede_member(&handle, &ns, &a.id, &b.id, 0.90)
+                .await
+                .unwrap(),
+            MemberOutcome::Changed(_)
+        ));
+        assert_eq!(
+            supersede_member(&handle, &ns, &anchor.id, &b.id, 0.97)
+                .await
+                .unwrap(),
+            MemberOutcome::Preserved
+        );
+        for _ in 0..2 {
+            handle
+                .write(vnote(&ns, "unrelated safe pair", 5), Some(vec![1.; DIM]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(run(&handle, &cfg(0.97, 10)).await.unwrap().changed, 1);
+        assert_eq!(run(&handle, &cfg(0.97, 10)).await.unwrap().changed, 0);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn supersede_member_reports_changed_on_the_happy_path() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("rb.db");
@@ -496,7 +539,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id)
+        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id, 0.95)
             .await
             .unwrap();
         assert!(
@@ -514,7 +557,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn curation_after_candidate_scan_redirects_the_remaining_cluster() {
+    async fn curation_after_candidate_scan_redirects_once_then_protects_the_tip() {
         let dir = tempfile::tempdir().unwrap();
         let handle = StoreHandle::start(dir.path().join("curated-cluster.db"), DIM, 2).unwrap();
         let ns = Namespace::Project("curated-cluster".into());
@@ -555,7 +598,7 @@ mod tests {
         let summary = consolidate_candidates(&handle, &cfg(0.95, 10), candidates)
             .await
             .unwrap();
-        assert_eq!(summary.changed, 2);
+        assert_eq!(summary.changed, 1);
         let current = handle
             .get(ns.clone(), protected_id.clone())
             .await
@@ -565,11 +608,12 @@ mod tests {
             current, expected,
             "the curated authored row must stay unchanged"
         );
-        for id in [planned_id, remaining_id] {
-            let archived = handle.get(ns.clone(), id).await.unwrap().unwrap();
-            assert_eq!(archived.superseded_by.as_ref(), Some(&protected_id));
-            assert!(archived.archived_at.is_some());
-        }
+        let archived = handle.get(ns.clone(), planned_id).await.unwrap().unwrap();
+        assert_eq!(archived.superseded_by.as_ref(), Some(&protected_id));
+        assert!(archived.archived_at.is_some());
+        let separate = handle.get(ns.clone(), remaining_id).await.unwrap().unwrap();
+        assert!(separate.archived_at.is_none() && separate.superseded_by.is_none());
+        assert_eq!(run(&handle, &cfg(0.95, 10)).await.unwrap().changed, 0);
         handle.shutdown().await;
     }
 
@@ -607,7 +651,7 @@ mod tests {
 
         // The job's write loses the race: a benign member-side skip
         // (the survivor is still a valid target), never an Err.
-        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id)
+        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id, 0.95)
             .await
             .unwrap();
         assert!(
@@ -625,11 +669,12 @@ mod tests {
             "the winner's pointer must never be rewritten"
         );
 
-        // A real failure still propagates: a vanished member is NOT benign.
-        let err = supersede_member(&handle, &ns, &rb_types::MemoryId::new(), &survivor_id)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, rb_types::Error::NotFound(_)), "got {err:?}");
+        // A purged member cannot invalidate the next independent cluster.
+        let missing =
+            supersede_member(&handle, &ns, &rb_types::MemoryId::new(), &survivor_id, 0.95)
+                .await
+                .unwrap();
+        assert_eq!(missing, MemberOutcome::LostRace);
 
         handle.shutdown().await;
     }
@@ -670,7 +715,7 @@ mod tests {
             .await
             .unwrap();
 
-        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id)
+        let outcome = supersede_member(&handle, &ns, &member_id, &survivor_id, 0.95)
             .await
             .unwrap();
         assert!(
@@ -687,7 +732,7 @@ mod tests {
 
         // A PURGED survivor (NotFound on the new side) is the same dead-end
         // group state, not a pass-fatal error.
-        let outcome = supersede_member(&handle, &ns, &member_id, &rb_types::MemoryId::new())
+        let outcome = supersede_member(&handle, &ns, &member_id, &rb_types::MemoryId::new(), 0.95)
             .await
             .unwrap();
         assert!(

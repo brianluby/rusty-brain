@@ -50,9 +50,38 @@ impl AgentCli for OmpCli {
                 startup: raw.get("startup").and_then(Value::as_bool).unwrap_or(false),
             },
             Some("tool_result") => HookEvent::PostToolUse {
+                tool_call_id: crate::event::call_id(raw, "tool_call_id"),
                 tool_name: opt_str(raw, "tool_name").unwrap_or_default(),
                 tool_input: value_or_null(raw, "tool_input"),
-                tool_response: value_or_null(raw, "tool_response"),
+                // Only explicit native success can supply a complete lookup.
+                // Other observations retain bounded status/error fields only.
+                tool_response: match raw.get("tool_response") {
+                    Some(v)
+                        if v["content"].is_array()
+                            && v["is_error"] == false
+                            && raw["tool_input"].as_object().is_some_and(|o| o.is_empty()) =>
+                    {
+                        v.clone()
+                    }
+                    Some(v)
+                        if v.is_object()
+                            && !v["content"].is_array()
+                            && [
+                                "results",
+                                "memory",
+                                "stable",
+                                "structuredContent",
+                                "important",
+                                "recent",
+                                "text",
+                            ]
+                            .iter()
+                            .all(|key| v.get(key).is_none()) =>
+                    {
+                        v.clone()
+                    }
+                    _ => Value::Null,
+                },
             },
             Some("session_shutdown") => HookEvent::SessionEnd {
                 reason: opt_str(raw, "reason"),
@@ -160,11 +189,40 @@ mod tests {
         assert_eq!(
             tool.event,
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name: "write".to_string(),
                 tool_input: serde_json::json!({"file_path": "src/lib.rs"}),
                 tool_response: serde_json::json!({"ok": true}),
             }
         );
+    }
+
+    #[test]
+    fn omp_unknown_success_and_non_block_results_cannot_be_read() {
+        let block = json!({"type":"text","text":"{\"memory\":null}"});
+        for response in [
+            json!({"content":[block]}),
+            block.clone(),
+            json!({"memory":null}),
+            json!({"is_error":false,"content":[block]}),
+        ] {
+            let tool = OmpCli.parse_input(&json!({"type":"tool_result","tool_name":"rusty_brain.get","tool_call_id":"call.1","tool_input":{},"tool_response":response}));
+            if let HookEvent::PostToolUse {
+                tool_response,
+                tool_call_id,
+                ..
+            } = tool.event
+            {
+                assert_eq!(tool_call_id.as_deref(), Some("call.1"));
+                if response["is_error"] == false {
+                    assert_eq!(tool_response, response);
+                } else {
+                    assert!(tool_response.is_null());
+                }
+            } else {
+                panic!("missing callback");
+            }
+        }
     }
 
     #[test]

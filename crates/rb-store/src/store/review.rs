@@ -21,7 +21,7 @@ use std::collections::HashSet;
 /// Bound on the near-dup anchor scan per sweep (the consolidation
 /// `batch_limit` idea): each anchor costs one vec0 KNN probe, so the scan is
 /// O(budget) probes no matter how large the namespace. Anchors outside the
-/// window are picked up by later sweeps (deterministic oldest-first order).
+/// window may never be reached (deterministic oldest-first order).
 const NEAR_DUP_SCAN_BUDGET: usize = 200;
 /// Max near-duplicates fetched per anchor (the write-time suppression bound).
 const NEAR_DUP_PER_ANCHOR: usize = 8;
@@ -57,6 +57,13 @@ fn not_snoozed_sql(key_expr: &str, ns_param: usize, now_param: usize) -> String 
     )
 }
 
+macro_rules! dependency_link_predicate {
+    () => {
+        "l.link_type IN ('extends', 'implements', 'derived_from')"
+    };
+}
+pub(super) const DEPENDENCY_LINK_PREDICATE: &str = dependency_link_predicate!();
+
 /// What makes an oplog row `o` on a link `l`'s target `d` a dependency event
 /// (openspec `dependency-review`): the link is a dependency
 /// (`LinkType::is_dependency`), and the target was superseded or archived
@@ -66,7 +73,9 @@ fn not_snoozed_sql(key_expr: &str, ns_param: usize, now_param: usize) -> String 
 /// `link` row written with the edge, because both carry whole-second
 /// timestamps and often share one. An edge with no `link` row (copied onto a
 /// merged memory) falls back to comparing the timestamps.
-const DEPENDENCY_EVENT_PREDICATE: &str = "l.link_type IN ('extends', 'implements', 'derived_from')
+pub(super) const DEPENDENCY_EVENT_PREDICATE: &str = concat!(
+    dependency_link_predicate!(),
+    "
                AND ((o.op IN ('supersede', 'archive') AND d.archived_at IS NOT NULL)
                  OR (o.op = 'feedback' AND json_extract(o.details, '$.kind') = 'wrong'))
                AND CASE WHEN (SELECT MAX(lo.seq) FROM memory_oplog lo
@@ -78,7 +87,20 @@ const DEPENDENCY_EVENT_PREDICATE: &str = "l.link_type IN ('extends', 'implements
                                WHERE lo.memory_id = l.source_id AND lo.op = 'link'
                                  AND json_extract(lo.details, '$.target') = l.target_id
                                  AND json_extract(lo.details, '$.type') = l.link_type)
-                   END";
+                   END"
+);
+
+fn pending_purge_sql(alias: &str, since_param: Option<usize>) -> String {
+    let since = since_param
+        .map(|p| format!(" AND p.purge_seq > ?{p}"))
+        .unwrap_or_default();
+    format!(
+        "EXISTS (SELECT 1 FROM purged_dependencies p
+                  WHERE p.dependent_id = {alias}.memory_id
+                    AND p.purge_seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
+                         WHERE rs.namespace = {alias}.namespace AND rs.item_key = 'dependency_changed:' || {alias}.memory_id), 0){since})"
+    )
+}
 
 /// The dependency-review probe: the memory aliased `{alias}` depends on a
 /// memory in the same namespace with a dependency event newer than the
@@ -89,13 +111,14 @@ fn dependency_event_exists_sql(alias: &str, ns_param: usize, since_param: Option
         .map(|p| format!(" AND o.seq > ?{p}"))
         .unwrap_or_default();
     format!(
-        "EXISTS (SELECT 1 FROM memory_links l
+        "({} OR EXISTS (SELECT 1 FROM memory_links l
                    JOIN memories d ON d.memory_id = l.target_id
                    JOIN memory_oplog o ON o.memory_id = l.target_id
                  WHERE l.source_id = {alias}.memory_id AND {DEPENDENCY_EVENT_PREDICATE}
                    AND d.namespace = ?{ns_param}
                    AND o.seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
-                          WHERE rs.item_key = 'dependency_changed:' || {alias}.memory_id), 0){since})"
+                          WHERE rs.namespace = {alias}.namespace AND rs.item_key = 'dependency_changed:' || {alias}.memory_id), 0){since}))",
+        pending_purge_sql(alias, since_param)
     )
 }
 
@@ -387,8 +410,7 @@ impl SqliteStore {
         // order); each anchor probes `near_duplicates` — the ONE similarity
         // definition. A member joins at most one pair per sweep so a single
         // apply pass can never plan two mutations over the same memory;
-        // remaining cluster members re-pair on later sweeps (convergent, the
-        // consolidation argument).
+        // a merged pair's new tip is ineligible for further automatic folds.
         let tier1_len = items.len();
         let anchor_since = match params.since {
             Some(_) => format!(" AND {}", touched_since_sql("m", 2)),
@@ -398,7 +420,18 @@ impl SqliteStore {
             if params.evidence_items {
                 String::new()
             } else {
-                format!(" AND NOT {}", pending_evidence_sql(ns_param))
+                format!(
+                    " AND m.superseded_by IS NULL AND m.human_curated = 0
+                    AND {} AND m.confidence >= {}
+                    AND m.memory_type NOT IN ('architecture_decision','constraint','preference')
+                    AND NOT EXISTS (SELECT 1 FROM memories p WHERE p.superseded_by=m.memory_id)
+                    AND NOT EXISTS (SELECT 1 FROM memory_links l WHERE l.is_similarity_hint=0
+                        AND (l.source_id=m.memory_id OR l.target_id=m.memory_id))
+                    AND NOT {}",
+                    super::core::RECALL_NOT_QUARANTINED_SQL,
+                    f64::from(rb_types::RECALL_MIN_ELIGIBLE_CONFIDENCE),
+                    pending_evidence_sql(ns_param)
+                )
             }
         };
         let anchor_filter = merge_filter(1);
@@ -437,6 +470,11 @@ impl SqliteStore {
                 NEAR_DUP_PER_ANCHOR,
                 Some(&neighbor_filter),
             )?;
+            let policy_anchor = if !params.evidence_items && !dups.is_empty() {
+                self.get_memory(anchor)?
+            } else {
+                None
+            };
             for (dup, similarity) in dups {
                 if consumed.contains(&dup.to_string()) {
                     continue;
@@ -447,6 +485,19 @@ impl SqliteStore {
                     // A snoozed pair neither surfaces nor consumes its
                     // members — the anchor may still pair with another twin.
                     continue;
+                }
+                if params.evidence_items {
+                    if self.contradiction_pair_active(ns, anchor, &dup)? {
+                        continue;
+                    }
+                } else {
+                    let (Some(a), Some(b)) = (policy_anchor.as_ref(), self.get_memory(&dup)?)
+                    else {
+                        continue;
+                    };
+                    if !self.automatically_equivalent(a, &b, DuplicateIntent::PolicyMerge)? {
+                        continue;
+                    }
                 }
                 totals.near_duplicates += 1;
                 consumed.insert(anchor.to_string());
@@ -584,8 +635,14 @@ impl SqliteStore {
              WHERE l.source_id = ?2 AND {DEPENDENCY_EVENT_PREDICATE}
                AND d.namespace = ?1
                AND o.seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
-                                      WHERE rs.item_key = 'dependency_changed:' || ?2), 0)
-             ORDER BY o.seq"
+                                      WHERE rs.namespace = ?1 AND rs.item_key = 'dependency_changed:' || ?2), 0)
+             UNION ALL
+             SELECT p.source_id, 'purge', p.at, '', p.purge_seq
+             FROM purged_dependencies p JOIN memories m ON m.memory_id = p.dependent_id
+             WHERE p.dependent_id = ?2 AND m.namespace = ?1
+               AND p.purge_seq > COALESCE((SELECT rs.reviewed_seq FROM review_state rs
+                                            WHERE rs.namespace = ?1 AND rs.item_key = 'dependency_changed:' || ?2), 0)
+             ORDER BY 5"
         );
         let params: Vec<rusqlite::types::Value> =
             vec![ns.as_db_string().into(), id.to_string().into()];
@@ -606,16 +663,20 @@ impl SqliteStore {
             let (dependency, op, at, summary, seq) = row.map_err(storage_err)?;
             let event = match op.as_str() {
                 "supersede" => rb_types::DependencyEventKind::Superseded,
-                "archive" => rb_types::DependencyEventKind::Archived,
+                "archive" | "purge" => rb_types::DependencyEventKind::Archived,
                 _ => rb_types::DependencyEventKind::MarkedWrong,
             };
             let dependency = parse_id(&dependency)?;
             // One line per dependency and kind: a later event replaces an
             // earlier one of the same kind (repeated wrong feedback).
-            out.retain(|seen| !(seen.id == dependency && seen.event == event));
+            // A purge has exactly one marker per source and no live link.
+            if op != "purge" {
+                out.retain(|seen| !(seen.id == dependency && seen.event == event));
+            }
             out.push(rb_types::DependencyEvent {
                 id: dependency,
                 event,
+                purged: op == "purge",
                 at,
                 summary: summary
                     .chars()
@@ -1027,19 +1088,21 @@ impl SqliteStore {
     /// Failure semantics: any error rolls back the WHOLE transaction — no
     /// orphaned combined memory, no half-superseded pair, no audit row for
     /// work that did not happen (the item-6 rollback contract).
+    /// Returns the insert position followed by both supersede positions in input order.
     #[allow(clippy::too_many_arguments)]
     pub fn review_merge(
         &self,
         ns: &Namespace,
-        a: &MemoryId,
-        b: &MemoryId,
+        prepared_a: &MemoryNote,
+        prepared_b: &MemoryNote,
         min_similarity: f32,
         note: &MemoryNote,
         embedding: Option<&[f32]>,
         details: &str,
         explicit: bool,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<()> {
+    ) -> Result<[u64; 3]> {
+        let (a, b) = (&prepared_a.id, &prepared_b.id);
         if a == b || note.id == *a || note.id == *b {
             return Err(Error::InvalidArgument(
                 "merge needs two distinct originals and a fresh combined id".to_string(),
@@ -1054,41 +1117,65 @@ impl SqliteStore {
         }
         let key = review_item_key(ReviewReason::NearDuplicate, &[a.clone(), b.clone()]);
         immediate_tx(&self.conn, || {
-            // 1. Both members live in `ns`, active, and unresolved.
-            for id in [a, b] {
-                let row: Option<(String, Option<i64>, Option<String>, bool)> =
-                    match self.conn.query_row(
-                        "SELECT namespace, archived_at, superseded_by, human_curated
-                     FROM memories WHERE memory_id = ?1",
-                        rusqlite::params![id.to_string()],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    ) {
-                        Ok(row) => Some(row),
-                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                        Err(e) => return Err(storage_err(e)),
-                    };
-                let Some((row_ns, archived_at, superseded_by, human_curated)) = row else {
-                    return Err(Error::NotFound(id.clone()));
+            let reload = |prepared: &MemoryNote| -> Result<MemoryNote> {
+                let id = &prepared.id;
+                let Some(current) = self.get_memory(id)?.filter(|n| n.namespace == *ns) else {
+                    return Err(if explicit {
+                        Error::NotFound(id.clone())
+                    } else {
+                        Error::StalePlan(format!("{id} is no longer available"))
+                    });
                 };
-                if row_ns != ns.as_db_string() {
-                    return Err(Error::NotFound(id.clone()));
-                }
-                if archived_at.is_some() || superseded_by.is_some() {
+                if !super::core::is_current(&current)
+                    || !super::core::same_authored_fields(&current, prepared)
+                    || current.importance != prepared.importance
+                    || current.choice_key != prepared.choice_key
+                    || current.human_curated != prepared.human_curated
+                {
                     return Err(Error::StalePlan(format!(
-                        "{id} was already resolved (archived or superseded), likely by a \
-                         concurrent review; re-run review for a fresh queue"
+                        "{id} changed during merge preparation"
                     )));
                 }
-                if human_curated && !explicit {
-                    return Err(Error::StalePlan(format!(
-                        "{id} is human-curated; automatic review cannot supersede it"
-                    )));
+                Ok(current)
+            };
+            let left = reload(prepared_a)?;
+            let right = reload(prepared_b)?;
+            if explicit {
+                if left.choice_key.is_some()
+                    || right.choice_key.is_some()
+                    || left.is_quarantined()
+                    || right.is_quarantined()
+                    || self.contradiction_pair_active(ns, a, b)?
+                {
+                    return Err(Error::InvalidArgument(
+                        "cannot merge a choice holder, quarantined member or contradictory pair"
+                            .into(),
+                    ));
                 }
+            } else if !self.automatically_equivalent(&left, &right, DuplicateIntent::PolicyMerge)?
+                || !super::core::same_authored_fields(&left, note)
+                || note.importance != left.importance.max(right.importance)
+                || note.human_curated
+                || note.choice_key.is_some()
+                || !note.links.is_empty()
+                || !super::core::is_current(note)
+                || note.access_count != 0
+                || note.last_accessed_at.is_some()
+                || note.contested
+                || note.created_at != note.updated_at
+            {
+                return Err(Error::StalePlan(
+                    "automatic merge no longer preserves the original evidence".into(),
+                ));
             }
 
-            if !explicit && self.pair_has_pending_evidence(ns, a, b)? {
+            // No surviving edge can carry a purge warning into a merged row.
+            if explicit && self.conn.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM memories m WHERE m.memory_id IN (?1, ?2) AND {})", pending_purge_sql("m", None)),
+                [a.to_string(), b.to_string()], |r| r.get::<_, bool>(0),
+            ).map_err(storage_err)? {
                 return Err(Error::StalePlan(
-                    "automatic merge would retire pending evidence".into(),
+                    "resolve the purged dependency warning before merging".into(),
                 ));
             }
 
@@ -1099,7 +1186,7 @@ impl SqliteStore {
                      missing); re-run review for a fresh queue"
                 ))
             })?;
-            if similarity < min_similarity {
+            if !min_similarity.is_finite() || similarity < min_similarity {
                 return Err(Error::StalePlan(format!(
                     "similarity {similarity:.3} of {a} / {b} is below the {min_similarity} \
                      threshold; the pair no longer qualifies as near-duplicates"
@@ -1128,24 +1215,26 @@ impl SqliteStore {
             self.conn
                 .execute(
                     "INSERT OR IGNORE INTO memory_links
-                        (source_id, target_id, link_type, strength, base_strength, reason, created_at)
-                     SELECT ?1, l.target_id, l.link_type, l.strength, l.base_strength, l.reason, l.created_at
+                        (source_id, target_id, link_type, strength, base_strength, reason, created_at, is_similarity_hint)
+                     SELECT ?1, l.target_id, l.link_type, l.strength, l.base_strength, l.reason, l.created_at, l.is_similarity_hint
                      FROM memory_links l
                      WHERE l.source_id IN (?2, ?3)
                        AND l.target_id NOT IN (?1, ?2, ?3)
-                       AND l.link_type != 'supersedes'",
+                       AND l.link_type != 'supersedes'
+                     ORDER BY l.is_similarity_hint ASC",
                     rusqlite::params![new_str, a_str, b_str],
                 )
                 .map_err(storage_err)?;
             self.conn
                 .execute(
                     "INSERT OR IGNORE INTO memory_links
-                        (source_id, target_id, link_type, strength, base_strength, reason, created_at)
-                     SELECT l.source_id, ?1, l.link_type, l.strength, l.base_strength, l.reason, l.created_at
+                        (source_id, target_id, link_type, strength, base_strength, reason, created_at, is_similarity_hint)
+                     SELECT l.source_id, ?1, l.link_type, l.strength, l.base_strength, l.reason, l.created_at, l.is_similarity_hint
                      FROM memory_links l
                      WHERE l.target_id IN (?2, ?3)
                        AND l.source_id NOT IN (?1, ?2, ?3)
-                       AND l.link_type != 'supersedes'",
+                       AND l.link_type != 'supersedes'
+                     ORDER BY l.is_similarity_hint ASC",
                     rusqlite::params![new_str, a_str, b_str],
                 )
                 .map_err(storage_err)?;
@@ -1160,7 +1249,23 @@ impl SqliteStore {
 
             // 6. The audit trail (REV-4), inside the same transaction.
             self.upsert_review_state(ns, &key, now.timestamp(), None)?;
-            self.append_review_oplog(ns, "review_resolve", details, now)
+            self.append_review_oplog(ns, "review_resolve", details, now)?;
+            // An explicit note can append link rows after its insert, before the audit.
+            let position = |id: &str, op: &str| {
+                self.conn
+                    .query_row(
+                        "SELECT seq FROM memory_oplog WHERE memory_id = ?1 AND op = ?2
+                     ORDER BY seq DESC LIMIT 1",
+                        rusqlite::params![id, op],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .map_err(storage_err)
+            };
+            Ok([
+                position(&new_str, "insert")?,
+                position(&a_str, "supersede")?,
+                position(&b_str, "supersede")?,
+            ])
         })
     }
 
@@ -1197,7 +1302,7 @@ impl SqliteStore {
     /// [`SqliteStore::near_duplicates`] reports (`1 - cosine_distance`,
     /// clamped to `[0, 1]`). `None` when either vector is missing or
     /// degenerate (zero norm) — the caller treats that as un-comparable.
-    fn stored_pair_similarity(&self, a: &MemoryId, b: &MemoryId) -> Result<Option<f32>> {
+    pub(super) fn stored_pair_similarity(&self, a: &MemoryId, b: &MemoryId) -> Result<Option<f32>> {
         let load = |id: &MemoryId| -> Result<Option<Vec<f32>>> {
             match self.conn.query_row(
                 "SELECT embedding FROM memory_vectors WHERE memory_id = ?1",
@@ -1223,7 +1328,8 @@ impl SqliteStore {
         }
         // vec0's cosine DISTANCE is 1 - cos; near_duplicates converts back
         // with distance_to_similarity (clamp to [0, 1]) — mirror that clamp.
-        Ok(Some((dot / (na * nb)).clamp(0.0, 1.0)))
+        let cosine = dot / (na * nb);
+        Ok(cosine.is_finite().then(|| cosine.clamp(0.0, 1.0)))
     }
 
     /// The supersede transaction body with the pointer GUARD: pointer,
@@ -1297,6 +1403,24 @@ impl SqliteStore {
         snooze_until: Option<i64>,
         reviewed_up_to: Option<u64>,
     ) -> Result<()> {
+        let namespace = ns.as_db_string();
+        // A rename or purge can commit between listing the item and this
+        // immediate transaction. Never move a dependent's watermark back.
+        if let Some(id) = key.strip_prefix("dependency_changed:") {
+            let present: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id=?1 AND namespace=?2)",
+                    [id, namespace.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_err)?;
+            if !present {
+                return Err(Error::StalePlan(
+                    "dependent no longer in this namespace; refresh review".into(),
+                ));
+            }
+        }
         self.conn
             .execute(
                 // `reviewed_seq` is the oplog position of a real resolution:
@@ -1313,13 +1437,15 @@ impl SqliteStore {
                    namespace = excluded.namespace,
                    reviewed_at = excluded.reviewed_at,
                    snooze_until = excluded.snooze_until,
-                   reviewed_seq = CASE WHEN excluded.snooze_until IS NULL
+                   reviewed_seq = CASE WHEN review_state.namespace <> excluded.namespace
+                                       THEN excluded.reviewed_seq
+                                       WHEN excluded.snooze_until IS NULL
                                        THEN MAX(excluded.reviewed_seq,
                                                 COALESCE(review_state.reviewed_seq, 0))
                                        ELSE review_state.reviewed_seq END",
                 rusqlite::params![
                     key,
-                    ns.as_db_string(),
+                    namespace,
                     reviewed_at,
                     snooze_until,
                     reviewed_up_to.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
@@ -1507,7 +1633,7 @@ mod review_tests {
             [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         );
 
-        let plan = queue(&store, &params());
+        let plan = queue(&store, &with_evidence());
         let dups: Vec<_> = plan
             .items
             .iter()
@@ -1539,7 +1665,7 @@ mod review_tests {
         insert_vec(&store, &ns(), "two", v);
         insert_vec(&store, &ns(), "three", v);
 
-        let plan = queue(&store, &params());
+        let plan = queue(&store, &with_evidence());
         let dups: Vec<_> = plan
             .items
             .iter()
@@ -1571,7 +1697,7 @@ mod review_tests {
             "close two",
             [1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         );
-        let strict = queue(&store, &params());
+        let strict = queue(&store, &with_evidence());
         assert!(
             !strict
                 .items
@@ -1584,7 +1710,7 @@ mod review_tests {
                 &ns(),
                 &ReviewQueueParams {
                     threshold: 0.85,
-                    ..params()
+                    ..with_evidence()
                 },
                 chrono::Utc::now(),
             )
@@ -1699,7 +1825,7 @@ mod review_tests {
         insert(&store, &ns(), "low", |m| m.confidence = 0.2);
         let v = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         insert_vec(&store, &ns(), "twin one", v);
-        insert_vec(&store, &ns(), "twin two", v);
+        insert_vec(&store, &ns(), "twin one", v);
         let a = insert(&store, &ns(), "contra a", |_| {});
         let b = insert(&store, &ns(), "contra b", |_| {});
         contradict(&store, &a, &b);
@@ -2007,6 +2133,284 @@ mod review_tests {
         [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     }
 
+    #[test]
+    fn policy_duplicate_recovered_warning_and_link_origins_still_protect() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("warnings");
+        let source = SqliteStore::open_with_model(&db, 8, "test").unwrap();
+        let victim = plain(&source, "removed");
+        let mut pairs = Vec::new();
+        for text in ["warning", "authored", "hint"] {
+            let mut row = combined_note(&ns(), text);
+            row.embedding_model = "test".into();
+            row.embedding_input_version = "v2-composite".into();
+            row.origin_source = Some("hook".into());
+            source.insert_memory(&row, Some(&v_unit())).unwrap();
+            let a = row.id;
+            row.id = MemoryId::new();
+            source.insert_memory(&row, Some(&v_unit())).unwrap();
+            let b = row.id;
+            let edge = rb_types::MemoryLink {
+                source_id: a.clone(),
+                target_id: b.clone(),
+                link_type: rb_types::LinkType::References,
+                reason: "similar".into(),
+                strength: 1.,
+                created_at: chrono::Utc::now(),
+            };
+            match text {
+                "warning" => link(&source, &a, &victim, rb_types::LinkType::DerivedFrom),
+                "authored" => source.add_link(&edge).unwrap(),
+                _ => source.add_generated_link(&edge).unwrap(),
+            }
+            pairs.push((a, b));
+        }
+        purge(&source, &victim);
+        let warning = dependency_items(&source).remove(0);
+        source
+            .snooze_review_item(&ns(), &warning.key, 7, "{}", chrono::Utc::now())
+            .unwrap();
+        drop(source);
+        let mut bytes = Vec::new();
+        SnapshotReader::open(&db)
+            .unwrap()
+            .write_recovery(&ns(), &mut bytes)
+            .unwrap();
+        let snapshot = RecoverySnapshot::read(
+            std::io::Cursor::new(bytes),
+            &ns(),
+            &dir.path().join("stage"),
+        )
+        .unwrap();
+        let target = dir.path().join("target");
+        snapshot.install(&target, &ns(), false).unwrap();
+        let store = SqliteStore::open_with_model(&target, 8, "test").unwrap();
+        let before = store.last_oplog_seq().unwrap();
+        let plan = queue(&store, &params());
+        assert_eq!(plan.totals.near_duplicates, 1);
+        assert_eq!(plan.items[0].key, merge_key(&pairs[2].0, &pairs[2].1));
+        for (a, b) in &pairs[..2] {
+            for (x, y) in [(a, b), (b, a)] {
+                assert!(store.supersede_duplicate(&ns(), x, y).unwrap().is_none());
+                assert!(store
+                    .supersede_duplicate_planned(&ns(), x, y, 0.95)
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        assert_eq!(store.last_oplog_seq().unwrap(), before);
+    }
+    #[test]
+    fn policy_duplicate_external_evidence_is_excluded_before_knn_and_since() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let evidence = insert(&store, &ns(), "outside", |_| {});
+        let mut disputed = Vec::new();
+        for i in 0..12 {
+            let id = insert_vec(&store, &ns(), "fact", v_unit());
+            if i % 2 == 0 {
+                contradict(&store, &id, &evidence);
+            } else {
+                contradict(&store, &evidence, &id);
+            }
+            disputed.push(id);
+        }
+        let since = store.last_oplog_seq().unwrap();
+        let a = insert_vec(&store, &ns(), "fact", [1., 0.1, 0., 0., 0., 0., 0., 0.]);
+        let b = insert_vec(&store, &ns(), "fact", [1., -0.1, 0., 0., 0., 0., 0., 0.]);
+        let before = store.last_oplog_seq().unwrap();
+        let plan = queue(
+            &store,
+            &ReviewQueueParams {
+                limit: 1,
+                since: Some(since),
+                ..params()
+            },
+        );
+        assert_eq!(plan.items[0].key, merge_key(&a, &b));
+        assert_eq!(plan.totals.near_duplicates, 1);
+        for id in disputed {
+            assert!(store
+                .contradiction_pair_active(&ns(), &id, &evidence)
+                .unwrap());
+        }
+        assert_eq!(store.last_oplog_seq().unwrap(), before);
+    }
+
+    #[test]
+    fn review_merge_rejects_prepared_output_with_different_authority_or_lifecycle() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = insert_vec(&store, &ns(), "pair", v_unit());
+        let b = insert_vec(&store, &ns(), "pair", v_unit());
+        let left = store.get_memory(&a).unwrap().unwrap();
+        let right = store.get_memory(&b).unwrap().unwrap();
+        let before = store.last_oplog_seq().unwrap();
+        for case in 0..6 {
+            let mut output = left.clone();
+            output.id = MemoryId::new();
+            match case {
+                0 => output.summary = "not prepared".into(),
+                1 => output.importance += 1,
+                2 => output.session_id = Some("other".into()),
+                3 => output.human_curated = true,
+                4 => output.access_count = 9,
+                _ => output.origin_source = Some("cli".into()),
+            }
+            let result = store.review_merge(
+                &ns(),
+                &left,
+                &right,
+                0.95,
+                &output,
+                Some(&v_unit()),
+                "{}",
+                false,
+                chrono::Utc::now(),
+            );
+            assert!(
+                matches!(result, Err(Error::StalePlan(_))),
+                "case {case}: {result:?}"
+            );
+            assert!(store.get_memory(&output.id).unwrap().is_none());
+            assert_eq!(store.last_oplog_seq().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn similarity_hint_review_union_preserves_authored_collisions() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = insert_vec(&store, &ns(), "one", v_unit());
+        let b = insert_vec(&store, &ns(), "two", v_unit());
+        let outside = insert(&store, &ns(), "outside", |_| {});
+        let other = insert(&store, &ns(), "other", |_| {});
+        for (src, dst, generated) in [
+            (&a, &outside, true),
+            (&outside, &a, true),
+            (&b, &outside, false),
+            (&outside, &b, false),
+            (&other, &a, true),
+            (&b, &other, true),
+        ] {
+            let link = rb_types::MemoryLink {
+                source_id: src.clone(),
+                target_id: dst.clone(),
+                link_type: rb_types::LinkType::References,
+                reason: "similar".into(),
+                strength: 1.,
+                created_at: chrono::Utc::now(),
+            };
+            if generated {
+                store.add_generated_link(&link).unwrap();
+            } else {
+                store.add_link(&link).unwrap();
+            }
+        }
+        let output = combined_note(&ns(), "one and two");
+        store
+            .review_merge(
+                &ns(),
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
+                0.95,
+                &output,
+                Some(&v_unit()),
+                "{}",
+                true,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        for (external, expected) in [(&outside, false), (&other, true)] {
+            for (src, dst) in [(&output.id, external), (external, &output.id)] {
+                let hint: bool = store.conn.query_row("SELECT is_similarity_hint FROM memory_links WHERE source_id=?1 AND target_id=?2",[src.to_string(),dst.to_string()],|r|r.get(0)).unwrap();
+                assert_eq!(hint, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn policy_duplicate_skips_hidden_disputes_and_checks_before_consumption() {
+        for reverse in [false, true] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let a = insert_vec(&store, &ns(), "x", v_unit());
+            let b = insert_vec(&store, &ns(), "x", v_unit());
+            let c = insert_vec(&store, &ns(), "x", v_unit());
+            let d = insert_vec(&store, &ns(), "x", v_unit());
+            let different = insert_vec(&store, &ns(), "not x", v_unit());
+            let (x, y) = if reverse { (&a, &b) } else { (&b, &a) };
+            contradict(&store, x, y);
+            let key = review_item_key(ReviewReason::Contradiction, &[a.clone(), b.clone()]);
+            store
+                .snooze_review_item(&ns(), &key, 7, "{}", chrono::Utc::now())
+                .unwrap();
+            let before = store.last_oplog_seq().unwrap();
+            let p = queue(
+                &store,
+                &ReviewQueueParams {
+                    limit: 1,
+                    ..params()
+                },
+            );
+            assert_eq!(p.totals.near_duplicates, 1);
+            assert_eq!(p.items[0].key, merge_key(&c, &d));
+            let manual = queue(&store, &with_evidence());
+            assert!(manual
+                .items
+                .iter()
+                .all(|item| item.key != merge_key(&a, &b)));
+            assert!(manual.totals.near_duplicates > 1);
+            assert_eq!(before, store.last_oplog_seq().unwrap());
+            assert!(store
+                .get_memory(&different)
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn review_merge_refuses_disguised_contradiction_and_late_scrub() {
+        for explicit in [false, true] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let a = insert_vec(&store, &ns(), "secret", v_unit());
+            let b = insert_vec(&store, &ns(), "secret", v_unit());
+            let mut output = store.get_memory(&a).unwrap().unwrap();
+            output.id = MemoryId::new();
+            let left = store.get_memory(&a).unwrap().unwrap();
+            let right = store.get_memory(&b).unwrap().unwrap();
+            let merge = || {
+                store.review_merge(
+                    &ns(),
+                    &left,
+                    &right,
+                    0.95,
+                    &output,
+                    Some(&v_unit()),
+                    "{}",
+                    explicit,
+                    chrono::Utc::now(),
+                )
+            };
+            if explicit {
+                contradict(&store, &a, &b);
+            } else {
+                store
+                    .conn
+                    .execute("UPDATE memories SET content = 'redacted'", [])
+                    .unwrap();
+            }
+            let before = store.last_oplog_seq().unwrap();
+            let err = merge().unwrap_err();
+            if explicit {
+                assert!(matches!(err, Error::InvalidArgument(_)));
+            } else {
+                assert!(matches!(err, Error::StalePlan(_)));
+            }
+            assert_eq!(store.last_oplog_seq().unwrap(), before);
+            assert!(store.get_memory(&output.id).unwrap().is_none());
+            assert_eq!(store.vector_search(&ns(), &v_unit(), 8).unwrap().len(), 2);
+        }
+    }
+
     fn merge_key(a: &MemoryId, b: &MemoryId) -> String {
         review_item_key(ReviewReason::NearDuplicate, &[a.clone(), b.clone()])
     }
@@ -2027,13 +2431,13 @@ mod review_tests {
         store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 now,
             )
             .unwrap();
@@ -2042,6 +2446,52 @@ mod review_tests {
         for old in [&a, &b] {
             let m = store.get_memory(old).unwrap().unwrap();
             assert_eq!(m.archived_at.map(|t| t.timestamp()), Some(now.timestamp()));
+        }
+    }
+
+    #[test]
+    fn review_merge_returns_insert_and_both_supersedes_even_with_note_links() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let a = insert_vec(&store, &ns(), "twin a", v_unit());
+        let b = insert_vec(&store, &ns(), "twin b", v_unit());
+        let mut note = combined_note(&ns(), "combined twin");
+        let now = chrono::Utc::now();
+        note.links.push(rb_types::MemoryLink {
+            source_id: note.id.clone(),
+            target_id: insert(&store, &ns(), "outside", |_| {}),
+            link_type: rb_types::LinkType::Extends,
+            strength: 1.0,
+            reason: "explicit merge".into(),
+            created_at: now,
+        });
+        let before = store.last_oplog_seq().unwrap();
+        let positions = store
+            .review_merge(
+                &ns(),
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
+                0.95,
+                &note,
+                Some(&v_unit()),
+                r#"{"action":"merge"}"#,
+                true,
+                now,
+            )
+            .unwrap();
+
+        let changes = store
+            .oplog_changes_since(&ns(), before, 10)
+            .unwrap()
+            .changes;
+        assert_eq!(changes[1].kind, rb_types::ChangeKind::Updated);
+        for (index, id, kind, seq) in [
+            (0, note.id, rb_types::ChangeKind::Created, positions[0]),
+            (2, a, rb_types::ChangeKind::Archived, positions[1]),
+            (3, b, rb_types::ChangeKind::Archived, positions[2]),
+        ] {
+            assert_eq!(changes[index].id, id);
+            assert_eq!(changes[index].kind, kind);
+            assert_eq!(changes[index].seq, Some(seq));
         }
     }
 
@@ -2056,13 +2506,13 @@ mod review_tests {
         store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 r#"{"action":"merge"}"#,
-                false,
+                true,
                 now,
             )
             .unwrap();
@@ -2128,8 +2578,8 @@ mod review_tests {
         assert!(matches!(
             store.review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &combined,
                 Some(&v_unit()),
@@ -2147,8 +2597,8 @@ mod review_tests {
         store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &combined,
                 Some(&v_unit()),
@@ -2193,13 +2643,13 @@ mod review_tests {
         let err = store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2237,13 +2687,13 @@ mod review_tests {
         let err = store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2251,17 +2701,17 @@ mod review_tests {
         assert!(store.get_memory(&note.id).unwrap().is_none());
 
         // Missing or foreign-namespace members are NotFound (fail closed).
-        let ghost = MemoryId::new();
+        let ghost = combined_note(&ns(), "missing");
         let err = store
             .review_merge(
                 &ns(),
-                &a,
+                &store.get_memory(&a).unwrap().unwrap(),
                 &ghost,
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2271,13 +2721,13 @@ mod review_tests {
         let err = store
             .review_merge(
                 &ns(),
-                &a,
-                &foreign,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&foreign).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2302,13 +2752,13 @@ mod review_tests {
         let err = store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2323,13 +2773,13 @@ mod review_tests {
         let err = store
             .review_merge(
                 &ns(),
-                &a,
-                &no_vec,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&no_vec).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap_err();
@@ -2363,13 +2813,13 @@ mod review_tests {
         store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 *sim,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap();
@@ -2409,20 +2859,20 @@ mod review_tests {
         link(&z, &b, rb_types::LinkType::References);
         link(&a, &z, rb_types::LinkType::References);
         link(&b, &z, rb_types::LinkType::References);
-        link(&a, &b, rb_types::LinkType::Contradicts);
+        link(&a, &b, rb_types::LinkType::References);
         link(&b, &x, rb_types::LinkType::Supersedes);
 
         let note = combined_note(&ns(), "combined twin");
         store
             .review_merge(
                 &ns(),
-                &a,
-                &b,
+                &store.get_memory(&a).unwrap().unwrap(),
+                &store.get_memory(&b).unwrap().unwrap(),
                 0.95,
                 &note,
                 Some(&v_unit()),
                 "{}",
-                false,
+                true,
                 chrono::Utc::now(),
             )
             .unwrap();
@@ -2709,11 +3159,11 @@ mod review_tests {
             .unwrap();
         assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 1);
         assert!(store
-            .equivalent_duplicates(&ns(), &new.id, 0.97, 8)
+            .equivalent_duplicates(&ns(), &new.id, 0.97, 8, DuplicateIntent::Hook)
             .unwrap()
             .is_empty());
         assert!(store
-            .supersede_duplicate_planned(&ns(), &old.id, &new.id)
+            .supersede_duplicate_planned(&ns(), &old.id, &new.id, 0.95)
             .unwrap()
             .is_none());
         observe(
@@ -2742,7 +3192,13 @@ mod review_tests {
             let mut pending = combined_note(&ns(), "awaiting review");
             pending.anchors.push(anchor.clone());
             store.insert_memory(&pending, Some(&v_unit())).unwrap();
-            let other = insert_vec(&store, &ns(), "neighbor", v_unit());
+            let twin = || {
+                let mut twin = pending.clone();
+                twin.id = MemoryId::new();
+                store.insert_memory(&twin, Some(&v_unit())).unwrap();
+                twin.id
+            };
+            let other = twin();
             assert_eq!(queue(&store, &params()).totals.near_duplicates, 1);
             let reason = if let Some(status) = status {
                 observe(
@@ -2767,11 +3223,14 @@ mod review_tests {
             let merge = |a, b| {
                 store.review_merge(
                     &ns(),
-                    a,
-                    b,
+                    &store.get_memory(a).unwrap().unwrap(),
+                    &store.get_memory(b).unwrap().unwrap(),
                     0.95,
-                    &combined_note(&ns(), "merged"),
-                    None,
+                    &MemoryNote {
+                        id: MemoryId::new(),
+                        ..pending.clone()
+                    },
+                    Some(&v_unit()),
                     "{}",
                     false,
                     chrono::Utc::now(),
@@ -2783,7 +3242,7 @@ mod review_tests {
                 assert!(store.get_memory(a).unwrap().unwrap().archived_at.is_none());
             }
             assert_eq!(store.last_oplog_seq().unwrap(), before);
-            let safe = insert_vec(&store, &ns(), "safe neighbor", v_unit());
+            let safe = twin();
             let plan = queue(&store, &params());
             let pair = plan
                 .items
@@ -2815,6 +3274,7 @@ mod review_tests {
             None,
         );
         let now = chrono::Utc::now();
+        let before_reaffirm = store.recall_revision().unwrap();
         let restamped = store
             .review_reaffirm(
                 &ns(),
@@ -2826,6 +3286,7 @@ mod review_tests {
             )
             .unwrap();
         assert_eq!(restamped, 1);
+        assert!(store.recall_revision().unwrap() > before_reaffirm);
         assert_eq!(stored_hash(&store, &id, "src/db.rs"), Some(hash('d')));
         assert_eq!(queue(&store, &with_evidence()).totals.anchor_changed, 0);
 
@@ -3142,6 +3603,369 @@ mod review_tests {
                 )
             })
             .collect()
+    }
+
+    fn purge(store: &SqliteStore, id: &MemoryId) {
+        store.conn.execute("UPDATE memories SET created_at=1, importance=2, base_importance=2 WHERE memory_id=?1", [id.to_string()]).unwrap();
+        let policy = rb_types::RetentionPolicy {
+            enabled: true,
+            max_age_days: Some(30),
+            ..Default::default()
+        };
+        let (outcome, effects) = store
+            .retention_sweep(
+                &ns(),
+                &policy,
+                rb_types::ForgetMode::Hard,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(outcome.failure, None);
+        assert_eq!(
+            effects.committed,
+            vec![(id.clone(), store.latest_oplog_seq_for(id).unwrap().unwrap())]
+        );
+    }
+
+    #[test]
+    fn purged_dependency_is_content_free_and_one_hop_only() {
+        use rb_types::{DependencyEventKind, LinkType};
+        for archived in [false, true] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let a = plain(&store, "vanishing source");
+            let b = plain(&store, "retained text");
+            let c = plain(&store, "second hop");
+            let archived_b = plain(&store, "retired dependent");
+            let foreign = insert(
+                &store,
+                &Namespace::Project("elsewhere".into()),
+                "foreign",
+                |_| {},
+            );
+            let reference = plain(&store, "not dependent");
+            for kind in [
+                LinkType::Extends,
+                LinkType::Implements,
+                LinkType::DerivedFrom,
+            ] {
+                link(&store, &b, &a, kind);
+            }
+            link(&store, &c, &b, LinkType::DerivedFrom);
+            link(&store, &archived_b, &a, LinkType::Implements);
+            link(&store, &foreign, &a, LinkType::Extends);
+            link(&store, &reference, &a, LinkType::References);
+            store.archive_memory(&archived_b).unwrap();
+            if archived {
+                store.archive_memory(&a).unwrap();
+                let shown = dependency_items(&store).remove(0);
+                store
+                    .record_review_resolution_up_to(
+                        &ns(),
+                        &shown.key,
+                        "{}",
+                        chrono::Utc::now(),
+                        shown.reviewed_seq(),
+                    )
+                    .unwrap();
+                assert!(dependency_items(&store).is_empty());
+            }
+            purge(&store, &a);
+            assert_eq!(
+                flagged(&store),
+                vec![(b.clone(), vec![(a.clone(), DependencyEventKind::Archived)])]
+            );
+            let event = dependency_items(&store).remove(0).dependencies.remove(0);
+            assert!(event.summary.is_empty());
+            assert!(event.purged);
+            assert_eq!(event.seq, store.latest_oplog_seq_for(&a).unwrap().unwrap());
+            assert_eq!(
+                store.get_memory(&b).unwrap().unwrap().content,
+                "retained text"
+            );
+            assert!(store
+                .pending_dependency_reviews(&Namespace::Project("elsewhere".into()), &[foreign])
+                .unwrap()
+                .is_empty());
+            purge(&store, &b);
+            assert_eq!(
+                flagged(&store),
+                vec![(c, vec![(b.clone(), DependencyEventKind::Archived)])]
+            );
+            let remaining: i64 = store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM purged_dependencies WHERE dependent_id=?1",
+                    [b.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+    }
+    #[test]
+    fn recall_revision_purged_dependency_and_resolution() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "retired source");
+        let dependent = plain(&store, "still active");
+        link(&store, &dependent, &source, rb_types::LinkType::DerivedFrom);
+        let before = store.recall_revision().unwrap();
+        purge(&store, &source);
+        let after = store.recall_revision().unwrap();
+        assert!(after > before);
+        let shown = dependency_items(&store).remove(0);
+        assert_eq!(shown.members[0].id, dependent);
+        store
+            .record_review_resolution_up_to(
+                &ns(),
+                &shown.key,
+                "{}",
+                chrono::Utc::now(),
+                shown.reviewed_seq(),
+            )
+            .unwrap();
+        assert!(dependency_items(&store).is_empty());
+        assert!(store.recall_revision().unwrap() > after);
+    }
+
+    #[test]
+    fn purged_dependency_rename_rejects_stale_keep_and_snooze_without_logging() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "source");
+        let dependent = plain(&store, "dependent");
+        link(&store, &dependent, &source, rb_types::LinkType::DerivedFrom);
+        purge(&store, &source);
+        let item = dependency_items(&store).remove(0);
+        let now = chrono::Utc::now();
+        let renamed = Namespace::Project("new".into());
+        store.rename_namespace(&ns(), &renamed, false).unwrap();
+        store
+            .snooze_review_item(&renamed, &item.key, 1, "{}", now)
+            .unwrap();
+        let before = store.last_oplog_seq().unwrap();
+        assert!(matches!(
+            store.record_review_resolution_up_to(&ns(), &item.key, "{}", now, item.reviewed_seq()),
+            Err(Error::StalePlan(_))
+        ));
+        assert!(matches!(
+            store.snooze_review_item(&ns(), &item.key, 2, "{}", now),
+            Err(Error::StalePlan(_))
+        ));
+        assert_eq!(store.last_oplog_seq().unwrap(), before);
+        assert_eq!(
+            store
+                .review_queue(&renamed, &with_evidence(), now)
+                .unwrap()
+                .totals
+                .dependency_changed,
+            0
+        );
+        assert!(store
+            .pending_dependency_reviews(&renamed, std::slice::from_ref(&dependent))
+            .unwrap()
+            .contains(&dependent));
+    }
+
+    #[test]
+    fn purged_dependency_rename_ignores_a_stranded_old_scope_watermark() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "source");
+        let dependent = plain(&store, "dependent");
+        link(&store, &dependent, &source, rb_types::LinkType::DerivedFrom);
+        purge(&store, &source);
+        let item = dependency_items(&store).remove(0);
+        let now = chrono::Utc::now();
+        store
+            .record_review_resolution_up_to(&ns(), &item.key, "{}", now, item.reviewed_seq())
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE review_state SET namespace='global' WHERE item_key=?1",
+                [&item.key],
+            )
+            .unwrap();
+        assert_eq!(dependency_items(&store), std::slice::from_ref(&item));
+        store
+            .snooze_review_item(&ns(), &item.key, 1, "{}", now)
+            .unwrap();
+        assert!(store
+            .pending_dependency_reviews(&ns(), std::slice::from_ref(&dependent))
+            .unwrap()
+            .contains(&dependent));
+    }
+
+    #[test]
+    fn purged_dependency_snooze_blocks_even_explicit_merge_until_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snoozed.db");
+        let store = SqliteStore::open(&path, 8).unwrap();
+        let a = plain(&store, "source");
+        let b = insert_vec(&store, &ns(), "same text", v_unit());
+        let twin = insert_vec(&store, &ns(), "same text", v_unit());
+        link(&store, &b, &a, rb_types::LinkType::Implements);
+        store.archive_memory(&a).unwrap();
+        let old = dependency_items(&store).remove(0);
+        purge(&store, &a);
+        let now = chrono::Utc::now();
+        store
+            .record_review_resolution_up_to(&ns(), &old.key, "{}", now, old.reviewed_seq())
+            .unwrap();
+        let shown = dependency_items(&store).remove(0);
+        assert!(shown.dependencies[0].purged);
+        store
+            .snooze_review_item(&ns(), &shown.key, 1, "{}", now)
+            .unwrap();
+        drop(store);
+        let store = SqliteStore::open(&path, 8).unwrap();
+        assert!(dependency_items(&store).is_empty());
+        assert!(store.pair_has_pending_evidence(&ns(), &b, &twin).unwrap());
+        let merged = combined_note(&ns(), "kept");
+        let merge = |explicit| {
+            let first = store.get_memory(&twin).unwrap().unwrap();
+            let second = store.get_memory(&b).unwrap().unwrap();
+            store.review_merge(
+                &ns(),
+                &first,
+                &second,
+                0.95,
+                &merged,
+                Some(&v_unit()),
+                "{}",
+                explicit,
+                now,
+            )
+        };
+        let before = store.last_oplog_seq().unwrap();
+        assert!(merge(false).is_err());
+        assert!(
+            matches!(merge(true), Err(Error::StalePlan(message)) if message.contains("purged"))
+        );
+        assert_eq!(store.last_oplog_seq().unwrap(), before);
+        assert!(store.get_memory(&merged.id).unwrap().is_none());
+        store
+            .record_review_resolution_up_to(&ns(), &shown.key, "{}", now, shown.reviewed_seq())
+            .unwrap();
+        assert!(!store.pair_has_pending_evidence(&ns(), &b, &twin).unwrap());
+        merge(true).unwrap();
+        assert_eq!(
+            store.get_memory(&b).unwrap().unwrap().superseded_by,
+            Some(merged.id)
+        );
+    }
+
+    #[test]
+    fn purged_dependency_recovery_preserves_review_cutoffs_and_rejects_missing_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.db");
+        let source = SqliteStore::open_with_model(&path, 8, "test").unwrap();
+        let a = plain(&source, "disappearing source");
+        let kept = plain(&source, "reviewed");
+        let pending = plain(&source, "pending");
+        for id in [&kept, &pending] {
+            link(&source, id, &a, rb_types::LinkType::Extends);
+        }
+        purge(&source, &a);
+        let shown = dependency_items(&source)
+            .into_iter()
+            .find(|item| item.members[0].id == kept)
+            .unwrap();
+        source
+            .record_review_resolution_up_to(
+                &ns(),
+                &shown.key,
+                "{}",
+                chrono::Utc::now(),
+                shown.reviewed_seq(),
+            )
+            .unwrap();
+        let snapshot = |stage: &str| {
+            let mut bytes = Vec::new();
+            crate::SnapshotReader::open(&path)?.write_recovery(&ns(), &mut bytes)?;
+            crate::RecoverySnapshot::read(bytes.as_slice(), &ns(), &tmp.path().join(stage))
+        };
+        let valid = snapshot("stage").unwrap();
+        for name in ["empty", "populated"] {
+            let dest = tmp.path().join(name);
+            if name == "populated" {
+                let target = SqliteStore::open_with_model(&dest, 8, "test").unwrap();
+                plain(&target, "local");
+            }
+            assert_eq!(valid.install(&dest, &ns(), false).unwrap(), (2, 0));
+            assert_eq!(valid.install(&dest, &ns(), false).unwrap(), (0, 2));
+            let target = SqliteStore::open_with_model(&dest, 8, "test").unwrap();
+            let items = dependency_items(&target);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].members[0].id, pending);
+            assert_eq!(items[0].dependencies[0].id, a);
+            assert!(items[0].dependencies[0].purged);
+            assert!(target.get_memory(&a).unwrap().is_none());
+            target
+                .conn
+                .execute("UPDATE memory_oplog SET at=at+1 WHERE op='purge'", [])
+                .unwrap();
+            let before = target.last_oplog_seq().unwrap();
+            assert!(valid.install(&dest, &ns(), false).is_err());
+            assert_eq!(target.last_oplog_seq().unwrap(), before);
+        }
+        source
+            .conn
+            .execute("DELETE FROM memory_oplog WHERE op='purge'", [])
+            .unwrap();
+        assert!(snapshot("missing").is_err());
+    }
+
+    #[test]
+    fn purged_dependency_mixed_pages_survive_rename_and_since() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let b = plain(&store, "retained");
+        let mut sources = Vec::new();
+        for i in 0..22 {
+            let a = plain(&store, &format!("source {i}"));
+            link(&store, &b, &a, rb_types::LinkType::DerivedFrom);
+            if i % 2 == 1 {
+                purge(&store, &a);
+            } else {
+                store.archive_memory(&a).unwrap();
+            }
+            sources.push(a);
+        }
+        let renamed = Namespace::Project("renamed".into());
+        store.rename_namespace(&ns(), &renamed, false).unwrap();
+        let now = chrono::Utc::now();
+        let cursor = store.latest_oplog_seq_for(&sources[21]).unwrap().unwrap();
+        let list = |since| {
+            store
+                .review_queue(
+                    &renamed,
+                    &ReviewQueueParams {
+                        since: Some(since),
+                        ..with_evidence()
+                    },
+                    now,
+                )
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|item| item.reason == ReviewReason::DependencyChanged)
+        };
+        assert!(list(cursor).is_none());
+        for (page, more) in [(0..20, 2), (20..22, 0)] {
+            let item = list(cursor - 1).unwrap();
+            assert_eq!(item.more_dependencies, more);
+            assert_eq!(item.dependencies.len(), page.len());
+            for (event, i) in item.dependencies.iter().zip(page) {
+                assert_eq!(event.id, sources[i]);
+                assert_eq!(event.purged, i % 2 == 1);
+            }
+            store
+                .record_review_resolution_up_to(&renamed, &item.key, "{}", now, item.reviewed_seq())
+                .unwrap();
+        }
+        assert!(list(0).is_none());
+        assert!(store
+            .pending_dependency_reviews(&renamed, &[b])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

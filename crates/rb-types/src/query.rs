@@ -81,6 +81,7 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectContext {
     pub stable: Vec<ContextEntry>,
+    /// Namespace/global-admin oplog watermark, not the ranked recall revision.
     pub snapshot: Option<crate::CorpusSnapshot>,
     pub repo_state: Option<crate::RepoSnapshot>,
 }

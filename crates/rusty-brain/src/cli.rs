@@ -310,8 +310,7 @@ pub enum Command {
         max_bytes: usize,
     },
 
-    /// Export memories to stdout. CSV omits the content body (metadata only);
-    /// use markdown or json for full-fidelity dumps.
+    /// Export active memories from the configured local database. CSV is metadata only.
     Export {
         /// Output format: markdown, json, or csv.
         #[arg(long, default_value = "markdown", value_parser = parse_export_format)]
@@ -335,13 +334,13 @@ pub enum Command {
 
     /// Write a timestamped backup snapshot to the data dir.
     Backup {
-        /// Backup format (default json for full fidelity).
+        /// JSON is a verified recovery snapshot; Markdown and CSV are portable only.
         #[arg(long, default_value = "json", value_parser = parse_export_format)]
         format: crate::export::ExportFormat,
-        /// Keep only the N most recent backups (prune older ones).
+        /// Keep N completed backups per store, namespace and format (minimum 1).
         #[arg(long)]
         retention: Option<usize>,
-        /// List existing backups instead of creating one.
+        /// List existing backups newest first by modification time instead of creating one.
         #[arg(long = "list")]
         list: bool,
     },
@@ -350,6 +349,9 @@ pub enum Command {
     Restore {
         /// Path to a JSON export file, or '-' for stdin.
         path: String,
+        /// Recover a trusted private v2 snapshot in its original namespace. Stop the daemon first.
+        #[arg(long, conflicts_with = "tags")]
+        recovery: bool,
         /// Tags to add to restored memories (repeatable).
         #[arg(long)]
         tags: Vec<String>,
@@ -725,8 +727,14 @@ pub enum Command {
     /// [retention] section in the user config; executing additionally
     /// requires `retention.enabled = true`. Guardrails are absolute: the
     /// importance floor (effective AND author-set), protected tags, and
-    /// contested memories are never swept.
+    /// contested memories are never swept. WAL cleanup is separate from
+    /// committed deletion. It cannot sanitize old snapshots, backups, free
+    /// pages, other memories or storage media.
     Forget {
+        /// Admin: attempt database-wide WAL truncation only, without a
+        /// retention policy or further deletions. Close long-lived readers first.
+        #[arg(long, conflicts_with_all = ["hard", "apply", "dry_run", "yes"])]
+        retry_cleanup: bool,
         /// Preview only (the default posture even without this flag).
         /// Combine with --hard to preview the purge set instead.
         #[arg(long)]
@@ -737,7 +745,8 @@ pub enum Command {
         apply: bool,
         /// HARD mode: irreversibly purge eligible memories (row, FTS,
         /// vectors, feedback, and their oplog history — one purge marker
-        /// remains). Includes already-archived rows past max_age_days.
+        /// remains). Includes already-archived rows past max_age_days. ID-only
+        /// warnings, request receipts and independent copies may survive.
         /// Admin op like scrub: only a client running as the daemon's own
         /// user may execute it. With --dry-run, previews the purge set.
         #[arg(long)]
@@ -770,8 +779,8 @@ pub enum Command {
         /// Execute one bounded pass under --policy (required with this flag).
         #[arg(long, requires = "policy", conflicts_with = "interactive")]
         apply: bool,
-        /// Documented policy: auto-merge-dups (merge every near-dup pair
-        /// into one combined superseding memory) or demote-low-confidence
+        /// Documented policy: auto-merge-dups (merge only eligible exact pairs
+        /// with matching evidence and origin) or demote-low-confidence
         /// (lower every low-confidence item's confidence one step).
         #[arg(long, value_parser = parse_review_policy, conflicts_with = "interactive")]
         policy: Option<rb_types::ReviewPolicy>,
@@ -800,10 +809,11 @@ pub enum Command {
         yes: bool,
     },
 
-    /// Retroactively redact secrets from every stored memory (W2.4). Rewrites
-    /// content/summary/context in place and marks affected rows for
-    /// re-embedding; rerun until no rows remain (skips stay pending). Admin
-    /// op: only a client running as the daemon's own user may invoke it.
+    /// Admin: redact detected secrets in active and archived content,
+    /// summary, context, keywords and tags, not paths, identities, link
+    /// reasons, other copies or old backups. Drops changed active vectors;
+    /// run reembed until no pending rows remain, including pre-upgrade work.
+    /// Rerun scrub to retry WAL truncation; this is not secure media erasure.
     Scrub,
 
     /// Namespace administration (data-lifecycle helpers).
@@ -1161,8 +1171,9 @@ mod tests {
                 apply,
                 hard,
                 yes,
+                retry_cleanup,
             } => {
-                assert!(!dry_run && !apply && !hard && !yes);
+                assert!(!dry_run && !apply && !hard && !yes && !retry_cleanup);
             }
             other => panic!("expected Forget, got {other:?}"),
         }
@@ -1189,6 +1200,16 @@ mod tests {
             other => panic!("expected Forget, got {other:?}"),
         }
         assert!(Cli::try_parse_from(["rusty-brain", "forget", "-y", "--hard"]).is_ok());
+    }
+
+    #[test]
+    fn forget_retry_cleanup_never_combines_with_sweep_flags() {
+        assert!(Cli::try_parse_from(["rusty-brain", "forget", "--retry-cleanup"]).is_ok());
+        for flag in ["--hard", "--apply", "--dry-run", "--yes"] {
+            assert!(
+                Cli::try_parse_from(["rusty-brain", "forget", "--retry-cleanup", flag]).is_err()
+            );
+        }
     }
 
     #[test]

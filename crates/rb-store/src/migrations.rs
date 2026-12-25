@@ -84,6 +84,20 @@ fn check_no_duplicate_versions(migs: &[Migration]) -> Result<()> {
     }
 }
 
+/// Recovery accepts only an exact, contiguous prefix of the embedded schema.
+pub(crate) fn snapshot_checksums() -> Result<Vec<String>> {
+    discover()?
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| {
+            if m.version != index as i64 + 1 {
+                return Err(Error::Migration("non-contiguous migration ledger".into()));
+            }
+            Ok(checksum(&m.sql))
+        })
+        .collect()
+}
+
 /// Create the `_migrations` ledger if it does not already exist.
 fn ensure_migrations_table(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
@@ -481,6 +495,44 @@ mod tests {
     }
 
     #[test]
+    fn recall_revision_migration_is_atomic_and_preserves_predecessor() {
+        let c = conn();
+        run_migrations_up_to(&c, 21).unwrap();
+        c.execute_batch(
+            "INSERT INTO meta VALUES ('embedding_model', 'original');
+             INSERT INTO memories (memory_id, namespace, created_at, updated_at, content,
+             summary, keywords, tags, memory_type, importance, confidence, embedding_model)
+             VALUES ('legacy','global',0,0,'original','s','[]','[]','insight',5,1.0,'original');
+             INSERT INTO memory_anchors (memory_id, namespace, kind, path)
+             VALUES ('legacy','global','file','src/lib.rs');
+             INSERT INTO anchor_observations (anchor_id, namespace, memory_id, status, worktree_clean, observed_at)
+             VALUES (1,'global','legacy','missing',1,10);
+             INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at)
+             VALUES ('site','insert','legacy','global',4);
+             CREATE TRIGGER recall_review_state_delete AFTER DELETE ON review_state BEGIN SELECT 1; END;",
+        ).unwrap();
+        assert!(run_migrations(&c).is_err());
+        assert!(c.is_autocommit());
+        assert!(recorded_checksum(&c, 22).unwrap().is_none());
+        c.execute_batch("DROP TRIGGER recall_review_state_delete")
+            .unwrap();
+        run_migrations(&c).unwrap();
+        let preserved: bool = c.query_row(
+            "SELECT m.content='original' AND a.status='missing' AND o.seq=1 AND meta.value='original'
+             FROM memories m JOIN anchor_observations a USING(memory_id)
+             JOIN memory_oplog o USING(memory_id) JOIN meta ON meta.key='embedding_model'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(preserved);
+        c.execute_batch("UPDATE memories SET importance=6").unwrap();
+        run_migrations(&c).unwrap();
+        assert!(c
+            .query_row("SELECT revision > 0 FROM recall_revision", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
+    }
+
+    #[test]
     fn request_ledger_and_anchor_hashes_migrate_a_populated_v15_database() {
         let c = conn();
         run_migrations_up_to(&c, 15).unwrap();
@@ -600,12 +652,20 @@ mod tests {
         )
         .unwrap();
         // The constraints of the old table still hold.
-        for bad in [
-            "INSERT INTO memory_links VALUES ('a','c','depends_on',1.0,'',1,1.0)",
-            "INSERT INTO memory_links VALUES ('a','c','extends',1.5,'',1,1.0)",
-            "INSERT INTO memory_links VALUES ('a','b','extends',1.0,'',1,1.0)",
+        use rusqlite::ffi::{SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_PRIMARYKEY};
+        for (target, kind, strength, expected) in [
+            ("c", "depends_on", 1.0, SQLITE_CONSTRAINT_CHECK),
+            ("c", "extends", 1.5, SQLITE_CONSTRAINT_CHECK),
+            ("b", "extends", 1.0, SQLITE_CONSTRAINT_PRIMARYKEY),
         ] {
-            assert!(c.execute(bad, []).is_err(), "{bad}");
+            let err = c
+                .execute(
+                    "INSERT INTO memory_links (source_id, target_id, link_type, strength,
+                 reason, created_at, base_strength) VALUES ('a',?1,?2,?3,'',1,1.0)",
+                    rusqlite::params![target, kind, strength],
+                )
+                .unwrap_err();
+            assert_eq!(err.sqlite_error().unwrap().extended_code, expected, "{err}");
         }
         let index_columns: Vec<String> = c
             .prepare(

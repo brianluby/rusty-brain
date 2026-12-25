@@ -1,0 +1,24 @@
+{
+  "accepted": [
+    "mcp__rusty-brain__recall",
+    "mcp__rusty_brain_recall",
+    "mcp__rusty_brain_get",
+    "mcp__rusty_brain_context",
+    "mcp__rusty_brain__get",
+    "mcp__plugin_tools_rusty-brain__context",
+    "rusty_brain.recall",
+    "rusty-brain_get",
+    "RustyBrain:Context"
+  ],
+  "rejected": [
+    "other-rusty_brain.get",
+    "mcp__other_rusty-brain__recall",
+    "rusty_brain.get.more",
+    "mcp__rusty_brain__remember",
+    "mcp__rusty_brain__get__history",
+    "rustybrain_other_context",
+    "rustybraincontext",
+    "recall",
+    "Bash"
+  ]
+}

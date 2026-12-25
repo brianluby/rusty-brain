@@ -47,6 +47,9 @@ pub struct EvalReport {
     /// small corpora make the rate's denominator noisy; the count is exact.
     #[serde(default)]
     pub abstain_events: usize,
+    /// Degraded recalls, including lexical hits served without a query vector.
+    #[serde(default)]
+    pub degraded_queries: usize,
     /// p50 recall latency in microseconds.
     pub p50_latency_us: u64,
     /// p99 recall latency in microseconds.
@@ -369,6 +372,7 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
     let mut per_query: Vec<QueryDetail> = Vec::new();
     let mut rr_inputs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     let mut latencies_us: Vec<u64> = Vec::new();
+    let mut degraded_queries = 0;
 
     for q in &corpus.golden_queries {
         let started = Instant::now();
@@ -377,6 +381,7 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
             .await?;
         let recall_latency_us = started.elapsed().as_micros() as u64;
         latencies_us.push(recall_latency_us);
+        degraded_queries += usize::from(outcome.degraded);
         let results = outcome.results;
         let abstained = outcome.abstained;
 
@@ -448,6 +453,7 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
         channels,
         abstain_rate,
         abstain_events,
+        degraded_queries,
         p50_latency_us: metrics::p50(&latencies_us),
         p99_latency_us: metrics::p99(&latencies_us),
     };

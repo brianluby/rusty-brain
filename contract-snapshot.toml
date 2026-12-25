@@ -11,10 +11,9 @@ contract_version = 5
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
 "crates/rb-proto/src/messages.rs::RecallChannelTotals" = "2aac88f5866b68f3291c4f3c1d5b922eec1c691533b5a3d9008598547e226f78"
-"crates/rb-proto/src/messages.rs::Request" = "6236e610502256988d73b2e7b61394a706c5c17adfe5820c66c22d84d847a39f"
-"crates/rb-proto/src/messages.rs::Response" = "6cea54dc2b94e7b3b043f24ec12e72c6d0a2cd014066bb23d2e30beba30fb23b"
-"crates/rb-proto/src/messages.rs::ScrubCheckpoint" = "dfe99a03b49da585b2e26b8825493a07cb95b11c615bf1ed4b48a339ea6976cc"
-"crates/rb-proto/src/messages.rs::ScrubResult" = "89eb31711254dae32468bce07ea31c707f4fa0a6d32dfe9ca33dc4707f922918"
+"crates/rb-proto/src/messages.rs::Request" = "d721982be4ce431987005ca6630fac478f0fa4a37eee714a11c59f4c3a779e08"
+"crates/rb-proto/src/messages.rs::Response" = "a496c65006e7b5eb900d7ef561c50ddaef4920c9d6ca29825dae56556f7d759e"
+"crates/rb-proto/src/messages.rs::ScrubResult" = "39aeef7e831dff5465a03ac162a7d17b616de8445a1aa6e6aac690b6b1bbd785"
 "crates/rb-types/src/abstention.rs::AbstainReason" = "4bc07498ec9861b37f02e12677cfee436787b3ece8e6817566e036afce48b282"
 "crates/rb-types/src/abstention.rs::CorpusSnapshot" = "b701ad8ebbf056d8693132379f666bf922bcbd70bf59300b2ce17205ec452dd0"
 "crates/rb-types/src/anchor.rs::MemoryAnchor" = "b7a43cc490612f1cbc6a3243df5bd1c9a8fb8af07b0cff6840f383184942bfcb"
@@ -60,11 +59,12 @@ contract_version = 5
 "crates/rb-types/src/request.rs::RequestRecord" = "5f2307aa6e8c9135bce704a9bfa6b05dcc2c13c06e778ad9060abd134fdda237"
 "crates/rb-types/src/retention.rs::ForgetCandidate" = "05a732f57b5fd9a4dbe8b5836f2c21a23b527fc5b94f199cfdb034949263c518"
 "crates/rb-types/src/retention.rs::ForgetMode" = "8a2683b9ca3b876f1202b32e5cd228192e2c4999ee9e9822ded82d60dbf5b290"
-"crates/rb-types/src/retention.rs::ForgetOutcome" = "a08b1595182aeb251c29d36d56e7c2b712f5cd2a28c255f1497af06ca0693664"
+"crates/rb-types/src/retention.rs::ForgetOutcome" = "9346b0694db693655806aabb68d217b633dac70b78bd7aea931f201e6275d967"
 "crates/rb-types/src/retention.rs::ForgetPlan" = "6211f4307be6ddac772b354e4430b794994b2c34f98566a6b0405b6f32785984"
 "crates/rb-types/src/retention.rs::ForgetRule" = "c7054d9aa7e213a2f3ef3dd9af26f0d81b365174ee51a95187c110af34302abd"
 "crates/rb-types/src/retention.rs::RetentionPolicy" = "bff5adcdadc3efbcf99ba4c2cbeb725c16f968f79acd5df84020f6984179c48a"
-"crates/rb-types/src/review.rs::DependencyEvent" = "c71a035580b162a7ee8cb717d4b53f61a4c849f2a0d7df055f0b0ee387584ac9"
+"crates/rb-types/src/retention.rs::WalCheckpointOutcome" = "325baf876dc873bd272aaf390dd8e820edf2b66ebb15a3a00fddceee1ee6f210"
+"crates/rb-types/src/review.rs::DependencyEvent" = "12492404a374fba0fda47e782e671c9059388a9a287a5d30c42775270e3d9c4d"
 "crates/rb-types/src/review.rs::DependencyEventKind" = "b345b536d23773440416ce638b173438b251186cf2e3d2592b82ab7f1de28074"
 "crates/rb-types/src/review.rs::MemberConfidence" = "4b62c5e265ee2304c28c2b7ca61fac86ed423d18d52c8d53f65d86035c91ac65"
 "crates/rb-types/src/review.rs::PlannedResolution" = "16462e1f7e7e5dff6c06aba8b5faba932ea89315869d9decad0e53880d731ef3"
@@ -81,7 +81,7 @@ contract_version = 5
 "crates/rb-types/src/staleness.rs::StaleReason" = "92a407f2f05ec786fdd2d0cc3bea1283b523084b5cc3737c712f02ef64292c22"
 "crates/rb-types/src/stats.rs::FeedbackTotals" = "ab6a1ea796d5866a566a9372536caed43217046b16245604cf41225963bbcd23"
 "crates/rb-types/src/stats.rs::GrowthBucket" = "552aa8d7fcb065ccc8275263b55fb0b5e1aad3493bbffa4e1c695bcd14174de6"
-"crates/rb-types/src/stats.rs::MemoryStats" = "ed42bc5a916a5f0ac3f939e516e89d7770cff334c8d06b033200bbcba1bc045d"
+"crates/rb-types/src/stats.rs::MemoryStats" = "6cdf03d9b6e773409b8ad574a18b26833509bb41685adf5c240926cb11ff2233"
 "crates/rb-types/src/stats.rs::TopRecalled" = "8d416dd284f9995cd45563cfe7d9fa56db1ca81e211dce44e09b45e850db8dd6"
 "crates/rb-types/src/trust_class.rs::CaptureEvidence" = "9979e1e3ffe3c887d266edcb7c2acf6d248bc8b15e5e41a5ab0639a4c43f527b"
 "crates/rb-types/src/trust_class.rs::TrustClass" = "70d4abb23bd2faf014d2f321db594d0c98a72f90ecace74bcf5f8d4cd96062fa"
@@ -110,6 +110,9 @@ contract_version = 5
 "017_anchor_hashes.sql" = "82d6c0c1bbad006e8d38afb75b3b896a5e6831f6aa92392670c2e069791287c1"
 "018_derived_from_links.sql" = "5a4746428e2485435b71a550cfee9fb868b931e9672b39d6d8466b18cbc502db"
 "019_choice_keys.sql" = "7b9c362b6dc5b1f2cc8e0a2def64f9628eb7abb8d52fb1294a49604ba26ac259"
+"020_duplicate_guards.sql" = "d32da07f012a55c620b7ec9cb204e4fea031e144570c99f2cfffcf8d4385fc4b"
+"021_purged_dependencies.sql" = "d8158492e45f9f4bd221e579ec3d6677fd37b755d85d10cc11529dd7e73e24be"
+"022_recall_revision.sql" = "05dfc9597ae2af2f99b9ac9ce40fe08fa222de7be365216223faf355f76637d7"
 
 [[log]]
 contract_version = 2
@@ -270,3 +273,13 @@ note = "CONTRACT_VERSION 4 -> 5: reject peers that silently drop choice keys or 
 contract_version = 5
 intent = "additive"
 note = "Internal non-serialized KeyedWrite::Collapsed carries the final hook survivor. No frame or database layout changes."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Milestone 1: migrations 020–022 preserve generated link provenance, purged dependency evidence and ranked retrieval revision; optional purge and checkpoint fields, shared unchanged checkpoint shape, admin-only RetryCleanup request and response."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Optional MemoryStats.db_file_identity reports the daemon admission device and inode so live snapshot readers can reject file replacement."

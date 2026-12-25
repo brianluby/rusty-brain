@@ -53,9 +53,20 @@ byte-faithful to what Claude Code emitted.
   Recording it stays open (W3.4); note the plan already records that
   auto-compact PreCompact arrives with empty `custom_instructions`.
 
+## Ownership v1 (synthetic; not a recording)
+
+`ownership-v1.synthetic.jsonl` is a hand-authored negative/positive parser
+matrix, distinct from the recorded hook events above. Session `child` inherits
+through the last foreign request marker. Its trailing ambiguous parent is
+excluded until an explicit child request. Only the human queued task, local
+storage decision and later local correction are owned. The correction alone
+survives as a fact. Sidechain, meta, compact, attachment and foreign-session
+records are synthetic controls, not proof of host delivery. Recorded Write
+`tool_use_id` is now mapped to the bounded call handle, not a message ID.
+
 ## Fields present in real payloads that the adapter intentionally drops
 
-`permission_mode`, `tool_use_id`, `duration_ms`, `background_tasks`,
+`permission_mode`, `duration_ms`, `background_tasks`,
 `session_crons` have no consumer in the plan and are not mapped onto
 `HookContext`/`HookEvent`. `transcript_path` (every event) and
 `stop_hook_active` (Stop) ARE parsed since W0.7-carryover landed, for W3.1.

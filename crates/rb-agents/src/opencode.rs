@@ -85,6 +85,7 @@ impl AgentCli for OpenCodeCli {
                 source: first_str(raw, &["source"]),
             },
             Some("tool.execute.after") => HookEvent::PostToolUse {
+                tool_call_id: crate::event::call_id(raw, "callID"),
                 tool_name: opencode_tool_name(raw),
                 tool_input: first_value(raw, &["args", "tool_input"]),
                 tool_response: first_value(raw, &["output", "tool_response"]),
@@ -178,6 +179,7 @@ mod tests {
         let ctx = OpenCodeCli.parse_input(&raw);
         match ctx.event {
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name,
                 tool_input,
                 tool_response,

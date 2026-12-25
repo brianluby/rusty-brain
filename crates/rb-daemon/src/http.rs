@@ -35,7 +35,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rb_engine::{Enricher, MemoryEngine};
+use rb_engine::Enricher;
 use rb_proto::{Request, Response, MAX_FRAME_BYTES};
 use rb_types::{Error, Namespace, Result};
 use tokio::net::TcpListener;
@@ -43,7 +43,9 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::server::{dispatch, validate_namespace, PeerIdentity, RecallChannelCounters};
+use crate::server::{
+    configured_engine, dispatch, validate_namespace, PeerIdentity, RecallChannelCounters,
+};
 use crate::{JobsConfig, SharedEmbedder, StoreHandle};
 
 /// Default deadline for reading a request's headers (also bounds keep-alive
@@ -392,14 +394,14 @@ async fn process_request(req: hyper::Request<Incoming>, state: Arc<HttpState>) -
         channel: Some(rb_types::WriteChannel::Http),
     };
     let engine = {
-        let base = MemoryEngine::new(
+        let base = configured_engine(
             state.store.clone(),
             state.embedder.clone(),
             namespace.clone(),
-        )
-        .with_fusion_mode(state.fusion_mode)
-        .with_abstain_threshold(state.abstain_threshold)
-        .with_write_gate(state.write_gate.clone());
+            state.fusion_mode,
+            state.abstain_threshold,
+            state.write_gate.clone(),
+        );
         match state.enricher.clone() {
             Some(e) => base.with_enricher(e),
             None => base,
