@@ -11,6 +11,22 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/abstention.rs"]
+mod abstention;
+
+#[tokio::test]
+async fn abstain_threshold_foreground_serve() {
+    abstention::run_cases(
+        |command, socket| {
+            let guard = Reap(command.stdout(Stdio::null()).spawn().unwrap());
+            assert!(wait_for_socket(socket, Duration::from_secs(10)));
+            guard
+        },
+        true,
+    )
+    .await;
+}
+
 /// Owns the spawned daemon process and reaps it on drop (kill + wait), even if a
 /// later assertion panics and unwinds the test.
 struct Reap(Child);
@@ -650,9 +666,80 @@ fn export_then_restore_round_trips_and_redacts() {
     let backup_path = backup_report["path"].as_str().expect("backup path in JSON");
     assert!(Path::new(backup_path).exists(), "backup file exists");
     let backup_content = std::fs::read_to_string(backup_path).unwrap();
+    let live = cli(&exe, &socket, &db, dir.path(), "export-e2e")
+        .args(["restore", "--recovery", backup_path])
+        .output()
+        .unwrap();
+    assert!(
+        !live.status.success(),
+        "a live daemon must exclude recovery"
+    );
+    let other = dir.path().join("other.db");
+    drop(rb_store::SqliteStore::open_with_model(&other, 512, "deterministic").unwrap());
+    for args in [
+        vec!["backup"],
+        vec!["backup", "--list"],
+        vec!["export"],
+        vec!["restore", "--recovery", backup_path],
+    ] {
+        let mismatch = cli(&exe, &socket, &other, dir.path(), "export-e2e")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!mismatch.status.success());
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("database differ"));
+    }
     assert!(
         !backup_content.contains(secret),
         "backup file must not contain the secret"
+    );
+    // The daemon still owns the open database, but its pathname is gone.
+    std::fs::rename(&db, dir.path().join("lost.db")).unwrap();
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    let list = cli(&exe, &socket, &db, dir.path(), "export-e2e")
+        .args(["--json", "backup", "--list"])
+        .output()
+        .unwrap();
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed["backups"][0]["path"], backup_path);
+    assert!(!db.exists());
+}
+
+#[test]
+fn backup_rejects_same_site_copy_replacing_the_running_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/rb.sock");
+    let db = dir.path().join("rb.db");
+    let copy = dir.path().join("copy.db");
+    drop(rb_store::SqliteStore::open_with_model(&db, 512, "deterministic").unwrap());
+    std::fs::copy(&db, &copy).unwrap();
+    let exe = cargo_bin("rusty-brain");
+    let _reap = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let command = || cli(&exe, &socket, &db, dir.path(), "live");
+    let first = command().args(["--json", "backup"]).output().unwrap();
+    assert!(first.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let prior = Path::new(report["path"].as_str().unwrap());
+    std::fs::rename(copy, &db).unwrap();
+    for args in [
+        &["backup", "--retention", "1"][..],
+        &["export", "--format", "json"],
+    ] {
+        let failed = command().args(args).output().unwrap();
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("database differ"));
+    }
+    assert!(prior.is_file());
+    assert_eq!(
+        std::fs::read_dir(prior.parent().unwrap()).unwrap().count(),
+        1
     );
 }
 
@@ -863,7 +950,7 @@ fn review_flow_lists_gates_and_applies_through_the_binary() {
     let dup_a = remember_json("standup notes are kept in the team channel");
     let dup_b = remember_json("standup notes are kept in the team channel");
     let con_a = remember_json("releases are cut from main every Monday");
-    let con_b = remember_json("releases are cut from release branches only");
+    let con_b = remember_json("releases are cut from main every Monday");
     let link = cli(&exe, &socket, &db, dir.path(), ns)
         .args(["link", &con_a, &con_b, "--type", "contradicts"])
         .output()
@@ -897,6 +984,29 @@ fn review_flow_lists_gates_and_applies_through_the_binary() {
         String::from_utf8_lossy(&listing.stderr).contains("dry-run only"),
         "the safety posture is announced"
     );
+
+    let json = |args: &[&str]| -> serde_json::Value {
+        let result = cli(&exe, &socket, &db, dir.path(), ns)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let preview = json(&["review", "--json", "--policy", "auto-merge-dups"]);
+    assert_eq!(preview["totals"]["near_duplicates"], 1, "{preview}");
+    let planned = &preview["items"][1]["members"];
+    for id in [&dup_a, &dup_b] {
+        assert!(planned
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == id.as_str()));
+    }
 
     // Piped --apply without --yes refuses loudly (never ride a pipeline by
     // accident) and writes nothing.
@@ -957,6 +1067,27 @@ fn review_flow_lists_gates_and_applies_through_the_binary() {
         String::from_utf8_lossy(&listing.stdout).contains(&dup_b)
     };
     assert!(!dup_b_in_queue, "the merged pair does not resurface");
+    let hits = json(&[
+        "recall",
+        "releases are cut from main every Monday",
+        "--json",
+    ]);
+    for id in [&con_a, &con_b] {
+        let hit = hits
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["memory"]["id"] == id.as_str())
+            .expect("disputed original is still recalled");
+        assert_eq!(hit["memory"]["contested"], true);
+        assert_eq!(
+            json(&["history", id, "--json"])["chain"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -1179,6 +1310,82 @@ fn authored_procedures_preserve_outcomes_and_sources_through_recall_and_detail()
 }
 
 #[test]
+fn portable_restore_refuses_invalid_batches_before_writing() {
+    use rb_types::{MemoryNote, MemoryType, Namespace};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let _daemon = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let command = || cli(&exe, &socket, &db, dir.path(), "target");
+    let note = || {
+        MemoryNote::new(
+            Namespace::Project("source".into()),
+            "portable payload".into(),
+            MemoryType::Insight,
+            5,
+        )
+    };
+    let valid = serde_json::json!({"version":1, "exported_at": chrono::Utc::now(),
+        "namespace":"project:source", "count":2, "memories":[note(), note()]});
+    let input = dir.path().join("input.json");
+    for (pointer, value) in [
+        ("/version", 2.into()),
+        ("/count", 1.into()),
+        ("/namespace", "project:forged".into()),
+        ("/memories/1/confidence", 0.5.into()),
+        ("/memories/1/origin_source", "http".into()),
+        ("/memories/1/trust_class", "inferred_activity".into()),
+        ("/memories/1/contested", true.into()),
+    ] {
+        let mut bad = valid.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        std::fs::write(&input, bad.to_string()).unwrap();
+        let result = command().arg("restore").arg(&input).output().unwrap();
+        assert!(!result.status.success(), "{pointer}");
+    }
+    let mut mixed = valid.clone();
+    mixed["pending_review_ids"] = serde_json::json!([valid["memories"][1]["id"]]);
+    std::fs::write(&input, mixed.to_string()).unwrap();
+    let result = command().arg("restore").arg(&input).output().unwrap();
+    assert!(!result.status.success());
+    mixed["pending_review_ids"] = serde_json::json!([]);
+    mixed["manifest"] = serde_json::json!({"version": 2});
+    std::fs::write(&input, mixed.to_string()).unwrap();
+    let result = command().arg("restore").arg(&input).output().unwrap();
+    assert!(!result.status.success());
+    std::fs::File::create(&input)
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    let result = command().arg("restore").arg(&input).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("256 MiB"));
+    let mut invalid = valid.to_string().into_bytes();
+    let at = invalid.windows(7).position(|w| w == b"payload").unwrap();
+    invalid[at] = 0xff;
+    std::fs::write(&input, invalid).unwrap();
+    for stdin in [false, true] {
+        let mut cmd = command();
+        cmd.arg("restore");
+        if stdin {
+            cmd.arg("-").stdin(std::fs::File::open(&input).unwrap());
+        } else {
+            cmd.arg(&input);
+        }
+        assert!(!cmd.output().unwrap().status.success());
+    }
+    let result = command()
+        .args(["export", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let exported: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(exported["count"], 0);
+}
+
+#[test]
 fn provenance_export_restore_preserves_classification_and_deduplicates_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime").join("rb.sock");
@@ -1216,6 +1423,8 @@ fn provenance_export_restore_preserves_classification_and_deduplicates_after_res
         memory["content"] = content.into();
         memory["summary"] = content.into();
         memory["origin_channel"] = serde_json::Value::Null;
+        memory["human_curated"] = (content == "zebra classified history").into();
+        memory["trust_class"] = "measured_ci".into();
         memory["origin_source"] = source.map_or(serde_json::Value::Null, Into::into);
         if let Some(classification) = classification {
             memory["legacy_unknown"] = classification.into();
@@ -1257,6 +1466,11 @@ fn provenance_export_restore_preserves_classification_and_deduplicates_after_res
             "zebra classified history" | "zebra old missing classification"
         );
         assert_eq!(memory["legacy_unknown"], historical);
+        assert_eq!(memory["trust_class"], "agent_attested");
+        assert_eq!(
+            memory["human_curated"],
+            memory["content"] == "zebra classified history"
+        );
         if historical {
             let detail = cli(&exe, &socket, &db, dir.path(), "provenance-restored")
                 .args(["get", memory["id"].as_str().unwrap()])
@@ -1921,6 +2135,207 @@ fn anchor_drift_shows_in_review_by_default_and_keep_reaffirms() {
     assert_eq!(drift_items(&json(&["review", "--json"])).len(), 1);
 }
 
+#[test]
+fn retry_cleanup_after_restart_does_not_take_another_batch() {
+    let start = Instant::now();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let daemon = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let run = |args: &[&str]| {
+        cli(&exe, &socket, &db, dir.path(), "cleanup")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let token = "private-purge-canary-6e1f";
+    let victim_args = [
+        "remember",
+        token,
+        "--importance",
+        "2",
+        "--request-id",
+        "purged-request",
+        "--json",
+    ];
+    let victim = json(&victim_args)["id"].as_str().unwrap().to_owned();
+    let next = json(&[
+        "remember",
+        "pending next batch",
+        "--importance",
+        "2",
+        "--json",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dependent = json(&[
+        "remember",
+        "independent summary",
+        "--type",
+        "architecture_decision",
+        "--json",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    json(&[
+        "link",
+        &dependent,
+        &victim,
+        "--type",
+        "derived_from",
+        "--json",
+    ]);
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader
+        .execute(
+            "UPDATE memories SET created_at=1 WHERE memory_id=?1",
+            [&victim],
+        )
+        .unwrap();
+    reader
+        .execute(
+            "UPDATE memories SET created_at=2 WHERE memory_id=?1",
+            [&next],
+        )
+        .unwrap();
+    let config = dir.path().join("rusty-brain/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let hard = ["forget", "--hard", "--yes", "--json"];
+    assert!(!run(&hard).status.success());
+    std::fs::write(
+        &config,
+        "[retention]\nenabled=false\nmax_age_days=30\nbatch_limit=1\n",
+    )
+    .unwrap();
+    assert!(!run(&hard).status.success());
+    std::fs::write(
+        &config,
+        "[retention]\nenabled=true\nmax_age_days=30\nbatch_limit=1\n",
+    )
+    .unwrap();
+    assert!(!run(&["forget", "--hard", "--json"]).status.success());
+    let read = |id: &str| {
+        reader.query_row(
+            "SELECT content FROM memories WHERE memory_id=?1",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    let wal = db.with_extension("db-wal");
+    let canary = |path: &Path| {
+        std::fs::read(path)
+            .is_ok_and(|bytes| bytes.windows(token.len()).any(|w| w == token.as_bytes()))
+    };
+    assert!(canary(&db) || canary(&wal));
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(read(&victim).unwrap(), token);
+    let out = run(&hard);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("--retry-cleanup"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(token) && !String::from_utf8_lossy(&out.stdout).contains(token));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["purged"], 1);
+    assert_eq!(result["remaining"], 1);
+    assert_eq!(result["wal_checkpoint"]["busy"], true);
+    assert_eq!(result["plaintext_may_remain_in_wal"], true);
+    assert_eq!(read(&victim).unwrap(), token);
+    let control = dir.path().join("independent-copy");
+    std::fs::write(&control, token).unwrap();
+    eprintln!(
+        "purge exit={:?} id={victim} result={result} canary main={} wal={}",
+        out.status.code(),
+        canary(&db),
+        canary(&wal)
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(matches!(
+        read(&victim),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    let state = || {
+        reader.query_row("SELECT MAX(seq), COUNT(*), MAX(CASE WHEN op='retention_sweep' THEN at END), (SELECT COUNT(*) FROM remember_requests), (SELECT COUNT(*) FROM purged_dependencies), (SELECT COALESCE(SUM(reviewed_seq),0) FROM review_state), (SELECT SUM(access_count) FROM memories) FROM memory_oplog", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).unwrap()
+    };
+    let before = state();
+    assert_eq!((before.3, before.4), (1, 1));
+    drop(daemon);
+    std::fs::remove_file(config).unwrap();
+    let _restarted = spawn_daemon(&exe, &socket, &db, dir.path());
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    for _ in 0..2 {
+        let retry = json(&["forget", "--retry-cleanup", "--json"]);
+        assert_eq!(retry["plaintext_may_remain_in_wal"], false);
+        assert_eq!(retry["wal_checkpoint"]["log_frames"], 0);
+        assert!(retry.get("purged").is_none());
+        assert_eq!(state(), before);
+        assert_eq!(read(&next).unwrap(), "pending next batch");
+        assert!(!wal.exists() || std::fs::metadata(&wal).unwrap().len() == 0);
+        assert!(canary(&control));
+        eprintln!("retry exit=0 result={retry} next={next} oplog={before:?} canary main={} wal={} elapsed={:?}",canary(&db),canary(&wal),start.elapsed());
+    }
+    let replay = json(&victim_args);
+    assert_eq!(replay["id"], victim);
+    assert_eq!(replay["replay"], true);
+    assert!(matches!(
+        read(&victim),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    let plan = json(&["review", "--json"]);
+    assert!(plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["members"][0]["id"] == dependent
+            && item["dependencies"][0]["purged"] == true));
+    let (scope, seq): (String, i64) = reader
+        .query_row(
+            "SELECT namespace,seq FROM memory_oplog WHERE op='purge' AND memory_id=?1",
+            [&victim],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let ns = rb_types::Namespace::parse_db_string(&scope).unwrap();
+    let mut bytes = Vec::new();
+    rb_store::SnapshotReader::open(&db)
+        .unwrap()
+        .write_recovery(&ns, &mut bytes)
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(token));
+    let restored = dir.path().join("restored.db");
+    let staged =
+        rb_store::RecoverySnapshot::read(bytes.as_slice(), &ns, &dir.path().join("stage.db"))
+            .unwrap();
+    assert_eq!(staged.install(&restored, &ns, false).unwrap(), (2, 0));
+    assert_eq!(staged.install(&restored, &ns, false).unwrap(), (0, 2));
+    let recovered = rusqlite::Connection::open(&restored).unwrap();
+    let restored_seq: i64 = recovered
+        .query_row(
+            "SELECT p.purge_seq FROM purged_dependencies p
+             JOIN memory_oplog o ON o.seq=p.purge_seq AND o.op='purge'
+             WHERE p.dependent_id=?1 AND p.source_id=?2
+               AND NOT EXISTS (SELECT 1 FROM memories WHERE memory_id=?2)",
+            [&dependent, &victim],
+            |row| row.get(0),
+        )
+        .unwrap();
+    eprintln!("warning retained for {dependent}, source absent, purge seq={seq}, restored seq={restored_seq}, elapsed={:?}", start.elapsed());
+}
+
 /// openspec `dependency-review` task 4.7: the documented commands run as
 /// written. Link a summary to a decision with `derived_from`, retire the
 /// decision, and the summary shows up for review and is marked in recall.
@@ -2009,6 +2424,28 @@ fn dependency_review_runs_through_the_documented_commands() {
         .find(|hit| hit["memory"]["id"] == summary.as_str())
         .unwrap();
     assert_eq!(hit["dependency_review"], true);
+
+    let config = dir.path().join("rusty-brain/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "[retention]\nenabled=true\nmax_age_days=30\n").unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE memories SET created_at=1,importance=2,base_importance=2 WHERE memory_id=?1",
+        [&decision],
+    )
+    .unwrap();
+    assert_eq!(json(&["forget", "--hard", "--yes", "--json"])["purged"], 1);
+    assert!(text(&["review"]).contains(&format!("depends on {decision} (purged")));
+    let plan = json(&["review", "--json"]);
+    let item = plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["reason"] == "dependency_changed")
+        .unwrap();
+    assert_eq!(item["dependencies"][0]["purged"], true);
+    assert_eq!(item["dependencies"][0]["summary"], "");
+    assert_eq!(item["members"][0]["id"], summary);
 }
 
 #[test]

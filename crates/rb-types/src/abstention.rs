@@ -58,33 +58,17 @@ impl std::fmt::Display for AbstainReason {
     }
 }
 
-/// Read-time corpus snapshot fingerprint (Vikunja #62): what corpus produced
-/// this recall outcome, derived cheaply and read-only from the store — one
-/// aggregate query, no schema change, no migration.
-///
-/// A preregistered eval or scorecard run records the fingerprint so its
-/// results are pinned to an exact corpus state: any insert, update, or delete
-/// in the namespace changes at least one component.
-///
-/// Components (row aggregates namespace-scoped; generation also sees global admin writes):
-/// - `memories` — row count (all states: active + archived),
-/// - `generation` — MAX(memory_oplog.seq) for this namespace OR the empty
-///   global-admin namespace. Scrub can change qualifications without changing
-///   authored timestamps, so its global oplog row invalidates every snapshot.
-///   Ordinary writes to other namespaces remain isolated.
-/// - `last_write_epoch_s` — `MAX(updated_at)`: unix seconds of the newest
-///   row-timestamped write.
-///
-/// Not a content hash by design: hashing every row would cost a full corpus
-/// scan on every recall. The triple pins the corpus state for the realistic
-/// adversary of a pinned eval run — concurrent writes — not bit-level
-/// tampering.
+/// Compare for equality only within one store lineage, namespace, operation
+/// and known audit scheme. This is not a replay cursor or a content digest.
+/// A validated ranked read covers persisted inputs, not provider output,
+/// repository state, clock, or future changes. Older producers could attach
+/// the same shape after reading, without validating the interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CorpusSnapshot {
     /// Rows in the namespace, active and archived.
     pub memories: u64,
-    /// MAX(oplog seq) for this namespace plus global admin mutations, including
-    /// qualification/ranking changes that deliberately leave `updated_at` unchanged.
+    /// Ranked recall: store-wide retrieval revision (shared keyword corpus).
+    /// Stable context: maximum namespace or global-admin oplog sequence.
     pub generation: u64,
     /// `MAX(updated_at)` in unix seconds; `0` for an empty namespace.
     pub last_write_epoch_s: i64,
@@ -92,8 +76,6 @@ pub struct CorpusSnapshot {
 
 impl CorpusSnapshot {
     /// The wire/render form: `"memories:generation:last_write_epoch_s"`.
-    /// Two runs over the same corpus state produce the same string; any write
-    /// visible to the snapshot query changes it.
     #[must_use]
     pub fn fingerprint(&self) -> String {
         format!(

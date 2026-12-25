@@ -242,8 +242,10 @@ fn request_id_supersede_inherits_and_rolls_back_on_mid_handoff_failure() {
 fn automatic_duplicates_keep_the_sole_holder_in_either_direction() {
     for reverse in [false, true] {
         let s = SqliteStore::open_in_memory(2).unwrap();
-        let holder = note(Some("runtime"));
-        let other = note(None);
+        let mut holder = note(Some("runtime"));
+        let mut other = note(None);
+        holder.origin_source = Some("hook".into());
+        other.origin_source = Some("hook".into());
         for n in [&holder, &other] {
             s.insert_memory(n, Some(&[1.0, 0.0])).unwrap();
         }
@@ -257,7 +259,7 @@ fn automatic_duplicates_keep_the_sole_holder_in_either_direction() {
             (&other, &holder)
         };
         assert_eq!(
-            s.equivalent_duplicates(&a.namespace, &a.id, 0.9, 5)
+            s.equivalent_duplicates(&a.namespace, &a.id, 0.9, 5, DuplicateIntent::Consolidation)
                 .unwrap()[0]
                 .0,
             b.id
@@ -278,13 +280,20 @@ fn automatic_duplicates_keep_the_sole_holder_in_either_direction() {
 fn automatic_duplicates_skip_two_keys_or_a_competing_curated_survivor() {
     for curated in [false, true] {
         let s = SqliteStore::open_in_memory(2).unwrap();
-        let a = note(Some("runtime"));
-        let b = note(None);
+        let mut a = note(Some("runtime"));
+        let mut b = note(None);
+        a.origin_source = Some("hook".into());
+        b.origin_source = Some("hook".into());
         let ns = &a.namespace;
         for n in [&a, &b] {
             s.insert_memory(n, Some(&[1.0, 0.0])).unwrap();
         }
-        assert_eq!(s.equivalent_duplicates(ns, &a.id, 0.9, 5).unwrap().len(), 1);
+        assert_eq!(
+            s.equivalent_duplicates(ns, &a.id, 0.9, 5, DuplicateIntent::Consolidation)
+                .unwrap()
+                .len(),
+            1
+        );
         let edit = if curated {
             MemoryUpdates {
                 human_curated: Some(true),
@@ -296,7 +305,10 @@ fn automatic_duplicates_skip_two_keys_or_a_competing_curated_survivor() {
         s.update_memory(&b.id, &edit).unwrap();
         let before = s.last_oplog_seq().unwrap();
         for (old, new) in [(&a.id, &b.id), (&b.id, &a.id)] {
-            assert!(s.equivalent_duplicates(ns, old, 0.9, 5).unwrap().is_empty());
+            assert!(s
+                .equivalent_duplicates(ns, old, 0.9, 5, DuplicateIntent::Consolidation)
+                .unwrap()
+                .is_empty());
             assert!(s.supersede_duplicate(ns, old, new).unwrap().is_none());
         }
         assert_eq!(s.last_oplog_seq().unwrap(), before);
@@ -316,7 +328,7 @@ fn planned_duplicate_rechecks_loser_key_without_reversing_the_plan() {
         s.insert_memory(n, Some(&[1.0, 0.0])).unwrap();
     }
     assert_eq!(
-        s.equivalent_duplicates(ns, &survivor.id, 0.9, 5)
+        s.equivalent_duplicates(ns, &survivor.id, 0.9, 5, DuplicateIntent::Consolidation)
             .unwrap()
             .len(),
         2
@@ -325,14 +337,14 @@ fn planned_duplicate_rechecks_loser_key_without_reversing_the_plan() {
         .unwrap();
     let before = s.last_oplog_seq().unwrap();
     assert!(matches!(
-        s.supersede_duplicate_planned(ns, &loser.id, &survivor.id),
+        s.supersede_duplicate_planned(ns, &loser.id, &survivor.id, 0.9),
         Err(Error::StalePlan(_))
     ));
     assert_eq!(s.last_oplog_seq().unwrap(), before);
     assert!(stored(&s, &loser).archived_at.is_none());
     assert!(stored(&s, &survivor).archived_at.is_none());
     let receipt = s
-        .supersede_duplicate_planned(ns, &sibling.id, &survivor.id)
+        .supersede_duplicate_planned(ns, &sibling.id, &survivor.id, 0.9)
         .unwrap()
         .unwrap();
     assert_eq!(receipt.survivor, survivor.id);
@@ -408,8 +420,8 @@ fn review_excludes_keyed_pairs_and_distinguishes_invalid_from_stale_merges() {
     let merge = |explicit| {
         s.review_merge(
             ns,
-            &other.id,
-            &old.id,
+            &stored(&s, &other),
+            &stored(&s, &old),
             0.9,
             &combined,
             None,

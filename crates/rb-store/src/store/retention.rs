@@ -1,11 +1,8 @@
 //! Retention/forget sweep (retention PRD): candidate planning and the
 //! bounded, guarded sweep over the archive/purge primitives.
 //!
-//! One candidate query is the single source of truth: the dry-run plan
-//! renders it (read-only) and `retention_sweep` re-runs the SAME function on
-//! the single-writer connection immediately before mutating, so the preview
-//! and the mutation cannot drift structurally (no TOCTOU window exists on the
-//! writer thread — nothing interleaves between planning and mutating).
+//! Preview, selection and per-item rechecks share one predicate. Other
+//! connections can interleave between commits; recheck under BEGIN IMMEDIATE.
 //!
 //! Eligibility guards, all absolute (PRD RET-1/RET-3):
 //! - age: `created_at` older than the mode's horizon (apply: the earlier of
@@ -32,8 +29,8 @@ use rb_types::{
 /// Store-internal (not a wire shape): the wire carries [`ForgetOutcome`].
 #[derive(Debug, Clone, Default)]
 pub struct RetentionSweepEffects {
-    pub archived_ids: Vec<MemoryId>,
-    pub purged_ids: Vec<MemoryId>,
+    /// Each committed disappearance with its own oplog position.
+    pub committed: Vec<(MemoryId, u64)>,
 }
 
 /// A built WHERE fragment: the SQL text plus its positional params.
@@ -107,25 +104,23 @@ fn retention_where(
 
     // Protected tags: any match exempts the memory entirely.
     if !policy.protected_tags.is_empty() {
-        let start = params.len() + 1;
-        let placeholders: Vec<String> = (0..policy.protected_tags.len())
-            .map(|i| format!("?{}", start + i))
-            .collect();
-        // An ABSOLUTE guard must not be defeated by user-typed variance
-        // (stored tags are raw input — no write-side normalization exists),
-        // so BOTH sides compare trimmed + case-folded (PR #60 review). The
-        // fold is ASCII on purpose: SQLite's bare `lower()` folds ASCII only,
-        // and Rust's `to_ascii_lowercase` mirrors it exactly — a Unicode fold
-        // on one side would re-open the mismatch for non-ASCII tags, which
-        // instead compare case-sensitively (trimmed) on both sides.
+        // SQLite's default trim only strips spaces. Use Unicode White_Space
+        // (Rust str::trim) and the same ASCII fold on both raw inputs.
+        const WHITESPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+        params.push(Box::new(WHITESPACE));
+        let ws = params.len();
         sql.push_str(&format!(
             " AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) \
-             WHERE lower(trim(json_each.value)) IN ({}))",
-            placeholders.join(", ")
+             WHERE lower(trim(json_each.value, ?{ws})) IN ("
         ));
-        for tag in &policy.protected_tags {
-            params.push(Box::new(tag.trim().to_ascii_lowercase()));
+        for (index, tag) in policy.protected_tags.iter().enumerate() {
+            if index != 0 {
+                sql.push_str(", ");
+            }
+            params.push(Box::new(tag.clone()));
+            sql.push_str(&format!("lower(trim(?{}, ?{ws}))", params.len()));
         }
+        sql.push_str("))");
     }
 
     // Contested exclusion — the `list_filtered` predicate verbatim (an active
@@ -176,7 +171,18 @@ impl SqliteStore {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<ForgetPlan> {
         policy.validate()?;
-        let Some((where_sql, params)) = retention_where(ns, policy, mode, now)? else {
+        let clause = retention_where(ns, policy, mode, now)?;
+        self.retention_plan(policy, mode, now, clause.as_ref())
+    }
+
+    fn retention_plan(
+        &self,
+        policy: &RetentionPolicy,
+        mode: ForgetMode,
+        now: chrono::DateTime<chrono::Utc>,
+        clause: Option<&WhereClause>,
+    ) -> Result<ForgetPlan> {
+        let Some((where_sql, params)) = clause else {
             return Ok(ForgetPlan {
                 mode,
                 ..ForgetPlan::default()
@@ -247,9 +253,8 @@ impl SqliteStore {
     /// re-runnable. Refuses a disabled policy outright (off-by-default is
     /// enforced here as the last line of defense; the daemon refuses earlier).
     /// Appends one bulk `retention_sweep` oplog row (namespace-stamped, empty
-    /// memory-id sentinel so replay skips it) and, after any purge,
-    /// checkpoint-truncates the WAL so purged content does not survive at
-    /// rest in the sidecar (the scrub precedent).
+    /// memory-id sentinel so replay skips it). Every hard pass then attempts
+    /// one checked WAL truncation, independently of logical success.
     pub fn retention_sweep(
         &self,
         ns: &Namespace,
@@ -257,83 +262,104 @@ impl SqliteStore {
         mode: ForgetMode,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(ForgetOutcome, RetentionSweepEffects)> {
+        self.retention_sweep_with(ns, policy, mode, now, || {})
+    }
+
+    fn retention_sweep_with(
+        &self,
+        ns: &Namespace,
+        policy: &RetentionPolicy,
+        mode: ForgetMode,
+        now: chrono::DateTime<chrono::Utc>,
+        after_selection: impl FnOnce(),
+    ) -> Result<(ForgetOutcome, RetentionSweepEffects)> {
         policy.validate()?;
         if !policy.enabled {
             return Err(Error::InvalidArgument(
-                "retention is not enabled (retention.enabled = false): refusing to \
-                 mutate; use a dry-run to preview, or enable it in [retention]"
-                    .to_string(),
+                "retention is not enabled (retention.enabled = false): refusing to mutate; use a dry-run to preview, or enable it in [retention]".into(),
             ));
         }
-        let plan = self.retention_candidates(ns, policy, mode, now)?;
-        // Hard mode zeroes freed bytes as pages are released: a plain DELETE
-        // leaves the old row content readable in free-page slack (the W5b.3
-        // gap the scrub TODO documents), which the raw-bytes drill test
-        // catches. Scoped to the purge loop and always reset — the daemon's
-        // writer connection is long-lived.
-        if mode == ForgetMode::Hard {
-            self.conn
-                .execute_batch("PRAGMA secure_delete = ON;")
-                .map_err(storage_err)?;
-        }
-        // PR #60 review (HIGH): from here on, every completed per-item
-        // transaction is DURABLE, so a later failure must never discard the
-        // partial effects — it is captured into `ForgetOutcome::failure`
-        // instead of an early `Err` return, the bulk oplog row covers what
-        // actually happened, and events for completed items still fire.
+        let clause = retention_where(ns, policy, mode, now)?;
+        let plan = self.retention_plan(policy, mode, now, clause.as_ref())?;
+        after_selection();
+        let hard = mode == ForgetMode::Hard;
+        let mut failure = None;
         let mut effects = RetentionSweepEffects::default();
-        let mut failure: Option<String> = None;
         let mut skipped = 0_u64;
-        for cand in &plan.candidates {
-            let details = serde_json::json!({
-                "cause": "retention",
-                "mode": mode.as_str(),
-                "rule": cand.rule,
-            })
-            .to_string();
-            let step = match mode {
-                ForgetMode::Apply => archive_with_details(
-                    &self.conn,
-                    &self.site_id,
-                    &cand.id,
-                    &details,
-                    true,
-                    Some(ns),
-                )
-                .map(|changed| {
-                    if changed {
-                        effects.archived_ids.push(cand.id.clone());
-                    } else {
-                        skipped += 1;
+        // Never return early after changing the connection or committing an item.
+        let mut previous = None;
+        if hard {
+            match self
+                .conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))
+            {
+                Ok(value @ 0..=2) => {
+                    previous = Some(value);
+                    if !self.set_secure_delete(1) {
+                        failure = Some("cannot enable secure_delete; no items purged".into());
                     }
-                }),
-                ForgetMode::Hard => {
-                    self.purge_memory_for_retention(&cand.id, &details)
-                        .map(|changed| {
-                            if changed {
-                                effects.purged_ids.push(cand.id.clone());
-                            } else {
-                                skipped += 1;
-                            }
-                        })
                 }
-            };
-            if let Err(e) = step {
-                // The failed item's own tx rolled back; earlier items are
-                // committed. Stop (re-runnable), report the partial pass.
-                failure = Some(format!("{} of {} failed: {e}", mode.as_str(), cand.id));
-                break;
+                _ => failure = Some("cannot read secure_delete; no items purged".into()),
             }
         }
-        if mode == ForgetMode::Hard {
-            // Always restore the default, even when the loop failed midway —
-            // and never let a failed reset erase a successful batch.
-            if let Err(e) = self.conn.execute_batch("PRAGMA secure_delete = OFF;") {
-                append_failure(&mut failure, format!("resetting secure_delete: {e}"));
+        if let Some((predicate, params)) = clause.filter(|_| failure.is_none()) {
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM memories m WHERE {predicate} AND m.memory_id = ?)"
+            );
+            for cand in plan.candidates {
+                let id = cand.id.to_string();
+                let result = immediate_tx(&self.conn, || {
+                    let args = params
+                        .iter()
+                        .map(|p| p.as_ref())
+                        .chain(std::iter::once(&id as &dyn rusqlite::ToSql));
+                    let eligible: bool = self
+                        .conn
+                        .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
+                        .map_err(storage_err)?;
+                    if !eligible {
+                        return Ok(None);
+                    }
+                    let details = serde_json::json!({
+                        "cause": "retention", "mode": mode.as_str(), "rule": cand.rule,
+                    })
+                    .to_string();
+                    if hard {
+                        self.purge_memory_for_retention(ns, &cand.id, &details, now.timestamp())
+                            .map(Some)
+                    } else if archive_in_tx(
+                        &self.conn,
+                        &self.site_id,
+                        &cand.id,
+                        &details,
+                        true,
+                        Some(ns),
+                    )? {
+                        self.retirement_position(&cand.id).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                });
+                match result {
+                    Ok(Some(seq)) => effects.committed.push((cand.id, seq)),
+                    Ok(None) => skipped += 1,
+                    Err(error) => {
+                        // Hard errors must not echo deleted content from a trigger.
+                        failure = Some(if hard {
+                            format!("hard purge of {} failed: storage error", cand.id)
+                        } else {
+                            format!("apply of {} failed: {error}", cand.id)
+                        });
+                        break;
+                    }
+                }
             }
         }
-        let archived = effects.archived_ids.len() as u64;
-        let purged = effects.purged_ids.len() as u64;
+        if previous.is_some_and(|value| !self.set_secure_delete(value)) {
+            append_failure(&mut failure, "resetting secure_delete failed".into());
+        }
+        let count = effects.committed.len() as u64;
+        let (archived, purged) = if hard { (0, count) } else { (count, 0) };
         // The bulk row records the RUN unconditionally (PR #60 review): a
         // zero-change pass still advances last_forget_at, and a partial pass
         // records exactly what committed (plus the failure, for history).
@@ -346,41 +372,64 @@ impl SqliteStore {
             "failure": failure,
         })
         .to_string();
-        if let Err(e) = self
-            .conn
-            .execute(
+        if !matches!(
+            self.conn.execute(
                 "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
-                 VALUES (?1, 'retention_sweep', '', ?2, ?3, ?4)",
+             VALUES (?1, 'retention_sweep', '', ?2, ?3, ?4)",
                 rusqlite::params![self.site_id, ns.as_db_string(), now.timestamp(), details],
-            )
-            .map_err(storage_err)
-        {
-            append_failure(&mut failure, format!("recording the sweep run: {e}"));
+            ),
+            Ok(1)
+        ) {
+            append_failure(&mut failure, "recording the sweep run failed".into());
         }
-        if purged > 0 {
-            // Purged content must not survive at rest in the -wal sidecar
-            // (the scrub drill rule). Best-effort no-op on in-memory DBs; a
-            // checkpoint failure is reported without discarding the batch.
-            if let Err(e) = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-                append_failure(&mut failure, format!("checkpointing the WAL: {e}"));
+        let mut outcome = ForgetOutcome {
+            mode,
+            archived,
+            purged,
+            skipped,
+            total_eligible: plan.total_eligible,
+            // Guard refusals are counted separately; remaining covers
+            // eligible work left unprocessed by the pass.
+            remaining: plan
+                .total_eligible
+                .saturating_sub(archived + purged + skipped),
+            failure,
+            ..Default::default()
+        };
+        if hard {
+            match self.truncate_wal() {
+                Ok(row) => {
+                    outcome.wal_checkpoint = Some(row);
+                    if !row.complete(self.conn.path() == Some("")) {
+                        let status = if row.busy { "busy" } else { "unverified" };
+                        append_failure(&mut outcome.failure, format!("WAL cleanup {status}"));
+                    }
+                }
+                Err(err) => {
+                    outcome.wal_checkpoint_error = Some(err.to_string());
+                    append_failure(&mut outcome.failure, "WAL cleanup unverified".into());
+                }
             }
         }
-        Ok((
-            ForgetOutcome {
-                mode,
-                archived,
-                purged,
-                skipped,
-                total_eligible: plan.total_eligible,
-                // Guard refusals are counted separately; remaining covers
-                // eligible work left unprocessed by the pass.
-                remaining: plan
-                    .total_eligible
-                    .saturating_sub(archived + purged + skipped),
-                failure,
-            },
-            effects,
-        ))
+        Ok((outcome, effects))
+    }
+
+    fn set_secure_delete(&self, value: i64) -> bool {
+        let setting = match value {
+            0 => "OFF",
+            1 => "ON",
+            _ => "FAST",
+        };
+        self.conn
+            .query_row(&format!("PRAGMA secure_delete = {setting}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .is_ok_and(|v| v == value)
+    }
+
+    fn retirement_position(&self, id: &MemoryId) -> Result<u64> {
+        self.latest_oplog_seq_for(id)?
+            .ok_or_else(|| Error::Storage("missing retirement marker".into()))
     }
 
     /// Apply-mode eligible count under `policy` — the stats gauge (RET-4).
@@ -451,97 +500,89 @@ impl SqliteStore {
     /// references, the vec0 row, feedback rows, the memory's own oplog
     /// history, and the row itself (the `mem_ad` trigger cascades the FTS
     /// delete). Leaves exactly one namespace-stamped `purge` oplog marker so
-    /// history can explain the disappearance (RET-4). A missing id is an
-    /// `Ok(false)` no-op that logs nothing.
-    pub(crate) fn purge_memory_for_retention(&self, id: &MemoryId, details: &str) -> Result<bool> {
-        immediate_tx(&self.conn, || {
-            let row: Option<(String, i64)> = self
-                .conn
-                .query_row(
-                    "SELECT namespace, human_curated FROM memories WHERE memory_id = ?1",
-                    rusqlite::params![id.to_string()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(storage_err(other)),
-                })?;
-            let Some((ns, human_curated)) = row else {
-                return Ok(false);
-            };
-            if human_curated != 0 {
-                return Ok(false);
-            }
-            let id_str = id.to_string();
-            self.conn
-                .execute(
-                    "DELETE FROM memory_links WHERE source_id = ?1 OR target_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            // Rows archived-by-supersession point at their successor; a
-            // purged successor must not leave an FK-dangling pointer.
-            self.conn
-                .execute(
-                    "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "DELETE FROM memory_feedback WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "DELETE FROM memory_oplog WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            // Anchors and their observations reference the memory row, so
-            // they go first (the FK would otherwise refuse the purge of any
-            // anchored memory).
-            self.conn
-                .execute(
-                    "DELETE FROM anchor_observations WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "DELETE FROM memory_anchors WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "DELETE FROM memories WHERE memory_id = ?1",
-                    rusqlite::params![id_str],
-                )
-                .map_err(storage_err)?;
-            self.conn
-                .execute(
-                    "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
-                     VALUES (?1, 'purge', ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        self.site_id,
-                        id_str,
-                        ns,
-                        chrono::Utc::now().timestamp(),
-                        details
-                    ],
-                )
-                .map_err(storage_err)?;
-            Ok(true)
-        })
+    /// history can explain the disappearance (RET-4). Called only in the
+    /// immediate transaction after rechecking the whole policy.
+    fn purge_memory_for_retention(
+        &self,
+        ns: &Namespace,
+        id: &MemoryId,
+        details: &str,
+        at: i64,
+    ) -> Result<u64> {
+        let id_str = id.to_string();
+        self.conn
+            .execute("DELETE FROM memory_oplog WHERE memory_id = ?1", [&id_str])
+            .map_err(storage_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
+                 VALUES (?1, 'purge', ?2, ?3, ?4, ?5)",
+                rusqlite::params![self.site_id, id_str, ns.as_db_string(), at, details],
+            )
+            .map_err(storage_err)?;
+        let seq = self.retirement_position(id)?;
+        self.conn
+            .execute(
+                &format!(
+                    "INSERT INTO purged_dependencies (dependent_id, source_id, purge_seq, at)
+                    SELECT DISTINCT l.source_id, l.target_id, ?3, ?4
+                    FROM memory_links l JOIN memories m ON m.memory_id = l.source_id
+                    WHERE l.target_id = ?1 AND m.namespace = ?2 AND {}",
+                    super::review::DEPENDENCY_LINK_PREDICATE
+                ),
+                rusqlite::params![id_str, ns.as_db_string(), seq, at],
+            )
+            .map_err(storage_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM memory_links WHERE source_id = ?1 OR target_id = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        // Rows archived-by-supersession point at their successor; a
+        // purged successor must not leave an FK-dangling pointer.
+        self.conn
+            .execute(
+                "UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM memory_vectors WHERE memory_id = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM memory_feedback WHERE memory_id = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        // Anchors and their observations reference the memory row, so
+        // they go first (the FK would otherwise refuse the purge of any
+        // anchored memory).
+        self.conn
+            .execute(
+                "DELETE FROM anchor_observations WHERE memory_id = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        self.conn
+            .execute(
+                "DELETE FROM memory_anchors WHERE memory_id = ?1",
+                rusqlite::params![id_str],
+            )
+            .map_err(storage_err)?;
+        if self
+            .conn
+            .execute("DELETE FROM memories WHERE memory_id = ?1", [&id_str])
+            .map_err(storage_err)?
+            != 1
+        {
+            return Err(Error::Storage("purge did not remove one victim".into()));
+        }
+        Ok(seq)
     }
 }
 
@@ -620,6 +661,294 @@ mod retention_tests {
             .is_some()
     }
 
+    #[test]
+    fn retention_recheck_skips_new_protections_without_backfill() {
+        for mode in [ForgetMode::Apply, ForgetMode::Hard] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("race.db");
+            let store = SqliteStore::open(&path, 8).unwrap();
+            let other = SqliteStore::open(&path, 8).unwrap();
+            let ids: Vec<_> = (0..11)
+                .map(|i| insert_aged(&store, 90 - i, 2, |_| {}))
+                .collect();
+            let policy = RetentionPolicy {
+                batch_limit: 10,
+                protected_tags: vec!["safe".into()],
+                ..policy()
+            };
+            let now = chrono::Utc::now();
+            let (out, effects) = store
+                .retention_sweep_with(&ns(), &policy, mode, now, || {
+                    for (id, update) in ids.iter().zip([
+                        "namespace='global'",
+                        "human_curated=1",
+                        "created_at=4102444800",
+                        "base_importance=8",
+                        "importance=8",
+                        r#"tags='["\tSAFE\u3000"]'"#,
+                    ]) {
+                        other
+                            .conn
+                            .execute(
+                                &format!("UPDATE memories SET {update} WHERE memory_id=?1"),
+                                [id.to_string()],
+                            )
+                            .unwrap();
+                    }
+                    let young = insert_aged(&other, 1, 3, |_| {});
+                    contradict(&other, &ids[6], &young);
+                    other
+                        .conn
+                        .execute(
+                            "DELETE FROM memories WHERE memory_id=?1",
+                            [ids[7].to_string()],
+                        )
+                        .unwrap();
+                    other.archive_memory(&ids[8]).unwrap();
+                })
+                .unwrap();
+            assert_eq!(out.failure, None);
+            assert_eq!(out.remaining, 1);
+            if mode == ForgetMode::Apply {
+                assert_eq!(out.skipped, 9);
+                assert_eq!(
+                    effects
+                        .committed
+                        .iter()
+                        .map(|e| e.0.clone())
+                        .collect::<Vec<_>>(),
+                    ids[9..10]
+                );
+            } else {
+                assert_eq!(out.skipped, 8);
+                assert_eq!(
+                    effects
+                        .committed
+                        .iter()
+                        .map(|e| e.0.clone())
+                        .collect::<Vec<_>>(),
+                    ids[8..10]
+                );
+            }
+            for id in ids[..7].iter().chain(&ids[10..]) {
+                assert!(!is_archived(&store, id));
+            }
+        }
+    }
+
+    #[test]
+    fn hard_checkpoint_requires_conclusive_frame_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SqliteStore::open(&dir.path().join("nonwal.db"), 8).unwrap();
+        file.conn
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .unwrap();
+        let memory = SqliteStore::open_in_memory(8).unwrap();
+        for (store, verified) in [(&file, false), (&memory, true)] {
+            let (out, _) = store
+                .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
+                .unwrap();
+            let row = out.wal_checkpoint.unwrap();
+            assert_eq!((row.log_frames, row.checkpointed_frames), (-1, -1));
+            assert_eq!(out.failure.is_none(), verified);
+            assert!(!row.complete(false));
+        }
+        for (busy, log_frames, checkpointed_frames) in [
+            (true, 0, 0),
+            (true, 3, 3),
+            (false, 1, 1),
+            (false, -1, 0),
+            (false, 0, 1),
+        ] {
+            let row = rb_types::WalCheckpointOutcome {
+                busy,
+                log_frames,
+                checkpointed_frames,
+            };
+            assert!(!row.complete(true));
+        }
+    }
+
+    #[test]
+    fn hard_checkpoint_reports_pinned_plaintext_even_on_empty_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pinned.db");
+        let store = SqliteStore::open(&path, 8).unwrap();
+        store.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let token = "wal-canary-purge-78a41";
+        let id = insert_aged(&store, 60, 2, |m| m.content = token.into());
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let pinned = || {
+            reader
+                .query_row("SELECT content FROM memories", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(pinned(), token);
+        assert!(contains_token(&read_db_bytes(&path), token));
+        let sweep = || {
+            store
+                .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
+                .unwrap()
+                .0
+        };
+        for count in [1, 0] {
+            let out = sweep();
+            assert_eq!(out.purged, count);
+            assert_eq!(pinned(), token);
+            assert!(store.get_memory(&id).unwrap().is_none());
+            assert!(
+                out.failure.as_deref().is_some_and(|f| f.contains("busy")),
+                "{out:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(out).unwrap()["wal_checkpoint"]["busy"],
+                true
+            );
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        let out = sweep();
+        assert_eq!(out.failure, None);
+        assert_eq!(
+            serde_json::to_value(out).unwrap()["wal_checkpoint"]["log_frames"],
+            0
+        );
+        assert!(!contains_token(&read_db_bytes(&path), token));
+    }
+
+    #[test]
+    fn hard_checkpoint_and_run_failure_preserve_committed_positions_without_leaking_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("locked.db"), 8).unwrap();
+        let first = insert_aged(&store, 90, 2, |_| {});
+        let blocked = insert_aged(&store, 80, 2, |_| {});
+        let third = insert_aged(&store, 70, 2, |_| {});
+        store
+            .conn
+            .execute_batch(&format!(
+                "PRAGMA secure_delete = FAST;
+            CREATE TRIGGER stop_item BEFORE DELETE ON memories WHEN OLD.memory_id = '{blocked}'
+            BEGIN SELECT RAISE(ABORT, 'secret-sentinel'); END;
+            CREATE TRIGGER stop_log BEFORE INSERT ON memory_oplog WHEN NEW.op = 'retention_sweep'
+            BEGIN SELECT RAISE(ABORT, 'secret-sentinel'); END;"
+            ))
+            .unwrap();
+        // An open statement on this connection makes checkpoint execution fail
+        // with SQLITE_LOCKED, distinct from a different connection's busy row.
+        let mut statement = store
+            .conn
+            .prepare("SELECT memory_id FROM memories")
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        let (out, effects) = store
+            .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
+            .unwrap();
+        assert_eq!((out.purged, out.remaining), (1, 2));
+        assert_eq!(
+            effects.committed,
+            vec![(
+                first.clone(),
+                store.latest_oplog_seq_for(&first).unwrap().unwrap()
+            )]
+        );
+        assert!(store.get_memory(&third).unwrap().is_some());
+        assert!(
+            out.wal_checkpoint.is_none() && out.wal_checkpoint_error.is_some(),
+            "{out:?}"
+        );
+        assert!(!serde_json::to_string(&out)
+            .unwrap()
+            .contains("secret-sentinel"));
+        let failure = out.failure.unwrap();
+        assert!(
+            failure.contains(&blocked.to_string())
+                && failure.contains("recording")
+                && failure.contains("WAL")
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(rows);
+        assert!(store.truncate_wal().unwrap().complete(false));
+    }
+
+    #[test]
+    fn purged_dependency_rolls_back_marker_links_and_warnings_on_each_failure() {
+        for stage in [
+            "INSERT ON memory_oplog WHEN NEW.op='purge'",
+            "INSERT ON purged_dependencies",
+            "DELETE ON memories",
+        ] {
+            let store = SqliteStore::open_in_memory(8).unwrap();
+            let a = insert_aged(&store, 60, 2, |_| {});
+            let b = insert_aged(&store, 1, 2, |_| {});
+            store
+                .add_link(&rb_types::MemoryLink {
+                    source_id: b.clone(),
+                    target_id: a.clone(),
+                    link_type: rb_types::LinkType::Extends,
+                    strength: 1.0,
+                    reason: "fixture".into(),
+                    created_at: chrono::Utc::now(),
+                })
+                .unwrap();
+            let old = store.latest_oplog_seq_for(&a).unwrap();
+            store.conn.execute_batch(&format!("CREATE TRIGGER abort_stage BEFORE {stage} BEGIN SELECT RAISE(ABORT, 'blocked'); END;")).unwrap();
+            let (out, effects) = store
+                .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
+                .unwrap();
+            assert!(out.failure.is_some() && effects.committed.is_empty());
+            assert!(store.get_memory(&a).unwrap().is_some());
+            assert_eq!(store.latest_oplog_seq_for(&a).unwrap(), old);
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM memory_links", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM purged_dependencies", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn purged_dependency_migration_preserves_prior_rows_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prior.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        crate::migrations::run_migrations_up_to(&conn, 20).unwrap();
+        conn.execute_batch("INSERT INTO memories (memory_id,namespace,created_at,updated_at,content,summary,keywords,tags,memory_type,importance,confidence,embedding_model)
+            VALUES ('existing','global',1,1,'prior content','','[]','[]','insight',2,1.0,'');").unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            crate::run_migrations(&conn).unwrap();
+            let prior: (String, i64) = conn
+                .query_row(
+                    "SELECT content,(SELECT COUNT(*) FROM purged_dependencies) FROM memories",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(prior, ("prior content".into(), 0));
+        }
+    }
+
     // Baseline eligibility: old + below-floor is swept; young or at/above the
     // floor SURVIVES the same sweep.
     #[test]
@@ -660,9 +989,10 @@ mod retention_tests {
         assert_eq!(outcome.archived, 1);
         assert!(!is_archived(&store, &curated));
         assert!(is_archived(&store, &ordinary));
-        assert!(!store
-            .purge_memory_for_retention(&curated, "retention test")
-            .unwrap());
+        let (out, _) = store
+            .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
+            .unwrap();
+        assert_eq!(out.purged, 1);
         assert!(store.get_memory(&curated).unwrap().is_some());
     }
 
@@ -738,6 +1068,27 @@ mod retention_tests {
     // it must be robust to user-typed variance — stored tags are raw input
     // (no write-side normalization exists). Comparison is trimmed and
     // ASCII-case-insensitive on BOTH sides.
+    #[test]
+    fn protected_tag_unicode_whitespace_blocks_both_preview_and_hard_purge() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let mut p = policy();
+        p.protected_tags = vec!["\u{a0}safe\r\n".into()];
+        let guarded = insert_aged(&store, 90, 2, |m| {
+            m.tags = vec!["\tSAFE\u{3000}".into()];
+        });
+        let control = insert_aged(&store, 90, 2, |m| m.tags = vec!["sa fe".into()]);
+        assert_eq!(
+            candidate_ids(&store, &p, ForgetMode::Hard),
+            std::slice::from_ref(&control)
+        );
+        let (out, _) = store
+            .retention_sweep(&ns(), &p, ForgetMode::Hard, chrono::Utc::now())
+            .unwrap();
+        assert_eq!(out.purged, 1);
+        assert!(!is_archived(&store, &guarded));
+        assert!(store.get_memory(&control).unwrap().is_none());
+    }
+
     #[test]
     fn protected_tag_guard_survives_case_and_whitespace_variance() {
         let store = SqliteStore::open_in_memory(8).unwrap();
@@ -855,9 +1206,9 @@ mod retention_tests {
         assert_eq!(outcome.archived, 2);
         assert_eq!(
             effect_ids
-                .archived_ids
-                .iter()
-                .cloned()
+                .committed
+                .into_iter()
+                .map(|e| e.0)
                 .collect::<std::collections::HashSet<_>>(),
             planned
                 .into_iter()
@@ -991,7 +1342,7 @@ mod retention_tests {
             .unwrap();
         assert_eq!(outcome.purged, 2);
         assert_eq!(outcome.archived, 0);
-        assert!(effects.purged_ids.contains(&victim));
+        assert!(effects.committed.iter().any(|e| e.0 == victim));
 
         // Row gone (FTS row cascades via the mem_ad trigger).
         assert!(store.get_memory(&victim).unwrap().is_none());
@@ -1167,6 +1518,10 @@ mod retention_tests {
         let store = SqliteStore::open_in_memory(8).unwrap();
         let first = insert_aged(&store, 90, 2, |_| {});
         let blocked = insert_aged(&store, 80, 2, |_| {});
+        store
+            .conn
+            .execute_batch("PRAGMA secure_delete=FAST")
+            .unwrap();
         let third = insert_aged(&store, 70, 2, |_| {});
 
         // Injected failure: a test-local trigger makes the SECOND-oldest
@@ -1184,10 +1539,21 @@ mod retention_tests {
             .retention_sweep(&ns(), &policy(), ForgetMode::Hard, chrono::Utc::now())
             .unwrap();
         assert_eq!(outcome.purged, 1, "the first item committed durably");
-        assert_eq!(effects.purged_ids, vec![first.clone()]);
+        assert_eq!(
+            effects.committed,
+            vec![(
+                first.clone(),
+                store.latest_oplog_seq_for(&first).unwrap().unwrap()
+            )]
+        );
+        let setting: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(setting, 2);
         let failure = outcome.failure.expect("failure surfaced");
         assert!(
-            failure.contains(&blocked.to_string()) && failure.contains("injected"),
+            failure.contains(&blocked.to_string()) && !failure.contains("injected"),
             "failure names the item and cause: {failure}"
         );
         assert!(store.get_memory(&first).unwrap().is_none(), "first purged");
@@ -1429,19 +1795,5 @@ mod retention_tests {
         assert_eq!(outcome.purged, 2, "both rows purged without an FK abort");
         assert!(store.get_memory(&old).unwrap().is_none());
         assert!(store.get_memory(&successor).unwrap().is_none());
-    }
-
-    // A stale plan entry (row vanished between plan and execute) is a no-op,
-    // not an abort: the sweep is re-runnable and per-item atomic.
-    #[test]
-    fn purge_of_missing_id_is_a_noop_that_logs_nothing() {
-        let store = SqliteStore::open_in_memory(8).unwrap();
-        let ghost = MemoryId::new();
-        assert!(!store.purge_memory_for_retention(&ghost, "{}").unwrap());
-        let rows: i64 = store
-            .conn
-            .query_row("SELECT COUNT(*) FROM memory_oplog", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0, "a no-op purge logs nothing");
     }
 }

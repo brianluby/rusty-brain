@@ -56,21 +56,98 @@ pub struct CapturedFact {
     pub memory_id: String,
     pub offset: usize,
     #[serde(default)]
+    pub block: usize,
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
     pub text_line: usize,
     #[serde(default)]
     pub retired: bool,
 }
 
 impl CapturedFact {
-    /// Only explicit stored correction/reversal markers cover earlier subject evidence.
-    pub fn corrects(&self, subject: Option<&str>, position: (usize, usize)) -> bool {
+    pub fn position(&self) -> (usize, usize, usize) {
+        (self.offset, self.block, self.text_line)
+    }
+
+    pub fn domain(&self) -> &str {
+        self.source
+            .rsplit_once("; message=")
+            .or_else(|| self.source.rsplit_once("; position="))
+            .map_or(&self.source, |(domain, _)| domain)
+    }
+
+    pub fn same_origin(&self, adapter: Option<&str>, domain: &str) -> bool {
+        (self.adapter.is_none() || self.adapter.as_deref() == adapter)
+            && ordering_domain(self.domain()) == ordering_domain(domain)
+    }
+
+    /// Only durable, ordered corrections in the same source domain can retire facts.
+    pub fn corrects(&self, subject: Option<&str>, position: (usize, usize, usize)) -> bool {
         subject.is_some()
             && self.subject.as_deref() == subject
-            && position < (self.offset, self.text_line)
+            && position < self.position()
             && self.text.split_once(':').is_some_and(|(marker, _)| {
                 marker.eq_ignore_ascii_case("correction") || marker.eq_ignore_ascii_case("reversal")
             })
     }
+}
+
+pub const MAX_FACTS: usize = 128;
+
+// Proposal attribution is part of the fact identity, not its ordering domain.
+fn ordering_domain(source: &str) -> &str {
+    source
+        .rsplit_once("; adopted_from=")
+        .map_or(source, |(base, _)| base)
+}
+
+pub fn fact_scope(adapter: &str, source: &str, subject: Option<&str>) -> String {
+    rb_types::derived_request_id(&[
+        "hook:fact-scope:v1",
+        adapter,
+        ordering_domain(source),
+        subject.unwrap_or_default(),
+    ])
+}
+
+/// Never cache a transcript or summary body. Only retry metadata survives here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFact {
+    pub key: String,
+    /// A missing statement cannot be replayed. Block only its own correction
+    /// chain until it returns. Legacy reservations have no known scope.
+    #[serde(default)]
+    pub scope: Option<String>,
+    pub diagnostics: String,
+    pub predecessor: Option<rb_types::MemoryId>,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Projection {
+    /// Unknown when a reused request ID contradicts the reserved projection.
+    pub digest: Option<String>,
+    pub transcript: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastFold {
+    pub summary_id: String,
+    pub projection: Projection,
+    pub terminal: bool,
+    /// Empty after successful linking; never union another selection into this ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_links: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFold {
+    pub kind: String,
+    pub projection: Projection,
+    pub diagnostics: String,
+    pub targets: Vec<String>,
+    pub read_clock: u64,
 }
 
 /// How a memory reached the agent during the session.
@@ -123,6 +200,12 @@ pub struct ScratchData {
     /// one and is not mistaken for a retry.
     #[serde(default)]
     pub fold_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fold: Option<LastFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fold: Option<PendingFold>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_facts: Vec<PendingFact>,
     #[serde(default)]
     pub facts: Vec<CapturedFact>,
     #[serde(default)]
@@ -151,6 +234,13 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl ScratchData {
+    fn same_fold(&self, snapshot: &Self) -> bool {
+        self.fold_generation == snapshot.fold_generation
+            && self.prior_summary_id == snapshot.prior_summary_id
+            && self.pending_fold == snapshot.pending_fold
+            && self.last_fold == snapshot.last_fold
+    }
+
     fn fold_identity(&self, age: u64) -> Self {
         if age > rb_types::REQUEST_ID_RETENTION_SECS as u64 {
             return Self::default();
@@ -238,108 +328,68 @@ impl Scratch {
         rb_types::derived_request_id(&[&self.session, kind, &generation.to_string()])
     }
 
-    /// Settle summary fold `expected_generation`: move the fold counter to
-    /// `next_generation` and record `summary_id` as the summary the next
-    /// fold supersedes (a `None` leaves the recorded one unchanged). With
-    /// `clear`, also drop the buffered observations, as a true session end
-    /// does once they are durably stored.
-    ///
-    /// Does nothing and returns `false` when the scratch has already moved
-    /// past `expected_generation`: another hook process settled this fold,
-    /// and the session may have recorded new observations since. Settling
-    /// again would discard them.
-    pub fn settle_fold(
-        &self,
-        expected_generation: u64,
-        next_generation: u64,
-        summary_id: Option<&str>,
-        clear: bool,
-    ) -> bool {
-        self.settle_fold_after(
-            expected_generation,
-            next_generation,
-            summary_id,
-            clear,
-            u64::MAX,
-        )
+    pub fn fact_request_id(&self, adapter: &str, source: &str, text: &str) -> String {
+        rb_types::derived_request_id(&["hook:fact:v1", &self.session, adapter, source, text])
     }
 
-    /// [`Self::settle_fold`] for a fold that linked its summary to the read
-    /// set of a snapshot whose `read_clock` was `folded_read_clock`.
-    ///
-    /// Hook processes of one session overlap, and the fold talks to the
-    /// daemon between taking its snapshot and settling, so a lookup can be
-    /// recorded in between without the generation moving. With `clear`, such
-    /// a read is KEPT: it was not
-    /// linked, and dropping it would leave the summary with no link to a
-    /// memory the session read. It is linked by the session's next fold.
-    ///
-    /// Files, commands and failures observed in the same window are dropped
-    /// with the rest of the buffer. That is accepted: they are summary text,
-    /// the session is ending, and losing one does not hide a dependency from
-    /// review the way a lost read does.
-    pub fn settle_fold_after(
-        &self,
-        expected_generation: u64,
-        next_generation: u64,
-        summary_id: Option<&str>,
-        clear: bool,
-        folded_read_clock: u64,
-    ) -> bool {
-        self.update(|prior| {
-            if prior.fold_generation != expected_generation {
+    /// Reserve before the first send. A losing contender must not change the
+    /// winner's boundary kind, diagnostics, or selected dependencies.
+    pub fn reserve_fold(&self, snapshot: &mut ScratchData, pending: PendingFold) -> bool {
+        let reserved = self.update(|mut current| {
+            if !current.same_fold(snapshot) || current.pending_fold.is_some() {
                 return None;
             }
-            Some(Self::settled(
-                prior,
-                next_generation,
-                summary_id,
-                clear,
-                folded_read_clock,
-            ))
-        })
+            current.pending_fold = Some(pending.clone());
+            Some(current)
+        });
+        if reserved {
+            snapshot.pending_fold = Some(pending);
+        }
+        reserved
     }
 
-    fn settled(
-        prior: ScratchData,
-        next_generation: u64,
+    /// A successful terminal fold consumes only the prefixes it observed. Late
+    /// observations and refreshed reads survive even when no generation moved.
+    pub fn settle_fold(
+        &self,
+        snapshot: &ScratchData,
         summary_id: Option<&str>,
+        last_fold: Option<LastFold>,
         clear: bool,
-        folded_read_clock: u64,
-    ) -> ScratchData {
-        let prior_summary_id = summary_id
-            .map(str::to_string)
-            .or_else(|| prior.prior_summary_id.clone());
-        if clear {
-            let read_set: Vec<ReadEntry> = prior
-                .read_set
-                .into_iter()
-                .filter(|entry| entry.at >= folded_read_clock)
-                .collect();
-            ScratchData {
-                // The clock restarts only when nothing is carried over, so
-                // a kept entry stays older than every later read.
-                read_clock: if read_set.is_empty() {
-                    0
-                } else {
-                    prior.read_clock
-                },
-                read_set,
-                prior_summary_id,
-                fold_generation: next_generation,
-                facts: prior.facts,
-                context_delivery: prior.context_delivery,
-                context_known: prior.context_known,
-                context_currentness_unknown: prior.context_currentness_unknown,
-                ..Default::default()
+    ) -> bool {
+        self.update(|mut current| {
+            if !current.same_fold(snapshot) {
+                return None;
             }
-        } else {
-            ScratchData {
-                prior_summary_id,
-                fold_generation: next_generation,
-                ..prior
+            if clear {
+                for (items, prefix) in [
+                    (&mut current.files, &snapshot.files),
+                    (&mut current.commands, &snapshot.commands),
+                    (&mut current.outcomes, &snapshot.outcomes),
+                    (&mut current.failures, &snapshot.failures),
+                ] {
+                    if !items.starts_with(prefix) {
+                        return None;
+                    }
+                    items.drain(..prefix.len());
+                }
+                let cutoff = snapshot
+                    .pending_fold
+                    .as_ref()
+                    .map_or(snapshot.read_clock, |p| p.read_clock);
+                current.read_set.retain(|entry| entry.at >= cutoff);
+                if current.read_set.is_empty() {
+                    current.read_clock = 0;
+                }
             }
-        }
+            current.fold_generation = current.fold_generation.checked_add(1)?;
+            if let Some(id) = summary_id {
+                current.prior_summary_id = Some(id.into());
+            }
+            current.pending_fold = None;
+            current.last_fold = last_fold;
+            Some(current)
+        })
     }
 
     /// One read-modify-write round under the cross-process scratch lock:
@@ -408,6 +458,7 @@ impl Scratch {
     /// bounds growth; an over-long entry is head-truncated. Best-effort: any
     /// error is swallowed (fail-open). The caller is responsible for redaction.
     /// Returns true only if the scratch file was replaced.
+    #[cfg(test)]
     pub fn append(&self, kind: Kind, value: &str) -> bool {
         self.append_many([(kind, value.to_string())])
     }
@@ -513,15 +564,41 @@ impl Scratch {
         });
     }
 
-    /// Record only after a successful durable write. Stop at the cap rather than
-    /// evicting identities and duplicating old facts on every lifecycle fold.
-    pub fn record_fact(&self, fact: CapturedFact) {
+    /// Count in-flight identities too: concurrent writers cannot overbook the ledger.
+    pub fn reserve_fact(&self, snapshot: &ScratchData, fact: &PendingFact) -> bool {
         self.update(|mut data| {
-            (data.facts.len() < 128).then(|| {
-                data.facts.push(fact);
-                data
-            })
-        });
+            if data.facts != snapshot.facts
+                || data.pending_facts != snapshot.pending_facts
+                || data.facts.len() + data.pending_facts.len() >= MAX_FACTS
+            {
+                return None;
+            }
+            data.pending_facts.push(fact.clone());
+            Some(data)
+        })
+    }
+
+    pub fn record_fact(&self, key: &str, fact: CapturedFact) -> bool {
+        self.update(|mut data| {
+            let index = data.pending_facts.iter().position(|p| p.key == key)?;
+            data.pending_facts.swap_remove(index);
+            data.facts.push(fact);
+            Some(data)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn seed_fact(&self, fact: CapturedFact) {
+        let pending = PendingFact {
+            key: fact.source.clone(),
+            scope: None,
+            diagnostics: String::new(),
+            predecessor: None,
+            offset: fact.offset,
+        };
+        if self.reserve_fact(&self.read(), &pending) {
+            assert!(self.record_fact(&pending.key, fact));
+        }
     }
 
     /// Keep source identities, and retry retirement until its durable archive succeeds.
@@ -770,7 +847,7 @@ mod tests {
             result
         });
 
-        let settled = s.settle_fold(0, 1, None, true);
+        let settled = s.settle_fold(&s.read(), None, None, true);
         let _ = done.send(());
         holder
             .join()
@@ -804,7 +881,7 @@ mod tests {
     fn failed_rename_does_not_report_a_successful_update() {
         let (_dir, s) = scratch();
         std::fs::create_dir(&s.path).unwrap();
-        assert!(!s.settle_fold(0, 1, None, true));
+        assert!(!s.settle_fold(&s.read(), None, None, true));
     }
 
     #[test]
@@ -871,13 +948,7 @@ mod tests {
         s.record_reads(ReadChannel::Injected, [before]);
         let snapshot = s.read();
         s.record_reads(ReadChannel::Recalled, [late.clone()]);
-        assert!(s.settle_fold_after(
-            snapshot.fold_generation,
-            snapshot.fold_generation + 1,
-            None,
-            true,
-            snapshot.read_clock,
-        ));
+        assert!(s.settle_fold(&snapshot, None, None, true));
         let data = s.read();
         assert_eq!(
             data.read_set
@@ -1180,12 +1251,14 @@ mod tests {
     fn durable_fact_sources_survive_end_and_identity_budget_does_not_evict() {
         let (_dir, scratch) = scratch();
         for index in 0..129 {
-            scratch.record_fact(CapturedFact {
+            scratch.seed_fact(CapturedFact {
                 source: format!("actual-transcript; message=source-{index}"),
                 text: format!("Decision: component-{index}: SQLite"),
                 subject: Some(format!("component-{index}")),
                 memory_id: format!("stored-{index}"),
                 offset: index,
+                block: 0,
+                adapter: None,
                 text_line: 0,
                 retired: false,
             });
@@ -1201,15 +1274,72 @@ mod tests {
     }
 
     #[test]
+    fn old_fold_json_preserves_prior_and_rejects_a_losing_reservation() {
+        let (dir, s) = scratch();
+        let prior = id();
+        let legacy = serde_json::json!({"prior_summary_id":prior,"fold_generation":7,"commands":["cargo test"]});
+        std::fs::write(dir.path().join("scratch.json"), legacy.to_string()).unwrap();
+        let mut winner = s.read();
+        let mut loser = winner.clone();
+        assert_eq!(winner.prior_summary_id.as_ref(), Some(&prior));
+        let mut pending = PendingFold {
+            kind: "session_checkpoint".into(),
+            projection: Projection {
+                digest: Some("A".into()),
+                transcript: None,
+            },
+            diagnostics: String::new(),
+            targets: vec![id()],
+            read_clock: 0,
+        };
+        assert!(s.reserve_fold(&mut winner, pending.clone()));
+        pending.kind = "session_end".into();
+        pending.targets = vec![id()];
+        assert!(!s.reserve_fold(&mut loser, pending));
+        assert!(!s.settle_fold(&loser, None, None, true));
+        assert_eq!(s.read(), winner);
+    }
+
+    fn add_active_retry_state(s: &Scratch) {
+        let mut data = s.read();
+        let projection = Projection {
+            digest: Some("active".into()),
+            transcript: Some("source".into()),
+        };
+        data.last_fold = Some(LastFold {
+            summary_id: data.prior_summary_id.clone().unwrap(),
+            projection: projection.clone(),
+            terminal: false,
+            retry_links: vec![id()],
+        });
+        data.pending_fold = Some(PendingFold {
+            kind: "session_checkpoint".into(),
+            projection,
+            diagnostics: String::new(),
+            targets: vec![id()],
+            read_clock: data.read_clock,
+        });
+        data.pending_facts.push(PendingFact {
+            key: "pending".into(),
+            scope: None,
+            predecessor: None,
+            diagnostics: String::new(),
+            offset: 1,
+        });
+        assert!(s.write(&data));
+    }
+
+    #[test]
     fn busy_pruning_cannot_resurrect_an_expired_payload() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("scratch-contended.json");
         let s = Scratch::at(path.clone());
         let previous = id();
-        assert!(s.settle_fold(0, 1, Some(&previous), true));
+        assert!(s.settle_fold(&s.read(), Some(&previous), None, true));
         s.record_context(Default::default());
         s.append(Kind::Command, "expired command");
         s.record_reads(ReadChannel::Injected, [id()]);
+        add_active_retry_state(&s);
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -1226,6 +1356,11 @@ mod tests {
         assert_eq!(resumed.commands, ["new command"]);
         assert_eq!(resumed.prior_summary_id, Some(previous));
         assert!(resumed.context_currentness_unknown && resumed.read_set.is_empty());
+        assert!(
+            resumed.last_fold.is_none()
+                && resumed.pending_fold.is_none()
+                && resumed.pending_facts.is_empty()
+        );
     }
 
     #[test]
@@ -1234,7 +1369,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let s = Scratch::at(tmp.path().join("scratch-fold.json"));
             let clock_only = Scratch::at(tmp.path().join("scratch-clock.json"));
-            assert!(s.settle_fold(0, 1, Some(&id()), true));
+            assert!(s.settle_fold(&s.read(), Some(&id()), None, true));
             assert!(s.record_reads(ReadChannel::Injected, [id(), id()]));
             let snapshot = s.read();
             assert!(clock_only.write(&ScratchData {
@@ -1255,7 +1390,7 @@ mod tests {
             }
             let late = id();
             assert!(s.record_reads(ReadChannel::Recalled, [late.clone()]));
-            assert!(s.settle_fold_after(1, 2, Some(&id()), true, snapshot.read_clock));
+            assert!(s.settle_fold(&snapshot, Some(&id()), None, true));
             assert_eq!(s.read().link_targets(), [late]);
         }
     }
@@ -1266,9 +1401,10 @@ mod tests {
         let path = tmp.path().join("scratch-resumed.json");
         let s = Scratch::at(path.clone());
         let previous = id();
-        assert!(s.settle_fold(0, 1, Some(&previous), true));
+        assert!(s.settle_fold(&s.read(), Some(&previous), None, true));
         s.append(Kind::Command, "private command");
         s.record_reads(ReadChannel::Injected, [id()]);
+        add_active_retry_state(&s);
         let age = |hours| {
             let modified = SystemTime::now() - Duration::from_secs(hours * 3600);
             std::fs::File::options()
@@ -1289,6 +1425,11 @@ mod tests {
             s.fold_request_id("session_end", 0)
         );
         assert!(data.commands.is_empty() && data.read_set.is_empty() && !data.context_known);
+        assert!(
+            data.last_fold.is_none()
+                && data.pending_fold.is_none()
+                && data.pending_facts.is_empty()
+        );
         assert!(path.metadata().unwrap().modified().unwrap() <= modified + Duration::from_secs(1));
         age(31_u64 * 24);
         prune_stale_in(tmp.path());
@@ -1314,17 +1455,18 @@ mod tests {
         let s = Scratch::at(dir.path().join("scratch.json"));
         s.append(Kind::File, "src/lib.rs");
         // A checkpoint keeps the buffer.
-        assert!(s.settle_fold(0, 1, Some("cp"), false));
+        let before = s.read();
+        assert!(s.settle_fold(&before, Some("cp"), None, false));
         let kept = s.read();
         assert_eq!(kept.files, vec!["src/lib.rs"]);
         assert_eq!(kept.prior_summary_id.as_deref(), Some("cp"));
         assert_eq!(kept.fold_generation, 1);
         // Settling with no id leaves the recorded summary in place.
-        assert!(s.settle_fold(1, 2, None, false));
+        assert!(s.settle_fold(&kept, None, None, false));
         assert_eq!(s.read().prior_summary_id.as_deref(), Some("cp"));
         // A session end clears the buffer; a stale generation is refused.
-        assert!(!s.settle_fold(0, 9, Some("stale"), true));
-        assert!(s.settle_fold(2, 3, Some("end"), true));
+        assert!(!s.settle_fold(&before, Some("stale"), None, true));
+        assert!(s.settle_fold(&s.read(), Some("end"), None, true));
         let cleared = s.read();
         assert!(cleared.is_empty());
         assert_eq!(cleared.prior_summary_id.as_deref(), Some("end"));
@@ -1445,9 +1587,11 @@ mod tests {
         s.append(Kind::File, "src/lib.rs");
         s.record_reads(ReadChannel::Injected, [folded.clone()]);
         let snapshot = s.read();
-        // Another process records a lookup, and re-reads the folded memory.
-        s.record_reads(ReadChannel::Recalled, [late.clone()]);
-        assert!(s.settle_fold_after(0, 1, Some("summary"), true, snapshot.read_clock));
+        // A late write and a refreshed ID both belong to the next fold.
+        s.append(Kind::File, "src/new.rs");
+        s.append(Kind::Command, "cargo check");
+        s.record_reads(ReadChannel::Recalled, [late.clone(), folded.clone()]);
+        assert!(s.settle_fold(&snapshot, Some("summary"), None, true));
         let after = s.read();
         assert_eq!(
             after
@@ -1455,15 +1599,16 @@ mod tests {
                 .iter()
                 .map(|e| e.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![late.as_str()]
+            vec![folded.as_str(), late.as_str()]
         );
-        assert!(after.files.is_empty(), "the rest of the buffer is cleared");
+        assert_eq!(after.files, ["src/new.rs"]);
+        assert_eq!(after.commands, ["cargo check"]);
         // The clock keeps counting, so the kept read stays the oldest.
         s.record_reads(ReadChannel::Recalled, [id()]);
         let later = s.read();
-        assert!(later.read_set[0].at < later.read_set[1].at);
+        assert!(later.read_set[0].at < later.read_set[2].at);
         // The next end, with nothing recorded after its snapshot, clears it.
-        assert!(s.settle_fold_after(1, 2, None, true, later.read_clock));
+        assert!(s.settle_fold(&later, None, None, true));
         let done = s.read();
         assert!(done.read_set.is_empty() && done.read_clock == 0);
     }
@@ -1474,10 +1619,10 @@ mod tests {
         s.append(Kind::File, "src/lib.rs");
         s.record_reads(ReadChannel::Injected, [id(), id()]);
         // A checkpoint keeps the buffer and the read set.
-        assert!(s.settle_fold(0, 1, Some("summary-1"), false));
+        assert!(s.settle_fold(&s.read(), Some("summary-1"), None, false));
         assert_eq!(s.read().read_set.len(), 2);
         // A session end clears both.
-        assert!(s.settle_fold(1, 2, Some("summary-2"), true));
+        assert!(s.settle_fold(&s.read(), Some("summary-2"), None, true));
         let data = s.read();
         assert!(data.read_set.is_empty() && data.read_clock == 0);
         assert_eq!(data.prior_summary_id.as_deref(), Some("summary-2"));

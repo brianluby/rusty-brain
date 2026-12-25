@@ -138,6 +138,84 @@ pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()>
         Command::Mcp => crate::mcp::run_mcp(&socket_path, &db_path, namespace, startup_timeout)
             .await
             .context("mcp adapter failed"),
+        Command::Export {
+            format,
+            memory_type,
+            tags,
+            min_importance,
+        } => {
+            let expected = crate::backup::check_source(&socket_path, &db_path, &namespace).await?;
+            tokio::task::spawn_blocking(move || {
+                crate::backup::export(
+                    &db_path,
+                    expected,
+                    &namespace,
+                    &export::ExportFilters {
+                        memory_type,
+                        tags,
+                        min_importance,
+                    },
+                    format,
+                )
+            })
+            .await?
+        }
+        Command::Backup {
+            format,
+            retention,
+            list,
+        } => {
+            // Discovery must still work if the daemon holds an unlinked database.
+            let expected = if list && !db_path.try_exists()? {
+                None
+            } else {
+                crate::backup::check_source(&socket_path, &db_path, &namespace).await?
+            };
+            tokio::task::spawn_blocking(move || {
+                if list {
+                    crate::backup::list(&db_path, &namespace, cli.json)
+                } else {
+                    crate::backup::backup(
+                        &db_path, expected, &namespace, format, retention, cli.json,
+                    )
+                }
+            })
+            .await?
+        }
+        Command::Restore {
+            path,
+            recovery: true,
+            dry_run,
+            ..
+        } => {
+            crate::backup::check_source(&socket_path, &db_path, &namespace).await?;
+            tokio::task::spawn_blocking(move || {
+                crate::backup::recover(&db_path, &namespace, Path::new(&path), dry_run, cli.json)
+            })
+            .await?
+        }
+        Command::Restore {
+            path,
+            recovery: false,
+            dry_run,
+            tags,
+        } => {
+            let items = tokio::task::spawn_blocking(move || export::read_portable(&path)).await??;
+            if dry_run {
+                println!("{}", output::render_restore_plan(&items, cli.json));
+                return Ok(());
+            }
+            let mut daemon = client::connect_or_start(
+                &socket_path,
+                &db_path,
+                namespace,
+                std::env::current_exe()?,
+                Some(client::client_identity("cli")),
+                startup_timeout,
+            )
+            .await?;
+            run_import_items(&mut daemon, &db_path, &items, &tags, cli.json).await
+        }
         // Doctor diagnoses the system AS IT IS: it must not auto-start the
         // daemon (run_client would), so it is dispatched before it.
         Command::Doctor => {
@@ -198,7 +276,6 @@ async fn run_client(
         anyhow::bail!("choices --conflicts requires a project namespace");
     }
     let self_exe = std::env::current_exe().context("locating own executable")?;
-    let ns_str = namespace.as_db_string();
     let started = std::time::Instant::now();
     let verify_limit = match &command {
         Command::Anchors {
@@ -312,25 +389,8 @@ async fn run_client(
             }
             run_import_items(&mut client, db_path, &items, &tags, json).await?;
         }
-        Command::Export {
-            format,
-            memory_type,
-            tags,
-            min_importance,
-        } => {
-            let filters = export::ExportFilters {
-                memory_type,
-                tags,
-                min_importance,
-            };
-            let snapshot = export::fetch_memories(&mut client, &filters).await?;
-            if snapshot.maybe_truncated {
-                eprintln!(
-                    "warning: export reached the 100000-memory wire limit and may be incomplete"
-                );
-            }
-            let output = export::format_export(&snapshot.memories, &ns_str, format)?;
-            println!("{output}");
+        Command::Export { .. } | Command::Backup { .. } | Command::Restore { .. } => {
+            anyhow::bail!("internal: local snapshot command in daemon dispatch")
         }
         Command::Anchors { .. } => {
             let cwd = std::env::current_dir().context("resolving the current directory")?;
@@ -343,70 +403,6 @@ async fn run_client(
             )
             .await?;
             println!("{}", crate::anchors::render(&report, json));
-        }
-        Command::Backup {
-            format,
-            retention,
-            list,
-        } => {
-            if list {
-                let backups = export::list_backups(db_path);
-                println!("{}", output::render_backup_list(&backups, json));
-                return Ok(());
-            }
-            let filters = export::ExportFilters::default();
-            let snapshot = export::fetch_memories(&mut client, &filters).await?;
-            if snapshot.maybe_truncated {
-                eprintln!(
-                    "warning: backup reached the 100000-memory wire limit and may be incomplete"
-                );
-            }
-            let content = export::format_export(&snapshot.memories, &ns_str, format)?;
-            let path = export::write_backup(db_path, &content, format.extension())
-                .context("writing backup")?;
-            let pruned = if let Some(n) = retention {
-                export::prune_backups(db_path, n).context("pruning old backups")?
-            } else {
-                0
-            };
-            println!(
-                "{}",
-                output::render_backup_result(&path, snapshot.memories.len(), pruned, json)
-            );
-        }
-        Command::Restore {
-            path,
-            tags,
-            dry_run,
-        } => {
-            let text = if path == "-" {
-                use tokio::io::AsyncReadExt as _;
-                let mut buf = Vec::new();
-                tokio::io::stdin()
-                    .take(256 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("reading restore stdin")?;
-                String::from_utf8_lossy(&buf).into_owned()
-            } else {
-                let metadata =
-                    std::fs::metadata(&path).with_context(|| format!("statting {path:?}"))?;
-                if metadata.len() > 256 * 1024 * 1024 {
-                    anyhow::bail!(
-                        "export file {path:?} is {} MiB; cap is 256 MiB",
-                        metadata.len() / (1024 * 1024)
-                    );
-                }
-                std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading export file {path:?}"))?
-            };
-            let items = export::parse_restore(&text).context("parsing export for restore")?;
-            if dry_run {
-                let plan = output::render_restore_plan(&items, json);
-                println!("{plan}");
-                return Ok(());
-            }
-            run_import_items(&mut client, db_path, &items, &tags, json).await?;
         }
         Command::Remember {
             content,
@@ -893,7 +889,25 @@ async fn run_client(
             apply,
             hard,
             yes,
+            retry_cleanup,
         } => {
+            if retry_cleanup {
+                let (row, error) = client.retry_cleanup().await.unwrap_or_else(|_| {
+                    (None, Some("cleanup reply unavailable; check admin access and upgrade the daemon if needed".into()))
+                });
+                println!(
+                    "{}",
+                    output::render_cleanup(row, error.as_deref(), None, json)
+                );
+                if error.is_some() || row.is_none_or(|row| !row.complete(false)) {
+                    anyhow::bail!(
+                        "{}; plaintext may remain in the WAL; {}",
+                        error.as_deref().unwrap_or("cleanup incomplete"),
+                        output::CLEANUP_REMEDIATION
+                    );
+                }
+                return Ok(());
+            }
             // No [retention] section = no policy = nothing to do — a clear
             // error, not a silent no-op (fail closed both ways).
             let Some(policy) = retention else {
@@ -950,8 +964,23 @@ async fn run_client(
                 let outcome = client
                     .forget_execute(policy, mode)
                     .await
-                    .context("forget failed")?;
+                    .context(if hard {
+                        "hard forget outcome unknown; check history before any more deletions, upgrade an older daemon and run `rusty-brain forget --retry-cleanup` for cleanup only"
+                    } else { "forget failed" })?;
                 println!("{}", output::render_forget_outcome(&outcome, json));
+                if hard
+                    && (outcome.wal_checkpoint_error.is_some()
+                        || outcome
+                            .wal_checkpoint
+                            .is_none_or(|row| !row.complete(false)))
+                {
+                    anyhow::bail!(
+                        "{} after {} purged; plaintext may remain in the WAL; {}",
+                        outcome.failure.as_deref().unwrap_or("cleanup unverified"),
+                        outcome.purged,
+                        output::CLEANUP_REMEDIATION
+                    );
+                }
                 if let Some(failure) = &outcome.failure {
                     // The counts above committed durably; exit non-zero so
                     // automation notices the pass did not complete.
@@ -1102,7 +1131,13 @@ async fn run_client(
                     |status| {
                         format!(
                             "{} log_frames={} checkpointed_frames={}",
-                            if status.busy { "busy" } else { "complete" },
+                            if status.busy {
+                                "busy"
+                            } else if plaintext_may_remain {
+                                "unverified"
+                            } else {
+                                "complete"
+                            },
                             status.log_frames,
                             status.checkpointed_frames
                         )
@@ -1234,6 +1269,8 @@ async fn run_import_items(
     let (ids, counts) = import::store_items(client, items, &tag, extra_tags)
         .await
         .context("storing imported memories")?;
+    // Named choice collisions are reported per item by the portable v1 contract.
+    let unexpected_failures = counts.failed.saturating_sub(counts.rejected.len() as u64);
     let stored: Vec<MemoryId> = ids.into_iter().flatten().collect();
     if !stored.is_empty() {
         import::write_ledger(db_path, &batch_id, &stored).context("writing import undo ledger")?;
@@ -1241,6 +1278,10 @@ async fn run_import_items(
     println!(
         "{}",
         output::render_import_result(&batch_id, counts, false, json)
+    );
+    anyhow::ensure!(
+        unexpected_failures == 0,
+        "{unexpected_failures} import writes failed; inspect batch counts before retrying"
     );
     Ok(())
 }

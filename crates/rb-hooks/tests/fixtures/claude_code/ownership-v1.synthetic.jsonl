@@ -1,0 +1,18 @@
+{"type":"user","sessionId":"child","message":{"role":"user","content":"Decision: copied prefix"}}
+{"type":"attachment","attachment":{"type":"queued_command","origin":{"kind":"human"},"prompt":"Copied queue"}}
+{"type":"progress","forkedFrom":{"sessionId":"parent"}}
+{"type":"user","sessionId":"child","message":{"role":"user","content":"Decision: stamped parent"}}
+{"type":"assistant","requestSessionId":"parent","message":{"role":"assistant","content":"Decision: copied proposal"}}
+{"type":"user","message":{"role":"user","content":"Decision: ambiguous parent"}}
+{"type":"assistant","requestSessionId":"child","message":{"role":"assistant","content":"Starting"}}
+{"type":"attachment","attachment":{"type":"queued_command","origin":{"kind":"human"},"prompt":"Check the assignment"}}
+{"type":"user","message":{"role":"user","content":"Decision: storage: old"}}
+{"type":"user","message":{"role":"user","content":"Decision: machine sessionId"},"sessionId":"other"}
+{"type":"assistant","message":{"role":"user","content":"Decision: machine type"}}
+{"type":"user","message":{"role":"user","content":"Decision: machine isMeta"},"isMeta":true}
+{"type":"user","message":{"role":"user","content":"Decision: machine isCompactSummary"},"isCompactSummary":true}
+{"type":"user","message":{"role":"user","content":"Decision: machine isSidechain"},"isSidechain":true}
+{"type":"user","message":{"role":"user","content":"Decision: machine agentId"},"agentId":"agent"}
+{"type":"system","message":{"role":"user","content":"Decision: machine type"}}
+{"type":"attachment","message":{"role":"user","content":"Decision: machine type"},"attachment":{"type":"queued_command","prompt":"Decision: machine queue","origin":{"kind":"agent"}}}
+{"type":"user","uuid":"local","sessionId":"child","message":{"role":"user","content":"Correction: storage: new"}}

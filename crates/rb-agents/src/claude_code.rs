@@ -45,10 +45,19 @@ impl AgentCli for ClaudeCodeCli {
         let session_id = opt_str(raw, "session_id");
         let event_name = opt_str(raw, "hook_event_name").unwrap_or_default();
         let event = match event_name.as_str() {
+            _ if raw.get("agent_id").is_some_and(|id| !id.is_null())
+                || raw.get("isSidechain").and_then(Value::as_bool) == Some(true)
+                || raw
+                    .get("sessionId")
+                    .is_some_and(|v| v.as_str() != session_id.as_deref()) =>
+            {
+                HookEvent::Other(String::new())
+            }
             "SessionStart" => HookEvent::SessionStart {
                 source: opt_str(raw, "source"),
             },
             "PostToolUse" => HookEvent::PostToolUse {
+                tool_call_id: crate::event::call_id(raw, "tool_use_id"),
                 tool_name: opt_str(raw, "tool_name").unwrap_or_default(),
                 tool_input: json_or_null(raw, "tool_input"),
                 tool_response: json_or_null(raw, "tool_response"),
@@ -163,6 +172,7 @@ mod tests {
         let ctx = cli().parse_input(&raw);
         match ctx.event {
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name,
                 tool_input,
                 tool_response,

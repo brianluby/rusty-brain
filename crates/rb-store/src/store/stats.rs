@@ -41,6 +41,30 @@ fn count_query(
         .map_err(|e| Error::Storage(e.to_string()))
 }
 
+const OPEN_RECALL: &str = "SELECT revision FROM recall_revision WHERE id = 1";
+const CLOSE_RECALL: &str = "SELECT (SELECT revision FROM recall_revision WHERE id = 1),
+                                  COUNT(*), COALESCE(MAX(updated_at), 0)
+                           FROM memories WHERE namespace = ?1";
+
+/// A timed-out blocking task still owns the reader. Never let an optional
+/// probe spend the normal busy timeout holding up the next required read.
+struct AuditRead<'a>(&'a rusqlite::Connection);
+
+impl Drop for AuditRead<'_> {
+    fn drop(&mut self) {
+        // Restore the policy installed at open, also on errors and unwind.
+        let _ = self.0.busy_timeout(super::lifecycle::OPEN_BUSY_TIMEOUT);
+    }
+}
+
+fn checked_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
+    let revision = row.get::<_, i64>(0)?;
+    if !(0..i64::MAX).contains(&revision) {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(0, revision));
+    }
+    Ok(revision as u64)
+}
+
 impl SqliteStore {
     /// Logical SQLite main-database allocation, including free pages and indexes.
     /// Works in memory; excludes WAL, process RSS and physical filesystem usage.
@@ -218,7 +242,8 @@ impl SqliteStore {
             &self.conn,
             "SELECT COUNT(*) FROM memories
              WHERE namespace = ?1 AND archived_at IS NULL
-               AND (embedding_model <> ?2 OR embedding_input_version <> ?3)",
+               AND (embedding_model <> ?2 OR embedding_input_version <> ?3
+                    OR NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=memories.memory_id))",
             rusqlite::params![ns_str, model, input_version],
         )?;
 
@@ -241,6 +266,7 @@ impl SqliteStore {
             namespace: ns_str,
             window_days,
             db_path,
+            db_file_identity: None,
             live,
             archived,
             vectors,
@@ -269,18 +295,46 @@ impl SqliteStore {
         })
     }
 
-    /// Read-time corpus snapshot for `ns` (Vikunja #62): ONE aggregate query
-    /// deriving the fingerprint a recall outcome was computed against — row
-    /// count (all states), MAX(oplog seq) over this namespace plus global admin
-    /// mutations, and MAX(updated_at) (unix seconds). Generation uses the
-    /// OPLOG, not `MAX(rowid)` (PR #89 review): ranking-input writes —
-    /// feedback (confidence), importance recalibration, vector updates —
-    /// bump the oplog but deliberately leave `updated_at` alone, so a
-    /// rowid+updated_at pair could pin two corpus states that rank
-    /// differently to the same fingerprint; every mutating path logs an
-    /// oplog row transactionally, and `idx_oplog_ns_seq` keeps the MAX
-    /// cheap. Pure read, no schema change: safe on the read pool. See
-    /// `rb_types::CorpusSnapshot`.
+    /// Opening ranked audit: a keyed read of the store-wide revision.
+    pub fn recall_revision(&self) -> Result<u64> {
+        let _audit = self.audit_read()?;
+        self.conn
+            .prepare_cached(OPEN_RECALL)
+            .map_err(storage_err)?
+            .query_row([], checked_revision)
+            .map_err(storage_err)
+    }
+
+    /// Closing ranked audit. One statement samples global revision and scoped
+    /// metadata in the same view, including archived memories in the count.
+    pub fn recall_snapshot(&self, ns: &Namespace) -> Result<rb_types::CorpusSnapshot> {
+        let _audit = self.audit_read()?;
+        self.conn
+            .prepare_cached(CLOSE_RECALL)
+            .map_err(storage_err)?
+            .query_row([ns.as_db_string()], |row| {
+                Ok(rb_types::CorpusSnapshot {
+                    generation: checked_revision(row)?,
+                    memories: row.get(1)?,
+                    last_write_epoch_s: row.get(2)?,
+                })
+            })
+            .map_err(storage_err)
+    }
+
+    fn audit_read(&self) -> Result<AuditRead<'_>> {
+        if !self.conn.is_autocommit() {
+            return Err(Error::Storage("audit requires a current read".into()));
+        }
+        self.conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .map_err(storage_err)?;
+        Ok(AuditRead(&self.conn))
+    }
+
+    /// Stable context, not ranked recall: the namespace and global-admin
+    /// oplog watermark excludes ordinary foreign writes. It cannot cover
+    /// shared FTS ranking, vector-only maintenance or anchor observations.
     pub fn corpus_snapshot(&self, ns: &Namespace) -> Result<rb_types::CorpusSnapshot> {
         let ns_str = ns.as_db_string();
         self.conn
@@ -337,6 +391,249 @@ mod tests {
         let id = note.id.clone();
         store.insert_memory(&note, Some(&[0.1f32; DIM])).unwrap();
         id
+    }
+
+    #[test]
+    fn recall_revision_busy_probes_release_reader_and_restore_normal_timeout() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let store = open(&path);
+        let ns = Namespace::Global;
+        let id = seed(&store, &ns, "checkpoint");
+        // Force a real SQLITE_BUSY on reads: a WAL writer alone does not
+        // exclude readers. Hold the lock until BOTH probes have returned.
+        store
+            .conn
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (finished, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let timeout = || {
+                store
+                    .conn
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            let normal = timeout();
+            assert!(normal > 0);
+            assert!(store.recall_revision().is_err());
+            assert_eq!(timeout(), normal);
+            assert!(store.recall_snapshot(&ns).is_err());
+            assert_eq!(timeout(), normal);
+            finished.send(()).unwrap();
+            (store, normal)
+        });
+        let bounded = rx.recv_timeout(Duration::from_millis(500));
+        writer.execute_batch("ROLLBACK").unwrap();
+        let (store, normal) = reader.join().unwrap();
+        bounded.expect("optional probes waited on the normal SQLite busy timeout");
+        assert_eq!(
+            store
+                .keyword_search(&Namespace::Global, "checkpoint", 1)
+                .unwrap(),
+            vec![id]
+        );
+        assert_eq!(
+            store
+                .recall_snapshot(&Namespace::Global)
+                .unwrap()
+                .generation,
+            store.recall_revision().unwrap()
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            normal
+        );
+    }
+
+    #[test]
+    fn recall_revision_rejects_invalid_missing_exhausted_and_pinned_views() {
+        let s = SqliteStore::open_in_memory(DIM).unwrap();
+        let ns = Namespace::Global;
+        let invalid = || {
+            assert!(s.recall_revision().is_err());
+            assert!(s.recall_snapshot(&ns).is_err());
+        };
+        let before = s.recall_snapshot(&ns).unwrap();
+        assert_eq!(before.fingerprint(), "0:0:0");
+        s.conn
+            .execute_batch("BEGIN; INSERT INTO review_state VALUES ('a','global',0,NULL,NULL)")
+            .unwrap();
+        invalid();
+        s.conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(s.recall_snapshot(&ns).unwrap(), before);
+        for damaged in ["-1", "'bad'", "1.5"] {
+            s.conn.execute_batch(&format!("PRAGMA ignore_check_constraints=ON;
+                UPDATE recall_revision SET revision={damaged}; PRAGMA ignore_check_constraints=OFF;")).unwrap();
+            invalid();
+            seed(&s, &ns, "ordinary edit");
+            invalid();
+        }
+        s.conn
+            .execute("UPDATE recall_revision SET revision=?1", [i64::MAX - 1])
+            .unwrap();
+        seed(&s, &ns, "saturates");
+        seed(&s, &ns, "still writable");
+        invalid();
+        assert_eq!(
+            s.conn
+                .query_row("SELECT revision FROM recall_revision", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            i64::MAX
+        );
+        s.conn.execute("DELETE FROM recall_revision", []).unwrap();
+        seed(&s, &ns, "not reseeded");
+        invalid();
+    }
+
+    #[test]
+    fn recall_revision_recovery_preserves_target_lineage() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(&dir.path().join("source.db"));
+        let target = open(&dir.path().join("target.db"));
+        let ns = Namespace::Project("audit-recovery".into());
+        let id = seed(&source, &ns, "recovered content");
+        source
+            .conn
+            .execute("UPDATE recall_revision SET revision=1000000", [])
+            .unwrap();
+        let before = target.recall_revision().unwrap();
+        target.recover_namespace(&source, &ns, true).unwrap();
+        assert_eq!(target.recall_revision().unwrap(), before);
+        target.recover_namespace(&source, &ns, false).unwrap();
+        assert_eq!(
+            target.keyword_search(&ns, "recovered", 1).unwrap(),
+            vec![id.clone()]
+        );
+        let after = target.recall_snapshot(&ns).unwrap();
+        assert!(after.generation > before);
+        assert!(after.generation < source.recall_revision().unwrap());
+        assert_eq!(after.memories, 1);
+
+        // Simulate a missing derived row, with the authored row and replay
+        // history already installed. Recovery must invalidate old rankings.
+        target
+            .conn
+            .execute("DELETE FROM memory_vectors", [])
+            .unwrap();
+        let query = [0.1f32; DIM];
+        assert!(target.vector_search(&ns, &query, 1).unwrap().is_empty());
+        let before_repair = target.recall_revision().unwrap();
+        target.recover_namespace(&source, &ns, false).unwrap();
+        assert_eq!(target.vector_search(&ns, &query, 1).unwrap()[0].0, id);
+        assert!(target.recall_revision().unwrap() > before_repair);
+    }
+
+    #[test]
+    fn recall_revision_probes_use_key_and_one_scoped_aggregate() {
+        let s = SqliteStore::open_in_memory(DIM).unwrap();
+        for (sql, scans) in [(super::OPEN_RECALL, 0), (super::CLOSE_RECALL, 1)] {
+            let mut stmt = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let steps: Vec<String> = stmt
+                .raw_query()
+                .mapped(|row| row.get(3))
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.contains("recall_revision USING INTEGER PRIMARY KEY")),
+                "{steps:?}"
+            );
+            assert_eq!(
+                steps.iter().filter(|s| s.contains("idx_mem_ns")).count(),
+                scans,
+                "{steps:?}"
+            );
+            assert!(
+                !steps.iter().any(|s| s.contains("SCAN memories")),
+                "{steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recall_revision_tracks_assignments_except_access_and_covers_related_rows() {
+        let s = SqliteStore::open_in_memory(DIM).unwrap();
+        let ns = Namespace::Global;
+        let id = seed(&s, &ns, "first");
+        let revision = || s.recall_revision().unwrap();
+        let mut columns = s
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('memories')")
+            .unwrap();
+        for name in columns.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let name = name.unwrap();
+            let before = revision();
+            s.conn
+                .execute(&format!("UPDATE memories SET {name}={name}"), [])
+                .unwrap();
+            assert_eq!(
+                revision() > before,
+                !matches!(name.as_str(), "access_count" | "last_accessed_at"),
+                "{name}"
+            );
+        }
+        let context = s.corpus_snapshot(&ns).unwrap();
+        let mut last = revision();
+        s.record_access(&id).unwrap();
+        assert_eq!(revision(), last);
+        assert_eq!(s.corpus_snapshot(&ns).unwrap(), context);
+        let mut changed = || {
+            let next = revision();
+            assert!(next > last);
+            last = next;
+        };
+        s.record_feedback(&id, FeedbackKind::Helpful, None).unwrap();
+        changed();
+        s.set_recalibrated_importance(&ns, &id, 7).unwrap();
+        changed();
+        let second = seed(&s, &ns, "second");
+        changed();
+        let third = seed(&s, &ns, "third");
+        changed();
+        s.add_link(&MemoryLink {
+            source_id: second.clone(),
+            target_id: third.clone(),
+            link_type: LinkType::Contradicts,
+            strength: 1.0,
+            reason: String::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+        changed();
+        s.supersede(&id, &second).unwrap();
+        changed();
+        s.archive_memory(&third).unwrap();
+        changed();
+        assert_eq!(s.recall_snapshot(&ns).unwrap().memories, 3);
+        for sql in [
+            "INSERT INTO review_state (item_key, namespace, reviewed_at) VALUES ('item', 'global', 1)",
+            "UPDATE review_state SET reviewed_seq=1",
+            "DELETE FROM review_state",
+            "INSERT INTO purged_dependencies SELECT memory_id, 'source', 1, 1 FROM memories",
+            "UPDATE purged_dependencies SET purge_seq=2",
+            "DELETE FROM purged_dependencies",
+            "UPDATE memory_oplog SET details='{}'",
+            "DELETE FROM memory_oplog",
+            "UPDATE memory_links SET reason='changed'",
+            "DELETE FROM memory_links",
+        ] {
+            assert!(s.conn.execute(sql, []).unwrap() > 0, "{sql}");
+            changed();
+        }
     }
 
     #[test]
@@ -449,7 +746,10 @@ mod tests {
             before,
             "ordinary other-namespace writes must not invalidate this corpus"
         );
+        let pre_scrub = store.recall_revision().unwrap();
         store.scrub().unwrap();
+        let post_scrub = store.recall_revision().unwrap();
+        assert!(post_scrub > pre_scrub);
         let after = store.corpus_snapshot(&ns).unwrap();
         let scrubbed = store.get_memory(&id).unwrap().unwrap();
         assert!(!scrubbed.content.contains("AKIAABCDEFGHIJKLMNOP"));
@@ -464,6 +764,7 @@ mod tests {
         assert_eq!(store.corpus_snapshot(&ns).unwrap().memories, 0);
         assert_eq!(store.corpus_snapshot(&moved).unwrap().memories, 1);
         store.rename_namespace(&moved, &ns, false).unwrap();
+        assert!(store.recall_revision().unwrap() > post_scrub);
         let restored = store.corpus_snapshot(&ns).unwrap();
         assert_eq!(restored.memories, after.memories);
         assert_eq!(restored.last_write_epoch_s, after.last_write_epoch_s);

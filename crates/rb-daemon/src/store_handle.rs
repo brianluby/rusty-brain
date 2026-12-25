@@ -17,6 +17,7 @@ use crate::server::DatabaseGuard;
 
 const BROADCAST_CAPACITY: usize = 256;
 const WRITE_QUEUE_CAPACITY: usize = 256;
+const DEFAULT_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Snapshot of writer-command enqueue pressure for load tests and diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,10 +131,14 @@ fn publish_change_stamped(
     );
 }
 
+enum LinkOrigin {
+    Authored,
+    Generated,
+}
+
 enum SupersedeMode {
     Direct,
-    Duplicate,
-    PlannedDuplicate,
+    PlannedDuplicate(f32),
 }
 
 enum WriteCommand {
@@ -153,13 +158,12 @@ enum WriteCommand {
         recorded_now: bool,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// Insert under an idempotent-write request id (openspec
-    /// `idempotent-writes`), optionally superseding.
-    InsertKeyed {
+    /// Settle hook suppression and optional request-id replay in the insert transaction.
+    InsertWithReceipt {
         note: Box<MemoryNote>,
         embedding: Option<Vec<f32>>,
         supersedes: Option<(MemoryId, bool)>,
-        key: rb_types::RequestKey,
+        key: Option<rb_types::RequestKey>,
         reply: oneshot::Sender<Result<rb_types::KeyedWrite>>,
     },
     /// Store client-reported anchor observations (openspec `anchor-drift`).
@@ -191,6 +195,7 @@ enum WriteCommand {
     },
     AddLink {
         link: Box<rb_types::MemoryLink>,
+        origin: LinkOrigin,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Record a usefulness-feedback event for a memory and nudge its trust prior
@@ -279,10 +284,12 @@ enum WriteCommand {
     Scrub {
         reply: oneshot::Sender<Result<rb_store::ScrubOutcome>>,
     },
+    RetryCleanup {
+        reply: oneshot::Sender<Result<rb_types::WalCheckpointOutcome>>,
+    },
     /// One bounded retention/forget pass (retention PRD RET-2/RET-3). The
-    /// writer recomputes the SAME candidate query the dry-run showed on its
-    /// own connection immediately before mutating, so preview and mutation
-    /// cannot drift (no interleaving exists on the single writer). The store
+    /// writer selects a fresh batch, then rechecks eligibility in each
+    /// item's transaction in case another connection intervened. The store
     /// enforces every guard (off-by-default, floor + author prior, protected
     /// tags, contested exclusion); the arm publishes per-memory `Archived`
     /// events stamped with each item's own oplog seq.
@@ -312,13 +319,12 @@ enum WriteCommand {
     /// `Error::StalePlan`.
     ReviewMerge {
         namespace: Namespace,
-        a: MemoryId,
-        b: MemoryId,
+        originals: Box<[MemoryNote; 2]>,
         min_similarity: f32,
         note: Box<MemoryNote>,
         embedding: Option<Vec<f32>>,
         details: String,
-        allow_curated_supersede: bool,
+        explicit: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Stamp `reviewed_at` + append the `review_resolve` oplog row (REV-4)
@@ -399,6 +405,9 @@ pub struct StoreHandle {
     queue_metrics: Arc<WriterQueueMetricState>,
     read_metrics: Arc<ReadPoolMetricState>,
     read_pool_capacity: usize,
+    pub(crate) audit_timeout: std::time::Duration,
+    #[cfg(test)]
+    audit_pause: Option<(AuditPoint, Arc<AuditPause>)>,
 }
 
 /// Buffered access-tracking state shared by every [`StoreHandle`] clone.
@@ -440,7 +449,7 @@ struct ReadPool {
 struct ReadPoolStores {
     stores: Mutex<Vec<SqliteStore>>,
     // Declared after the stores so they close before this lock releases.
-    _database_guard: Option<Arc<DatabaseGuard>>,
+    database_guard: Option<Arc<DatabaseGuard>>,
 }
 
 impl ReadPool {
@@ -459,7 +468,7 @@ impl ReadPool {
             permits: Arc::new(Semaphore::new(size)),
             stores: Arc::new(ReadPoolStores {
                 stores: Mutex::new(stores),
-                _database_guard: database_guard,
+                database_guard,
             }),
         })
     }
@@ -510,6 +519,16 @@ impl Drop for PoolGuard {
 }
 
 impl StoreHandle {
+    async fn insert_link(&self, link: rb_types::MemoryLink, origin: LinkOrigin) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::AddLink {
+            link: Box::new(link),
+            origin,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     /// Start the writer thread and open the read pool without binding an
     /// embedding-model identity (test seam; no model invariant enforced).
     pub fn start(db_path: PathBuf, embedding_dim: usize, read_pool_size: usize) -> Result<Self> {
@@ -642,6 +661,9 @@ impl StoreHandle {
             queue_metrics: Arc::new(WriterQueueMetricState::default()),
             read_metrics: Arc::new(ReadPoolMetricState::default()),
             read_pool_capacity: read_pool_size.max(1),
+            audit_timeout: DEFAULT_AUDIT_TIMEOUT,
+            #[cfg(test)]
+            audit_pause: None,
         })
     }
 
@@ -725,17 +747,25 @@ impl StoreHandle {
         top_limit: usize,
         retention: Option<rb_types::RetentionPolicy>,
     ) -> Result<rb_types::MemoryStats> {
-        self.with_read(move |store| {
-            store.namespace_stats(
-                &namespace,
-                window_days,
-                &model,
-                &input_version,
-                top_limit,
-                retention.as_ref(),
-            )
-        })
-        .await
+        let mut stats = self
+            .with_read(move |store| {
+                store.namespace_stats(
+                    &namespace,
+                    window_days,
+                    &model,
+                    &input_version,
+                    top_limit,
+                    retention.as_ref(),
+                )
+            })
+            .await?;
+        stats.db_file_identity = self
+            .pool
+            .stores
+            .database_guard
+            .as_ref()
+            .map(|guard| guard.file_identity);
+        Ok(stats)
     }
 
     /// Decision-history timeline for one memory (PRD 2026-07-02). Goes
@@ -784,7 +814,7 @@ impl StoreHandle {
             writer_ops: _writer_ops,
             queue_metrics: _queue_metrics,
             read_metrics: _read_metrics,
-            read_pool_capacity: _read_pool_capacity,
+            ..
         } = self;
 
         if !shutting_down.swap(true, Ordering::SeqCst) {
@@ -1012,7 +1042,6 @@ impl StoreHandle {
         F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
     {
         let permits = Arc::clone(&self.pool.permits);
-        let stores = Arc::clone(&self.pool.stores);
         let saturated = permits.available_permits() == 0;
         let wait_started = std::time::Instant::now();
         let permit = permits
@@ -1020,7 +1049,6 @@ impl StoreHandle {
             .await
             .map_err(|_| Error::Storage("read pool closed".to_string()))?;
         let wait_ns = u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
         if saturated {
             self.read_metrics.saturated.fetch_add(1, Ordering::Relaxed);
             self.read_metrics
@@ -1031,10 +1059,36 @@ impl StoreHandle {
                 .fetch_max(wait_ns, Ordering::Relaxed);
         }
 
+        self.read_with_permit(permit, f).await
+    }
+
+    /// Never queue optional evidence behind a required read. Timing out
+    /// abandons the reply, not the permit owned by an in-flight SQLite call.
+    async fn try_audit<T, F>(&self, f: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.pool.permits).try_acquire_owned().ok()?;
+        tokio::time::timeout(self.audit_timeout, self.read_with_permit(permit, f))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    async fn read_with_permit<T, F>(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
+    {
+        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
+        let stores = Arc::clone(&self.pool.stores);
         tokio::task::spawn_blocking(move || {
-            // The semaphore permit is held for the lifetime of this closure.
-            // If the task is cancelled the permit is dropped; that is fine
-            // because spawn_blocking tasks run to completion.
+            // Cancellation must not release admission before the guard returns.
             let _permit = permit;
 
             let store =
@@ -1048,10 +1102,14 @@ impl StoreHandle {
                 pool: Arc::clone(&stores),
             };
 
-            // Safety: guard.store is Some; we set it back to None in Drop.
-            let result = f(guard.store.as_ref().ok_or_else(|| {
+            let reader = guard.store.as_ref().ok_or_else(|| {
                 Error::Storage("pool guard store unexpectedly missing".to_string())
-            })?);
+            })?;
+            // A stale middle read would invalidate even matching audit endpoints.
+            if !reader.is_autocommit() {
+                return Err(Error::Storage("read pool inherited a transaction".into()));
+            }
+            let result = f(reader);
             // Explicit drop to be clear about ordering (not strictly necessary).
             drop(guard);
             result
@@ -1246,8 +1304,9 @@ impl StoreHandle {
         id: MemoryId,
         threshold: f32,
         limit: usize,
+        intent: rb_store::DuplicateIntent,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        self.with_read(move |store| store.equivalent_duplicates(&ns, &id, threshold, limit))
+        self.with_read(move |store| store.equivalent_duplicates(&ns, &id, threshold, limit, intent))
             .await
     }
 
@@ -1266,27 +1325,21 @@ impl StoreHandle {
             .map(|_| ())
     }
 
-    /// Collapse only proven duplicates, rechecked in the writer transaction.
-    /// Preserved pairs return `None`; successful receipts name the actual survivor.
-    pub async fn supersede_duplicate(
-        &self,
-        namespace: Namespace,
-        old: MemoryId,
-        new: MemoryId,
-    ) -> Result<Option<rb_store::DuplicateSupersede>> {
-        self.supersede_inner(namespace, old, new, SupersedeMode::Duplicate)
-            .await
-    }
-
     /// A key acquired after planning must invalidate the retirement, not reverse it.
     pub(crate) async fn supersede_duplicate_planned(
         &self,
         namespace: Namespace,
         old: MemoryId,
         new: MemoryId,
+        threshold: f32,
     ) -> Result<Option<rb_store::DuplicateSupersede>> {
-        self.supersede_inner(namespace, old, new, SupersedeMode::PlannedDuplicate)
-            .await
+        self.supersede_inner(
+            namespace,
+            old,
+            new,
+            SupersedeMode::PlannedDuplicate(threshold),
+        )
+        .await
     }
 
     async fn supersede_inner(
@@ -1351,6 +1404,13 @@ impl StoreHandle {
             .map_err(|_| Error::Storage("writer thread unavailable".to_string()))?;
         rx.await
             .map_err(|_| Error::Storage("writer dropped reply".to_string()))?
+    }
+
+    /// Request a checkpoint only: no retention policy, audit or event.
+    pub async fn retry_cleanup(&self) -> Result<rb_types::WalCheckpointOutcome> {
+        let (reply, rx) = oneshot::channel();
+        self.send_write(WriteCommand::RetryCleanup { reply }, rx)
+            .await
     }
 
     /// The forget plan (dry-run, RET-2): the exact candidate set one sweep
@@ -1459,13 +1519,12 @@ impl StoreHandle {
     pub async fn review_merge(
         &self,
         namespace: Namespace,
-        a: MemoryId,
-        b: MemoryId,
+        originals: [MemoryNote; 2],
         min_similarity: f32,
         note: MemoryNote,
         embedding: Option<Vec<f32>>,
         details: String,
-        allow_curated_supersede: bool,
+        explicit: bool,
     ) -> Result<()> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(Error::Storage("writer thread unavailable".to_string()));
@@ -1474,13 +1533,12 @@ impl StoreHandle {
         self.writer_tx
             .send(WriteCommand::ReviewMerge {
                 namespace,
-                a,
-                b,
+                originals: Box::new(originals),
                 min_similarity,
                 note: Box::new(note),
                 embedding,
                 details,
-                allow_curated_supersede,
+                explicit,
                 reply,
             })
             .await
@@ -1948,7 +2006,7 @@ fn writer_loop(
                     break;
                 }
             }
-            WriteCommand::InsertKeyed {
+            WriteCommand::InsertWithReceipt {
                 note,
                 embedding,
                 supersedes,
@@ -1964,20 +2022,24 @@ fn writer_loop(
                     embedding_dim,
                     embedding_model.as_deref(),
                     |s| {
-                        written = Some(s.insert_memory_keyed(
-                            &note,
-                            embedding.as_deref(),
-                            supersedes.as_ref().map(|(old, allow)| (old, *allow)),
-                            &key,
-                            chrono::Utc::now().timestamp(),
-                        )?);
+                        let supersedes = supersedes.as_ref().map(|(old, allow)| (old, *allow));
+                        written = Some(match key {
+                            Some(key) => s.insert_memory_keyed(
+                                &note,
+                                embedding.as_deref(),
+                                supersedes,
+                                &key,
+                                chrono::Utc::now().timestamp(),
+                            )?,
+                            None => s.insert_hook(&note, embedding.as_deref(), supersedes)?,
+                        });
                         Ok(())
                     },
                 );
                 let writer_usable = report.writer_usable;
                 let result = report.result.and_then(|()| {
                     written.ok_or_else(|| {
-                        Error::Storage("keyed write completed without an outcome".to_string())
+                        Error::Storage("remember completed without an outcome".to_string())
                     })
                 });
                 match result {
@@ -2177,13 +2239,20 @@ fn writer_loop(
                     break;
                 }
             }
-            WriteCommand::AddLink { link, reply } => {
+            WriteCommand::AddLink {
+                link,
+                origin,
+                reply,
+            } => {
                 let report = run_store_op(
                     &mut store,
                     &db_path,
                     embedding_dim,
                     embedding_model.as_deref(),
-                    |s| s.add_link(&link),
+                    |s| match origin {
+                        LinkOrigin::Authored => s.add_link(&link),
+                        LinkOrigin::Generated => s.add_generated_link(&link),
+                    },
                 );
                 let writer_usable = report.writer_usable;
                 let _ = reply.send(report.result);
@@ -2391,12 +2460,10 @@ fn writer_loop(
                     embedding_model.as_deref(),
                     |s| {
                         match mode {
-                            SupersedeMode::Duplicate => {
-                                applied = s.supersede_duplicate(&namespace, &old, &new)?;
-                                return Ok(());
-                            }
-                            SupersedeMode::PlannedDuplicate => {
-                                applied = s.supersede_duplicate_planned(&namespace, &old, &new)?;
+                            SupersedeMode::PlannedDuplicate(threshold) => {
+                                applied = s.supersede_duplicate_planned(
+                                    &namespace, &old, &new, threshold,
+                                )?;
                                 return Ok(());
                             }
                             SupersedeMode::Direct => {}
@@ -2509,6 +2576,25 @@ fn writer_loop(
                     break;
                 }
             }
+            WriteCommand::RetryCleanup { reply } => {
+                let mut checkpoint = None;
+                let report = run_store_op(
+                    &mut store,
+                    &db_path,
+                    embedding_dim,
+                    embedding_model.as_deref(),
+                    |s| {
+                        checkpoint = Some(s.truncate_wal()?);
+                        Ok(())
+                    },
+                );
+                let _ = reply.send(report.result.and_then(|()| {
+                    checkpoint.ok_or_else(|| Error::Storage("checkpoint result missing".into()))
+                }));
+                if !report.writer_usable {
+                    break;
+                }
+            }
             WriteCommand::Scrub { reply } => {
                 // No MemoryChanged events: scrub rewrites text in place but
                 // publishes no per-memory change (subscribers are not a
@@ -2575,11 +2661,8 @@ fn writer_loop(
                     // OWN oplog seq: stamping the batch-final seq on every
                     // event would let a subscriber cursor past an item it
                     // never received.
-                    for id in effects.archived_ids.into_iter().chain(effects.purged_ids) {
-                        let seq = store
-                            .as_ref()
-                            .and_then(|s| s.latest_oplog_seq_for(&id).ok())
-                            .flatten();
+                    for (id, position) in effects.committed {
+                        let seq = Some(position);
                         publish_change(
                             &events,
                             MemoryChanged {
@@ -2637,55 +2720,52 @@ fn writer_loop(
             }
             WriteCommand::ReviewMerge {
                 namespace,
-                a,
-                b,
+                originals,
                 min_similarity,
                 note,
                 embedding,
                 details,
-                allow_curated_supersede,
+                explicit,
                 reply,
             } => {
+                let mut positions = None;
                 let report = run_store_op(
                     &mut store,
                     &db_path,
                     embedding_dim,
                     embedding_model.as_deref(),
                     |s| {
-                        s.review_merge(
+                        positions = Some(s.review_merge(
                             &namespace,
-                            &a,
-                            &b,
+                            &originals[0],
+                            &originals[1],
                             min_similarity,
                             &note,
                             embedding.as_deref(),
                             &details,
-                            allow_curated_supersede,
+                            explicit,
                             chrono::Utc::now(),
-                        )
+                        )?);
+                        Ok(())
                     },
                 );
-                let merged = report.result.is_ok();
                 let writer_usable = report.writer_usable;
                 let _ = reply.send(report.result);
-                if merged {
-                    // Subscribers observe the merge as one Created (the
-                    // combined memory) plus two Archived events, each stamped
-                    // with its own oplog seq (the retention-sweep rule).
-                    publish_change_stamped(
-                        &events,
-                        store.as_ref(),
-                        note.id.clone(),
-                        namespace.clone(),
-                        ChangeKind::Created,
-                    );
-                    for old in [a, b] {
-                        publish_change_stamped(
+                if let Some([created, first, second]) = positions {
+                    let [left, right] = *originals;
+                    for (id, kind, seq) in [
+                        (note.id, ChangeKind::Created, created),
+                        (left.id, ChangeKind::Archived, first),
+                        (right.id, ChangeKind::Archived, second),
+                    ] {
+                        publish_change(
                             &events,
-                            store.as_ref(),
-                            old,
-                            namespace.clone(),
-                            ChangeKind::Archived,
+                            MemoryChanged {
+                                id,
+                                namespace: namespace.clone(),
+                                kind,
+                                seq: Some(seq),
+                            },
                         );
                     }
                 }
@@ -2833,6 +2913,14 @@ fn writer_loop(
 
 #[async_trait]
 impl MemoryBackend for StoreHandle {
+    async fn recall_revision(&self) -> Result<Option<u64>> {
+        Ok(self.try_audit(SqliteStore::recall_revision).await)
+    }
+
+    async fn recall_snapshot(&self, ns: Namespace) -> Result<Option<rb_types::CorpusSnapshot>> {
+        Ok(self.try_audit(move |s| s.recall_snapshot(&ns)).await)
+    }
+
     async fn corpus_snapshot(&self, ns: Namespace) -> Result<Option<rb_types::CorpusSnapshot>> {
         self.with_read(move |store| store.corpus_snapshot(&ns).map(Some))
             .await
@@ -2883,15 +2971,15 @@ impl MemoryBackend for StoreHandle {
         .await
     }
 
-    async fn write_keyed(
+    async fn write_with_receipt(
         &self,
         note: MemoryNote,
         embedding: Option<Vec<f32>>,
         supersedes: Option<(MemoryId, bool)>,
-        key: rb_types::RequestKey,
+        key: Option<rb_types::RequestKey>,
     ) -> Result<rb_types::KeyedWrite> {
         let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::InsertKeyed {
+        let cmd = WriteCommand::InsertWithReceipt {
             note: Box::new(note),
             embedding,
             supersedes,
@@ -2924,6 +3012,10 @@ impl MemoryBackend for StoreHandle {
         limit: usize,
         filter: rb_types::RecallFilter,
     ) -> Result<Vec<(MemoryId, f32)>> {
+        #[cfg(test)]
+        if let Some((AuditPoint::BeforeVector, pause)) = &self.audit_pause {
+            pause.wait().await;
+        }
         self.with_read(move |store| store.vector_search_filtered(&ns, &embedding, limit, &filter))
             .await
     }
@@ -2987,12 +3079,11 @@ impl MemoryBackend for StoreHandle {
     }
 
     async fn add_link(&self, link: rb_types::MemoryLink) -> Result<()> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::AddLink {
-            link: Box::new(link),
-            reply,
-        };
-        self.send_write(cmd, rx).await
+        self.insert_link(link, LinkOrigin::Authored).await
+    }
+
+    async fn add_generated_link(&self, link: rb_types::MemoryLink) -> Result<()> {
+        self.insert_link(link, LinkOrigin::Generated).await
     }
 
     async fn record_feedback(
@@ -3045,6 +3136,10 @@ impl MemoryBackend for StoreHandle {
         ns: Namespace,
         ids: Vec<MemoryId>,
     ) -> Result<std::collections::HashSet<MemoryId>> {
+        #[cfg(test)]
+        if let Some((AuditPoint::BeforeDispute, pause)) = &self.audit_pause {
+            pause.wait().await;
+        }
         self.with_read(move |store| store.active_contradicts(&ns, &ids))
             .await
     }
@@ -3095,6 +3190,33 @@ impl MemoryBackend for StoreHandle {
             reply,
         };
         self.send_write(cmd, rx).await
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum AuditPoint {
+    BeforeVector,
+    BeforeDispute,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AuditPause {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl AuditPause {
+    async fn wait(&self) {
+        self.entered.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), self.release.notified())
+                .await
+                .is_ok(),
+            "audit writer did not release read"
+        );
     }
 }
 
@@ -3692,6 +3814,50 @@ mod tests {
     /// A refused automatic collapse commits no mutation and publishes no false
     /// archive; the genuine duplicate still commits and publishes through the writer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keyed_hook_replay_after_lost_reply_preserves_one_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = StoreHandle::start(dir.path().join("lost.db"), DIM, 2).unwrap();
+        let ns = Namespace::Global;
+        let mut incoming = note(&ns, "hook capture");
+        incoming.origin_source = Some("hook".into());
+        let mut holder = incoming.clone();
+        holder.id = MemoryId::new();
+        holder.human_curated = true;
+        let kept = holder.id.clone();
+        handle.write(holder, Some(vec![1.; DIM])).await.unwrap();
+        let key = rb_types::RequestKey::new("lost".into(), b"hook").unwrap();
+        let (reply, rx) = oneshot::channel();
+        drop(rx);
+        let mut events = handle.subscribe();
+        handle
+            .writer_tx
+            .send(WriteCommand::InsertWithReceipt {
+                note: Box::new(incoming.clone()),
+                embedding: Some(vec![1.; DIM]),
+                supersedes: None,
+                key: Some(key.clone()),
+                reply,
+            })
+            .await
+            .unwrap();
+        let recorded = handle
+            .write_with_receipt(incoming.clone(), Some(vec![1.; DIM]), None, Some(key))
+            .await
+            .unwrap();
+        assert_eq!(recorded, rb_types::KeyedWrite::Replay(kept.clone()));
+        let stored = handle.get(ns, incoming.id.clone()).await.unwrap().unwrap();
+        assert_eq!(stored.superseded_by, Some(kept));
+        handle.shutdown().await;
+        let emitted: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| e.id == incoming.id)
+            .collect();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].kind, ChangeKind::Created);
+        assert_eq!(emitted[1].kind, ChangeKind::Archived);
+        assert!(emitted[0].seq.unwrap() < emitted[1].seq.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn store_handle_automatic_duplicate_guard_preserves_events_and_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let handle = StoreHandle::start(dir.path().join("duplicates.db"), DIM, 2).unwrap();
@@ -3708,20 +3874,21 @@ mod tests {
             foreign.id.clone(),
         );
         let mut events = handle.subscribe();
-        for memory in [a, b, duplicate, foreign] {
+        for mut memory in [a, b, duplicate, foreign] {
+            memory.origin_source = Some("hook".into());
             handle.write(memory, Some(vec![1.0; DIM])).await.unwrap();
         }
         assert!(handle
-            .supersede_duplicate(ns.clone(), a_id.clone(), b_id.clone())
+            .supersede_duplicate_planned(ns.clone(), a_id.clone(), b_id.clone(), 0.95)
             .await
             .unwrap()
             .is_none());
         assert!(matches!(
-            handle.supersede_duplicate(ns.clone(), a_id.clone(), foreign_id.clone()).await,
+            handle.supersede_duplicate_planned(ns.clone(), a_id.clone(), foreign_id.clone(), 0.95).await,
             Err(Error::NotFound(id)) if id == foreign_id
         ));
         assert!(handle
-            .supersede_duplicate(ns.clone(), a_id.clone(), duplicate_id.clone())
+            .supersede_duplicate_planned(ns.clone(), a_id.clone(), duplicate_id.clone(), 0.95)
             .await
             .unwrap()
             .is_some());
@@ -3761,7 +3928,8 @@ mod tests {
         let b = note(&ns, "Production uses PostgreSQL; SQLite is only for tests.");
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         let mut events = handle.subscribe();
-        for memory in [a, b] {
+        for mut memory in [a, b] {
+            memory.origin_source = Some("hook".into());
             handle.write(memory, Some(vec![1.0; DIM])).await.unwrap();
         }
         // The maintenance plan chose B before the user protected A.
@@ -3777,7 +3945,7 @@ mod tests {
             .await
             .unwrap();
         let receipt = handle
-            .supersede_duplicate(ns.clone(), a_id.clone(), b_id.clone())
+            .supersede_duplicate_planned(ns.clone(), a_id.clone(), b_id.clone(), 0.95)
             .await
             .unwrap()
             .unwrap();
@@ -4406,6 +4574,406 @@ mod tests {
         handle.shutdown().await;
     }
 
+    fn audit_handle(db: PathBuf, readers: usize) -> StoreHandle {
+        let mut handle = StoreHandle::start(db, DIM, readers).unwrap();
+        // Stable-snapshot assertions should not measure blocking-pool scheduling.
+        handle.audit_timeout = std::time::Duration::from_secs(5);
+        handle
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recall_audit_exhaustion_never_suppresses_search_or_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.db");
+        let h = audit_handle(db.clone(), 1);
+        let ns = Namespace::Global;
+        let a = note(&ns, "audit evidence");
+        h.write(a.clone(), None).await.unwrap();
+        let engine = rb_engine::MemoryEngine::new(
+            h.clone(),
+            rb_embed::DeterministicProvider::new(DIM),
+            ns.clone(),
+        )
+        .with_fixed_now(a.created_at);
+        let read = || async {
+            engine
+                .recall_with_status("audit evidence", 1, &Default::default())
+                .await
+                .unwrap()
+        };
+        let before = read().await;
+        assert!(before.snapshot.is_some());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute("UPDATE recall_revision SET revision=?1", [i64::MAX])
+            .unwrap();
+        for i in 0..2 {
+            if i > 0 {
+                h.write(
+                    note(&Namespace::Project("foreign".into()), "another edit"),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            let out = read().await;
+            assert!(out.snapshot.is_none());
+            assert_eq!(out.results[0].memory.id, a.id);
+            assert_eq!(out.results[0].score, before.results[0].score);
+            assert_eq!(out.results[0].channels, before.results[0].channels);
+        }
+        h.flush_accesses().await.unwrap();
+        assert_eq!(h.get(ns, a.id).await.unwrap().unwrap().access_count, 3);
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recall_audit_cancelled_probe_keeps_permit_and_recovers() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let h = audit_handle(dir.path().join("audit.db"), 1);
+        let ns = Namespace::Global;
+        let deadline = Duration::from_secs(2);
+        let (entered, started) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let probe = {
+            let mut h = h.clone();
+            h.audit_timeout = DEFAULT_AUDIT_TIMEOUT;
+            tokio::spawn(async move {
+                h.try_audit(move |s| {
+                    let token = s.recall_revision()?;
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(deadline).unwrap();
+                    Ok(token)
+                })
+                .await
+            })
+        };
+        tokio::time::timeout(deadline, started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(deadline, probe)
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
+        assert_eq!(h.pool.permits.available_permits(), 0);
+        assert_eq!(
+            tokio::time::timeout(deadline, h.recall_revision())
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            tokio::time::timeout(deadline, h.recall_snapshot(ns.clone()))
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
+        h.write(note(&ns, "after timeout"), None).await.unwrap();
+        release.send(()).unwrap();
+        // Mandatory reads still use normal admission, waiting for guard return.
+        let latest = tokio::time::timeout(deadline, h.with_read(|s| s.recall_revision()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(latest > 0);
+        assert_eq!(h.recall_revision().await.unwrap(), Some(latest));
+        assert_eq!(h.read_pool_len_for_test().await, 1);
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recall_audit_between_channels_and_before_last_dispute() {
+        use rb_embed::{DeterministicProvider, EmbedKind, EmbeddingProvider};
+        let query = "separate query";
+        for readers in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = audit_handle(dir.path().join("audit.db"), readers);
+            let provider = DeterministicProvider::new(DIM);
+            let v = provider
+                .embed(&[query.into()], EmbedKind::Query)
+                .await
+                .unwrap()
+                .remove(0);
+            let mut second = v.clone();
+            second[0] += 0.25;
+            let ns = Namespace::Global;
+            let a = note(&ns, "first");
+            let b = note(&ns, "second");
+            h.write(a.clone(), Some(v.clone())).await.unwrap();
+            h.write(b.clone(), Some(second)).await.unwrap();
+            let engine = |h| {
+                rb_engine::MemoryEngine::new(h, DeterministicProvider::new(DIM), ns.clone())
+                    .with_fixed_now(chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap())
+                    .with_score_floor(0.0)
+                    .with_abstain_threshold(None)
+            };
+            let stable = engine(h.clone());
+            let read = || async {
+                stable
+                    .recall_with_status(query, 1, &Default::default())
+                    .await
+                    .unwrap()
+            };
+            let first = read().await;
+            assert_eq!(first.results[0].memory.id, a.id);
+            let before = first.snapshot.expect("stable hit");
+            for point in [AuditPoint::BeforeVector, AuditPoint::BeforeDispute] {
+                let pause = Arc::new(AuditPause::default());
+                h.audit_pause = Some((point, pause.clone()));
+                let racing = engine(h.clone());
+                let run = async {
+                    racing
+                        .recall_with_status(query, 1, &Default::default())
+                        .await
+                        .unwrap()
+                };
+                let writer = async {
+                    pause.entered.notified().await;
+                    match point {
+                        AuditPoint::BeforeVector => h
+                            .update_vector(
+                                a.id.clone(),
+                                v.iter().map(|x| -x).collect(),
+                                a.embedding_model.clone(),
+                                a.embedding_input_version.clone(),
+                                (&a).into(),
+                            )
+                            .await
+                            .unwrap(),
+                        AuditPoint::BeforeDispute => h
+                            .add_link(rb_types::MemoryLink {
+                                source_id: a.id.clone(),
+                                target_id: b.id.clone(),
+                                link_type: rb_types::LinkType::Contradicts,
+                                strength: 1.,
+                                reason: String::new(),
+                                created_at: a.created_at,
+                            })
+                            .await
+                            .unwrap(),
+                    }
+                    pause.release.notify_one();
+                };
+                let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(run, writer)
+                })
+                .await
+                .unwrap();
+                assert!(
+                    out.snapshot.is_none(),
+                    "overlap must not certify a mixed view"
+                );
+                assert_eq!(out.results[0].memory.id, b.id);
+                assert_eq!(
+                    out.results[0].memory.contested,
+                    matches!(point, AuditPoint::BeforeDispute)
+                );
+                let after = read().await;
+                assert_eq!(after.results[0].memory.id, b.id);
+                assert!(after.snapshot.unwrap().generation > before.generation);
+            }
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recall_audit_after_ranking_foreign_commit_or_pool_pressure() {
+        use std::time::Duration;
+        struct PausedRepo(
+            tokio::sync::Notify,
+            std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        );
+        impl rb_engine::RepoStateProvider for PausedRepo {
+            fn snapshot(&self) -> Option<rb_types::RepoSnapshot> {
+                self.0.notify_one();
+                self.1
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Some(rb_types::RepoSnapshot::at("bbbbbbbb"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let h = audit_handle(dir.path().join("audit.db"), 1);
+        let ns = Namespace::Global;
+        let a = note(&ns, "ranked evidence");
+        h.write(a.clone(), None).await.unwrap();
+        let engine = || {
+            rb_engine::MemoryEngine::new(
+                h.clone(),
+                rb_embed::DeterministicProvider::new(DIM),
+                ns.clone(),
+            )
+        };
+        let stable = engine().with_abstain_threshold(Some(1.0));
+        let refusal = || async {
+            stable
+                .recall_with_status("ranked evidence", 1, &Default::default())
+                .await
+                .unwrap()
+        };
+        let initial = refusal().await;
+        assert_eq!(
+            initial.abstained,
+            Some(rb_types::AbstainReason::BelowThreshold)
+        );
+        let before = initial.snapshot.expect("stable refusal");
+        for i in 0..4 {
+            let (release, rx) = std::sync::mpsc::channel();
+            let repo = Arc::new(PausedRepo(Default::default(), std::sync::Mutex::new(rx)));
+            let e = engine()
+                .with_abstain_threshold(Some(1.0))
+                .with_repo_state_provider(repo.clone());
+            let read = async {
+                e.recall_with_status(
+                    if i == 0 { "absent" } else { "ranked evidence" },
+                    1,
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+            };
+            let writer = async {
+                repo.0.notified().await;
+                let permit = if i == 0 {
+                    // No candidates: the next read is the optional closing probe.
+                    Some(h.pool.permits.clone().try_acquire_owned().unwrap())
+                } else {
+                    h.write(
+                        note(&Namespace::Project("other".into()), &format!("foreign {i}")),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    None
+                };
+                release.send(()).unwrap();
+                permit
+            };
+            let (out, held) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(read, writer) })
+                    .await
+                    .unwrap();
+            drop(held);
+            assert_eq!(
+                out.abstained,
+                if i == 0 {
+                    Some(rb_types::AbstainReason::NoCandidates)
+                } else {
+                    initial.abstained
+                }
+            );
+            assert!(out.snapshot.is_none());
+        }
+        let after = refusal().await.snapshot.unwrap();
+        assert_eq!(after.memories, 1);
+        assert_eq!(after.last_write_epoch_s, before.last_write_epoch_s);
+        assert!(after.generation > before.generation);
+        assert_eq!(h.pending_access_len_for_test().await, 0);
+        h.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "paired local audit measurements; run with --ignored --nocapture"]
+    async fn ranked_probe_measurement() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("audit.db");
+        let start = Instant::now();
+        let handle = StoreHandle::start(db.clone(), DIM, 2).unwrap();
+        let cold = start.elapsed();
+        let ns = Namespace::Project("measure".into());
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let engine = rb_engine::MemoryEngine::new(
+            handle.clone(),
+            crate::SharedEmbedder::new(rb_embed::DeterministicProvider::new(DIM)),
+            ns.clone(),
+        )
+        .with_fixed_now(now);
+        let mut anchor =
+            rb_types::MemoryAnchor::new(rb_types::AnchorKind::File, "src/db.rs").unwrap();
+        anchor.file_hash = Some("a".repeat(64));
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        let mut verified = 0;
+        for i in 0..32 {
+            let mut m = note(&ns, &format!("database checkpoint policy {i}"));
+            m.created_at = now;
+            m.updated_at = now;
+            m.anchors.push(anchor.clone());
+            let t = Instant::now();
+            handle.write(m.clone(), Some(vec![0.1; DIM])).await.unwrap();
+            handle
+                .update_vector(
+                    m.id.clone(),
+                    vec![0.2; DIM],
+                    m.embedding_model.clone(),
+                    m.embedding_input_version.clone(),
+                    (&m).into(),
+                )
+                .await
+                .unwrap();
+            handle
+                .record_feedback(
+                    ns.clone(),
+                    m.id.clone(),
+                    rb_types::FeedbackKind::Helpful,
+                    None,
+                )
+                .await
+                .unwrap();
+            let observation = rb_types::AnchorObservation::of(
+                m.id,
+                &anchor,
+                rb_types::AnchorStatus::Missing,
+                None,
+                None,
+            );
+            handle
+                .record_anchor_observations(
+                    ns.clone(),
+                    vec![observation],
+                    rb_types::ObservedRepoState {
+                        head_commit: Some("head".into()),
+                        worktree_clean: true,
+                    },
+                )
+                .await
+                .unwrap();
+            handle
+                .write(
+                    note(&Namespace::Global, &format!("foreign checkpoint {i}")),
+                    None,
+                )
+                .await
+                .unwrap();
+            writes.push(t.elapsed());
+            let t = Instant::now();
+            let result = engine
+                .recall_with_status("database checkpoint", 3, &Default::default())
+                .await
+                .unwrap();
+            reads.push(t.elapsed());
+            assert!(
+                !result.results.is_empty()
+                    && result.results.iter().all(|r| r.memory.namespace == ns)
+            );
+            verified += usize::from(result.snapshot.is_some());
+        }
+        reads.sort_unstable();
+        writes.sort_unstable();
+        eprintln!("cold={cold:?} recall={:?}/{:?} write_batch={:?}/{:?} verified={verified}/32 pool={:?} ops={} db={} wal={}", reads[15], reads[30], writes[15], writes[30], handle.read_pool_metrics(), handle.writer_ops_count(), db.metadata().unwrap().len(), db.with_extension("db-wal").metadata().unwrap().len());
+        handle.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn recall_issues_zero_writer_ops_and_defers_access_bumps() {
         // W1.8 / Phase 1 gate: a full hybrid recall through the real engine
@@ -4416,7 +4984,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("rb.db");
-        let handle = StoreHandle::start(db, DIM, 2).unwrap();
+        let handle = audit_handle(db, 2);
         let ns = Namespace::Project("zero-writer-recall".to_string());
 
         let a = note(&ns, "writer thread serializes mutations");
@@ -4432,14 +5000,21 @@ mod tests {
         );
 
         let ops_before = handle.writer_ops_count();
-        let results = engine
-            .recall(
+        let outcome = engine
+            .recall_with_status(
                 "writer thread mutations",
                 5,
                 &rb_types::RecallFilter::default(),
             )
             .await
             .unwrap();
+        let results = outcome.results;
+        let snapshot = outcome.snapshot.unwrap();
+        assert_eq!(snapshot.memories, 2);
+        assert_eq!(
+            handle.recall_revision().await.unwrap(),
+            Some(snapshot.generation)
+        );
         assert!(!results.is_empty(), "keyword overlap must return results");
         assert_eq!(
             handle.writer_ops_count(),
@@ -4460,6 +5035,21 @@ mod tests {
         handle.flush_accesses().await.unwrap();
         let flushed = handle.get(ns.clone(), aid).await.unwrap().unwrap();
         assert_eq!(flushed.access_count, 1, "flush applied the buffered bump");
+        assert_eq!(
+            handle.recall_snapshot(ns.clone()).await.unwrap(),
+            Some(snapshot)
+        );
+        for hit in results {
+            assert_eq!(
+                handle
+                    .get(ns.clone(), hit.memory.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .access_count,
+                1
+            );
+        }
         assert!(flushed.last_accessed_at.is_some());
         assert_eq!(
             handle.writer_ops_count(),
@@ -4690,6 +5280,108 @@ mod tests {
         handle.shutdown().await;
     }
 
+    #[test]
+    fn retry_cleanup_surfaces_checkpoint_execution_error_on_locked_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let mut writer = Some(SqliteStore::open(&path, DIM).unwrap());
+        let report = run_store_op(&mut writer, &path, DIM, None, |store| {
+            store.leave_transaction_open_for_test()?;
+            store.truncate_wal().map(|_| ())
+        });
+        assert!(report
+            .result
+            .unwrap_err()
+            .to_string()
+            .contains("checkpoint"));
+        assert!(report.writer_usable);
+        assert!(writer.unwrap().truncate_wal().unwrap().complete(false));
+    }
+
+    async fn next_retention_event(
+        events: &mut broadcast::Receiver<MemoryChanged>,
+    ) -> MemoryChanged {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                // Seed writes can acknowledge before their Created event reaches subscribers.
+                if event.kind != ChangeKind::Created {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("retention must publish an archive event")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_cleanup_preserves_partial_pass_and_subscriber_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("partial.db");
+        let handle = StoreHandle::start(db.clone(), DIM, 1).unwrap();
+        let ns = Namespace::Project("partial".into());
+        // Force the ordering that also occurs when a seed write replies before publication.
+        let mut events = handle.subscribe();
+        let mut ids = Vec::new();
+        for days in [90, 80, 70] {
+            let mut m = note(&ns, &format!("old {days}"));
+            m.created_at = chrono::Utc::now() - chrono::Duration::days(days);
+            ids.push(m.id.clone());
+            handle.write(m, None).await.unwrap();
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER stop_item BEFORE DELETE ON memories
+            WHEN OLD.memory_id='{}' BEGIN SELECT RAISE(ABORT,'secret-sentinel'); END;",
+            ids[1]
+        ))
+        .unwrap();
+        let cursor = handle
+            .oplog_changes_since(ns.clone(), 0, 100)
+            .await
+            .unwrap()
+            .last_seq;
+        let policy = rb_types::RetentionPolicy {
+            enabled: true,
+            max_age_days: Some(30),
+            ..Default::default()
+        };
+        let out = handle
+            .retention_sweep(ns.clone(), policy, rb_types::ForgetMode::Hard)
+            .await
+            .unwrap();
+        assert_eq!((out.purged, out.remaining), (1, 2));
+        assert!(out.failure.is_some_and(
+            |msg| msg.contains(&ids[1].to_string()) && !msg.contains("secret-sentinel")
+        ));
+        assert!(out.wal_checkpoint.unwrap().complete(false));
+        let live = next_retention_event(&mut events).await;
+        assert_eq!(live.id, ids[0]);
+        assert_eq!(live.kind, ChangeKind::Archived);
+        let replay = handle
+            .oplog_changes_since(ns.clone(), cursor, 100)
+            .await
+            .unwrap();
+        assert_eq!(replay.changes.len(), 1);
+        assert_eq!(replay.changes[0].seq, live.seq);
+        assert_eq!(replay.changes[0].id, live.id);
+        conn.execute_batch("DROP TRIGGER stop_item").unwrap();
+        assert!(handle.retry_cleanup().await.unwrap().complete(false));
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            handle
+                .oplog_changes_since(ns.clone(), cursor, 100)
+                .await
+                .unwrap()
+                .last_seq,
+            replay.last_seq
+        );
+        for id in &ids[1..] {
+            assert!(handle.get(ns.clone(), id.clone()).await.unwrap().is_some());
+        }
+        handle.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn store_handle_retention_plan_and_sweep_are_namespace_scoped_and_publish() {
         let dir = tempfile::tempdir().unwrap();
@@ -4746,7 +5438,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.archived, 1);
         assert_eq!(outcome.purged, 0);
-        let evt = events.recv().await.unwrap();
+        let evt = next_retention_event(&mut events).await;
         assert_eq!(evt.id, victim);
         assert_eq!(evt.kind, ChangeKind::Archived);
         assert_eq!(evt.namespace, ns);

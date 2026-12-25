@@ -66,7 +66,7 @@ pub use request::{
 };
 pub use retention::{
     ForgetCandidate, ForgetMode, ForgetOutcome, ForgetPlan, ForgetRule, RetentionPolicy,
-    DEFAULT_BATCH_LIMIT, DEFAULT_IMPORTANCE_FLOOR, MAX_BATCH_LIMIT,
+    WalCheckpointOutcome, DEFAULT_BATCH_LIMIT, DEFAULT_IMPORTANCE_FLOOR, MAX_BATCH_LIMIT,
 };
 pub use review::{
     review_item_key, DependencyEvent, DependencyEventKind, MemberConfidence, PlannedResolution,

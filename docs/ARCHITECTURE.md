@@ -328,7 +328,7 @@ flowchart TB
   CONF --> TRUST["× trust-class prior<br/>(admission floor)"]
   TRUST --> CONTEST["annotate contested + stale<br/>(fail-open annotations)"]
   CONTEST --> ABSTAIN{"abstention gate<br/>(Linear only; RRF passes through)"}
-  ABSTAIN -->|top ≥ bar| OUT["ranked SearchResults<br/>+ corpus snapshot"]
+  ABSTAIN -->|top ≥ bar| OUT["ranked SearchResults<br/>+ optional corpus snapshot"]
   ABSTAIN -->|below bar| ABST["ABSTAIN: reason code,<br/>no results"]
 
   classDef client fill:#e3f2fd,stroke:#4781c4,color:#0d2b4e;
@@ -366,15 +366,32 @@ Ranking lives in `rb-search` as pure, deterministic functions:
   **fail-open** — a lookup failure returns unannotated results rather than failing
   recall.
 - **Abstention gate** (Linear mode only, `ABSTAIN_THRESHOLD` = 0.22, calibrated from
-  the recorded score distributions behind the W1.3 floor; `[search]
-  abstain_threshold` overrides, `0.0` disables): if the best surviving candidate
+  the recorded score distributions behind the W1.3 floor): the daemon uses
+  this default when `[search] abstain_threshold` is omitted, including on
+  auto-start. A finite positive value through `1.0` overrides it on restart;
+  `0.0` disables only the top-result check, not the independent candidate
+  floors or eligibility checks. If the best surviving candidate
   falls below the bar, recall returns **no results** plus a machine-readable reason
   (`no_candidates`, `below_threshold`, `filter_excluded`, `degraded_backend`) —
   ABSTAIN is a distinct outcome from an empty result set on every surface.
-  Session-scoped tops compare against the prior-scaled bar; RRF is exempt (uncalibrated
-  scale). Every served recall also carries a read-time **corpus snapshot** (count,
-  oplog-derived generation (every mutating write), last-write epoch, fingerprint) so a preregistered eval run
-  pins the corpus it scored against — observability only, never a gate.
+  The bar scales with the top hit's session and trust priors. RRF is exempt
+  (uncalibrated scale). A degraded empty answer always reports `degraded_backend`,
+  even when the gate withheld keyword evidence.
+- **Ranked audit**: UDS, HTTP and structured MCP responses can include a
+  `snapshot`, even for an empty, abstained or degraded read. Its fingerprint is
+  `memories:generation:last_write_epoch_s`. Count (including archived rows)
+  and latest authored update are namespace-scoped. Generation is store-wide
+  because other namespaces can alter shared keyword ranking. It covers vector
+  replacement, anchor observations, dependency and dispute evidence, not
+  access-only counters. It is neither a replay cursor nor the namespace and
+  global-admin oplog watermark used for stable context.
+
+After embedding, ranked recall checks the revision before candidate lookup
+and again in the same statement as the scoped aggregate after final annotation.
+A change, unavailable annotation or missing, busy or failed probe omits the
+field: **unverified**, not an empty corpus. Optional probes never queue for a
+reader and have a 25 ms budget each. No search, provider call or access credit
+is repeated. Required reads and explicit dispute filters still fail on errors.
 
 The query itself is embedded raw (only the stored *document* representation is
 composite). Vector search currently uses `sqlite-vec` brute-force KNN, which is
@@ -546,6 +563,32 @@ daemon socket: the file is created `0600` and tightened fail-closed on every ope
 (including leftover `-wal`/`-shm` siblings from an unclean shutdown), and the daemon
 creates the data directory `0700` when it creates it.
 
+## Namespace backup and recovery
+
+Portable export and backup use a dedicated read-only connection to the
+configured database, not a sequence of independently changing list pages.
+The reader pins one WAL view and releases it before publishing or copying to
+stdout. For a live daemon, local stats report the device and inode retained
+by the admission guard. The CLI compares both the configured path and the
+pinned reader against that identity; SQLite's file-moved check prevents a
+replacement at the same path from passing as the original open file.
+No inference or network service is needed. Portable JSON v1 projects
+active notes for ordinary import; a verified JSON v2 backup carries lifecycle
+state, restricted notes, ordered events, anchors, observations, links, review
+watermarks, replay receipts and compatible vector values. Stale vectors are
+omitted. Full-text search is rebuilt from the restored rows.
+
+Recovery verifies schema checksums, section layout, counts and integrity in
+a private staging database. It accepts known source migration prefixes 019–022;
+upgrade older databases normally before making a recovery snapshot. Earlier
+schemas confer no similarity-hint privileges and have no purged-dependency
+rows. The target keeps its own site, replay sequence and recall revision.
+Recovery remaps local keys and event positions and preserves the original
+receipt ages. A populated target must be current and compatible. The same
+admission guard used by the daemon excludes online installation. A conflict
+aborts the entire transaction, not just the conflicting row. This is neither
+replication nor arbitrary namespace cloning.
+
 ## What is intentionally out of scope (for now)
 
 These are designed-but-not-built seams, called out so they read as boundaries rather
@@ -558,9 +601,8 @@ than gaps:
   per-user; a networked surface with real authentication is a separate future crate.
 - **Approximate vector search (ANN)** — the current brute-force KNN has a documented
   scale ceiling.
-- **Byte-exact online database backup and replication.** Portable text/JSON/CSV
-  export, JSON restore, and one-command portable snapshots are shipped; raw
-  SQLite disaster recovery and team replication remain separate future work.
+- **Byte-exact database images and replication.** Logical namespace recovery
+  does not reproduce a SQLite file or synchronize independent writers.
 
 ## Honesty note
 

@@ -93,6 +93,40 @@ impl SqliteBackend {
 
 #[async_trait::async_trait]
 impl MemoryBackend for SqliteBackend {
+    async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        let Ok(store) = self.store.try_lock() else {
+            return Ok(None);
+        };
+        store.recall_revision().map(Some)
+    }
+
+    async fn recall_snapshot(
+        &self,
+        ns: Namespace,
+    ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        let Ok(store) = self.store.try_lock() else {
+            return Ok(None);
+        };
+        store.recall_snapshot(&ns).map(Some)
+    }
+
+    async fn anchor_observations(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashMap<MemoryId, Vec<rb_types::RecordedObservation>>>
+    {
+        self.lock()?.anchor_observations_many(&ns, &ids)
+    }
+
+    async fn pending_dependency_reviews(
+        &self,
+        ns: Namespace,
+        ids: Vec<MemoryId>,
+    ) -> rb_types::Result<std::collections::HashSet<MemoryId>> {
+        self.lock()?.pending_dependency_reviews(&ns, &ids)
+    }
+
     async fn corpus_snapshot(
         &self,
         ns: Namespace,

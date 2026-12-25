@@ -16,6 +16,31 @@ fn note(ns: &Namespace, content: &str, ty: MemoryType, importance: u8) -> Memory
 }
 
 #[test]
+fn recall_revision_migration_is_durable_on_a_fresh_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fresh.db");
+    let store = SqliteStore::open(&path, DIM).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let revision = || {
+        conn.query_row("SELECT revision FROM recall_revision", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(revision(), 0);
+    let ns = Namespace::Global;
+    store
+        .insert_memory(&note(&ns, "durable", MemoryType::Insight, 5), None)
+        .unwrap();
+    let written = revision();
+    assert!(written > 0);
+    drop(store);
+    let reopened = SqliteStore::open(&path, DIM).unwrap();
+    assert_eq!(revision(), written);
+    assert_eq!(reopened.keyword_search(&ns, "durable", 1).unwrap().len(), 1);
+}
+
+#[test]
 fn fresh_db_exercises_every_query_path() {
     // Fresh, isolated file-backed DB built only from committed migrations.
     let dir = tempfile::tempdir().unwrap();

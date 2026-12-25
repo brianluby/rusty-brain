@@ -118,6 +118,9 @@ pub struct DependencyEvent {
     pub id: MemoryId,
     #[serde(default)]
     pub event: DependencyEventKind,
+    /// A hard disappearance uses the legacy archived kind, without source text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purged: bool,
     /// Unix seconds of the event.
     #[serde(default)]
     pub at: i64,
@@ -230,7 +233,7 @@ impl ReviewItem {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewPolicy {
-    /// Merge every near-duplicate pair into one combined superseding memory.
+    /// Merge only eligible exact pairs with matching evidence and provenance.
     AutoMergeDups,
     /// Demote (lower confidence) every low-confidence item.
     DemoteLowConfidence,
@@ -653,6 +656,7 @@ mod tests {
             dependencies: vec![DependencyEvent {
                 id: MemoryId::new(),
                 event: DependencyEventKind::Superseded,
+                purged: false,
                 at: 1_700_000_000,
                 summary: "the retired decision".to_string(),
                 seq: 7,
@@ -667,6 +671,12 @@ mod tests {
         let item = dependency_item(&id);
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("\"dependency_changed\"") && json.contains("\"superseded\""));
+        assert!(!json.contains("purged"));
+        let archived = serde_json::json!({"event":"archived", "purged":true});
+        let event: DependencyEvent = serde_json::from_value(archived).unwrap();
+        let encoded = serde_json::to_value(event).unwrap();
+        assert_eq!(encoded["event"], "archived");
+        assert_eq!(encoded["purged"], true);
         let back: ReviewItem = serde_json::from_str(&json).unwrap();
         assert_eq!(back, item);
         for (kind, name) in [

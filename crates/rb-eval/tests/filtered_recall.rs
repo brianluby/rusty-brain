@@ -88,6 +88,85 @@ fn target() -> MemoryNote {
 }
 
 #[tokio::test]
+async fn recall_audit_tracks_stored_observations_and_retired_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("evidence.db");
+    let backend = SqliteBackend::on_disk(&db, 2, "controlled-query-vector").unwrap();
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let engine = MemoryEngine::new(backend, QueryVector { fail: false }, ns())
+        .with_fixed_now(now)
+        .with_repo_state_provider(std::sync::Arc::new(rb_engine::FixedRepoState::new(Some(
+            rb_types::RepoSnapshot::at("bbbbbbbb"),
+        ))));
+    let b = engine.backend();
+    let mut anchor = MemoryAnchor::parse_file_spec("src/db.rs").unwrap();
+    anchor.file_hash = Some("a".repeat(64));
+    let mut n = note("database evidence");
+    n.anchors.push(anchor.clone());
+    let id = write(b, n, Some(vec![1., 0.])).await;
+    let source = write(b, note("retired source"), None).await;
+    b.add_link(MemoryLink {
+        source_id: id.clone(),
+        target_id: source.clone(),
+        link_type: LinkType::DerivedFrom,
+        strength: 1.,
+        reason: String::new(),
+        created_at: now,
+    })
+    .await
+    .unwrap();
+    let recall = || async {
+        let out = engine
+            .recall_with_status("database evidence", 1, &Default::default())
+            .await
+            .unwrap();
+        let hit = &out.results[0];
+        assert_eq!(hit.memory.id, id);
+        (
+            hit.score,
+            hit.stale_reason,
+            hit.dependency_review,
+            out.snapshot.unwrap().generation,
+        )
+    };
+    let clean = recall().await;
+    assert_eq!((clean.1, clean.2), (None, false));
+    assert_eq!(recall().await, clean);
+    let store = rb_store::SqliteStore::open(&db, 2).unwrap();
+    let obs = rb_types::AnchorObservation::of(
+        id.clone(),
+        &anchor,
+        rb_types::AnchorStatus::Changed,
+        Some("b".repeat(64)),
+        None,
+    );
+    store
+        .record_anchor_observations(
+            &ns(),
+            &[obs],
+            &rb_types::ObservedRepoState {
+                head_commit: Some("bbbbbbbb".into()),
+                worktree_clean: true,
+            },
+            now.timestamp(),
+        )
+        .unwrap();
+    let changed = recall().await;
+    assert_eq!(
+        (changed.0, changed.1, changed.2),
+        (clean.0, Some(rb_types::StaleReason::AnchorChanged), false)
+    );
+    assert!(changed.3 > clean.3);
+    b.archive_for_eval(&source).unwrap();
+    let retired = recall().await;
+    assert_eq!(
+        (retired.0, retired.1, retired.2),
+        (clean.0, changed.1, true)
+    );
+    assert!(retired.3 > changed.3);
+}
+
+#[tokio::test]
 async fn filtered_match_beyond_both_channel_cutoffs_survives_and_keyword_degrades() {
     for fail in [false, true] {
         let engine = engine(fail);

@@ -1,26 +1,12 @@
-//! Portable export, backup, and restore.
-//!
-//! Implements PRD `docs/prds/2026-07-02-portable-export-and-backup.md`:
-//! human-readable diffable dumps, timestamped snapshots with retention, and
-//! idempotent restore that re-embeds under the current model.
-//!
-//! Design rules (from the PRD):
-//! - Export is read-only and post-redaction: stored content was already
-//!   redacted at write time, so the export inherits that guarantee.
-//! - Export is deterministic for a given corpus (sorted by id) so it is
-//!   `git diff`-friendly.
-//! - Restore flows through the existing `import::store_items` path so it
-//!   reuses redaction and unkeyed dedup. Key collisions reject only that item.
-//! - Vectors are never exported (re-derivable from content); the daemon
-//!   re-embeds on restore via the normal `remember` write path.
+//! Active-only portable interchange. Recovery snapshots are a separate format.
+use crate::import::ImportItem;
+use anyhow::{ensure, Context as _};
+use rb_types::{LinkType, MemoryId, MemoryNote, MemoryType, Namespace, TrustClass};
+use serde::Deserialize;
+use std::io::{self, BufWriter, Read, Seek, Write};
 
-use crate::import::{self, ImportItem};
-use anyhow::Context as _;
-use rb_proto::Client;
-use rb_types::{MemoryNote, MemoryType};
-use std::path::{Path, PathBuf};
-
-const EXPORT_LIST_LIMIT: usize = 100_000;
+const MAX_PORTABLE_BYTES: u64 = 256 * 1024 * 1024;
+const CSV_HEADER: &str = "id,type,importance,confidence,tags,summary,context,created,updated,contested,legacy_unknown,choice_key\n";
 
 /// Export format selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,172 +34,128 @@ pub struct ExportFilters {
     pub min_importance: Option<u8>,
 }
 
-/// JSON envelope for a full-fidelity export (the restore source format).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ExportEnvelope {
-    pub version: u32,
-    pub exported_at: chrono::DateTime<chrono::Utc>,
-    pub namespace: String,
-    pub count: usize,
-    pub memories: Vec<MemoryNote>,
-}
-
-/// Memories fetched for export plus whether the bounded wire list may have
-/// truncated the namespace.
-#[derive(Debug, Clone)]
-pub struct ExportSnapshot {
-    pub memories: Vec<MemoryNote>,
-    pub maybe_truncated: bool,
-}
-
-// ---------------------------------------------------------------------------
-// Export (read-only dump via the wire list path)
-// ---------------------------------------------------------------------------
-
-/// Fetch all active memories for the current namespace and filter/sort them.
-/// Uses a generous limit; the wire `list` is a read-pool op, safe with the
-/// daemon live.
-pub async fn fetch_memories(
-    client: &mut Client,
+/// Emit the count last so the filtered set needs just one pass. Spool only
+/// pending IDs, not the notes, for the optional v1 review coverage field.
+pub fn write_portable(
+    reader: &rb_store::SnapshotReader,
+    ns: &Namespace,
     filters: &ExportFilters,
-) -> anyhow::Result<ExportSnapshot> {
-    let memories = client
-        .list(filters.min_importance, EXPORT_LIST_LIMIT)
-        .await
-        .context("listing memories for export")?;
-    let maybe_truncated = memories.len() == EXPORT_LIST_LIMIT;
-    if maybe_truncated {
-        tracing::warn!(limit = EXPORT_LIST_LIMIT, "export result may be truncated");
-    }
-    let mut filtered = memories
-        .into_iter()
-        .filter(|m| {
-            if let Some(mt) = filters.memory_type {
-                if m.memory_type != mt {
-                    return false;
-                }
-            }
-            if !filters.tags.is_empty() {
-                let has_all = filters.tags.iter().all(|t| m.tags.iter().any(|mt| mt == t));
-                if !has_all {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect::<Vec<_>>();
-    sort_memories_by_id(&mut filtered);
-    Ok(ExportSnapshot {
-        memories: filtered,
-        maybe_truncated,
-    })
-}
-
-fn sort_memories_by_id(memories: &mut [MemoryNote]) {
-    memories.sort_by_key(|m| m.id.as_uuid());
-}
-
-/// Format memories as the requested output format.
-pub fn format_export(
-    memories: &[MemoryNote],
-    namespace: &str,
     format: ExportFormat,
-) -> anyhow::Result<String> {
+    out: &mut (impl Write + Seek),
+) -> anyhow::Result<usize> {
+    let mut out = BufWriter::new(out);
     match format {
-        ExportFormat::Json => format_json(memories, namespace),
-        ExportFormat::Markdown => Ok(format_markdown(memories)),
-        ExportFormat::Csv => Ok(format_csv(memories)),
+        ExportFormat::Json => {
+            write!(out, "{{\"version\":1,\"exported_at\":")?;
+            serde_json::to_writer(&mut out, &chrono::Utc::now())?;
+            write!(out, ",\"namespace\":")?;
+            serde_json::to_writer(&mut out, &ns.as_db_string())?;
+            writeln!(out, ",\"memories\":[")?;
+        }
+        ExportFormat::Markdown => writeln!(out, "# Memory Export\n")?,
+        ExportFormat::Csv => out.write_all(CSV_HEADER.as_bytes())?,
     }
-}
-
-fn now_utc() -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now()
-}
-
-fn format_json(memories: &[MemoryNote], namespace: &str) -> anyhow::Result<String> {
-    let envelope = ExportEnvelope {
-        version: 1,
-        exported_at: now_utc(),
-        namespace: namespace.to_string(),
-        count: memories.len(),
-        memories: memories.to_vec(),
-    };
-    serde_json::to_string_pretty(&envelope).context("serializing export JSON")
-}
-
-fn format_markdown(memories: &[MemoryNote]) -> String {
-    let mut out = String::from("# Memory Export\n\n");
-    for m in memories {
-        out.push_str(&format!(
-            "## {} {}\n\n",
-            m.id,
-            if m.summary.is_empty() { "" } else { &m.summary }
-        ));
-        out.push_str(&format!("- **Type:** {}\n", m.memory_type.as_str()));
-        out.push_str(&format!("- **Importance:** {}\n", m.importance));
-        out.push_str(&format!("- **Confidence:** {:.2}\n", m.confidence));
-        if let Some(key) = &m.choice_key {
-            out.push_str(&format!("- **Choice key:** {key}\n"));
+    let mut pending: Option<BufWriter<std::fs::File>> = None;
+    let mut count = 0;
+    reader.visit_active(ns, |m, review| {
+        if filters.min_importance.is_some_and(|min| m.importance < min)
+            || filters.memory_type.is_some_and(|ty| ty != m.memory_type)
+            || !filters.tags.iter().all(|tag| m.tags.contains(tag))
+        {
+            return Ok(());
         }
-        if !m.tags.is_empty() {
-            out.push_str(&format!("- **Tags:** {}\n", m.tags.join(", ")));
+        let mut write_row = || -> io::Result<()> {
+            match format {
+                ExportFormat::Csv => write_csv(&mut out, &m),
+                ExportFormat::Markdown => write_markdown(&mut out, &m),
+                ExportFormat::Json => {
+                    if count != 0 {
+                        writeln!(out, ",")?;
+                    }
+                    serde_json::to_writer_pretty(&mut out, &m)?;
+                    if review {
+                        let ids = match &mut pending {
+                            Some(ids) => {
+                                write!(ids, ",")?;
+                                ids
+                            }
+                            None => pending.insert(BufWriter::new(tempfile::tempfile()?)),
+                        };
+                        serde_json::to_writer(ids, &m.id)?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        write_row().map_err(|e| rb_types::Error::Io(e.to_string()))?;
+        count += 1;
+        Ok(())
+    })?;
+    if format == ExportFormat::Json {
+        write!(out, "\n],\"count\":{count},\"pending_review_ids\":[")?;
+        if let Some(mut ids) = pending {
+            ids.rewind()?;
+            io::copy(ids.get_mut(), &mut out)?;
         }
-        if m.contested {
-            out.push_str("- **Contested:** yes\n");
-        }
-        out.push_str(&format!(
-            "- **Legacy unknown origin:** {}\n",
-            m.legacy_unknown
-        ));
-        if !m.anchors.is_empty() {
-            let labels: Vec<String> = m.anchors.iter().map(ToString::to_string).collect();
-            out.push_str(&format!("- **Anchors:** {}\n", labels.join(", ")));
-        }
-        if !m.context.is_empty() {
-            out.push_str(&format!("- **Context:** {}\n", m.context));
-        }
-        out.push_str(&format!("- **Created:** {}\n", m.created_at));
-        out.push_str(&format!("- **Updated:** {}\n", m.updated_at));
-        if let Some(ref agent) = m.origin_agent {
-            out.push_str(&format!("- **Origin:** {agent}\n"));
-        }
-        out.push('\n');
-        out.push('\n');
-        out.push_str(&m.content);
-        out.push('\n');
-        out.push('\n');
-        out.push_str("---");
-        out.push('\n');
-        out.push('\n');
+        writeln!(out, "]}}")?;
     }
-    out.trim_end().to_string()
+    out.flush()?;
+    Ok(count)
 }
 
-fn format_csv(memories: &[MemoryNote]) -> String {
-    let mut out = String::from(
-        "id,type,importance,confidence,tags,summary,context,created,updated,contested,legacy_unknown,choice_key\n",
-    );
-    for m in memories {
-        let tags = csv_escape(&m.tags.join(";"));
-        let summary = csv_escape(&m.summary);
-        let context = csv_escape(&m.context);
-        out.push_str(&format!(
-            "{},{},{},{:.2},{},{},{},{},{},{},{},{}\n",
-            m.id,
-            m.memory_type.as_str(),
-            m.importance,
-            m.confidence,
-            tags,
-            summary,
-            context,
-            m.created_at,
-            m.updated_at,
-            m.contested,
-            m.legacy_unknown,
-            csv_escape(m.choice_key.as_deref().unwrap_or_default()),
-        ));
+fn write_markdown(out: &mut impl Write, m: &MemoryNote) -> io::Result<()> {
+    writeln!(out, "## {} {}\n", m.id, m.summary)?;
+    writeln!(out, "- **Type:** {}", m.memory_type.as_str())?;
+    writeln!(out, "- **Importance:** {}", m.importance)?;
+    writeln!(out, "- **Confidence:** {:.2}", m.confidence)?;
+    if let Some(key) = &m.choice_key {
+        writeln!(out, "- **Choice key:** {key}")?;
     }
-    out.trim_end().to_string()
+    if !m.tags.is_empty() {
+        writeln!(out, "- **Tags:** {}", m.tags.join(", "))?;
+    }
+    if m.contested {
+        writeln!(out, "- **Contested:** yes")?;
+    }
+    writeln!(out, "- **Legacy unknown origin:** {}", m.legacy_unknown)?;
+    if !m.anchors.is_empty() {
+        write!(out, "- **Anchors:** ")?;
+        for (i, a) in m.anchors.iter().enumerate() {
+            if i != 0 {
+                write!(out, ", ")?;
+            }
+            write!(out, "{a}")?;
+        }
+        writeln!(out)?;
+    }
+    if !m.context.is_empty() {
+        writeln!(out, "- **Context:** {}", m.context)?;
+    }
+    writeln!(out, "- **Created:** {}", m.created_at)?;
+    writeln!(out, "- **Updated:** {}", m.updated_at)?;
+    if let Some(agent) = &m.origin_agent {
+        writeln!(out, "- **Origin:** {agent}")?;
+    }
+    writeln!(out, "\n\n{}\n\n---\n", m.content)
+}
+
+fn write_csv(out: &mut impl Write, m: &MemoryNote) -> io::Result<()> {
+    writeln!(
+        out,
+        "{},{},{},{:.2},{},{},{},{},{},{},{},{}",
+        m.id,
+        m.memory_type.as_str(),
+        m.importance,
+        m.confidence,
+        csv_escape(&m.tags.join(";")),
+        csv_escape(&m.summary),
+        csv_escape(&m.context),
+        m.created_at,
+        m.updated_at,
+        m.contested,
+        m.legacy_unknown,
+        csv_escape(m.choice_key.as_deref().unwrap_or_default())
+    )
 }
 
 fn csv_escape(s: &str) -> String {
@@ -229,134 +171,131 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backup (timestamped snapshot in the data dir)
-// ---------------------------------------------------------------------------
-
-/// Resolve the backup directory from the DB path (sibling `backups/` dir,
-/// matching how `import::ledger_dir` uses a sibling `imports/` dir).
-pub fn backup_dir(db_path: &Path) -> Option<PathBuf> {
-    db_path.parent().map(|p| p.join("backups"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportEnvelope {
+    version: u32,
+    #[serde(rename = "exported_at")]
+    _exported_at: chrono::DateTime<chrono::Utc>,
+    namespace: String,
+    count: usize,
+    memories: Vec<PortableNote>,
+    #[serde(default, deserialize_with = "present")]
+    pending_review_ids: Option<Vec<MemoryId>>,
 }
 
-/// Write a backup file. Returns the path written.
-pub fn write_backup(db_path: &Path, content: &str, extension: &str) -> anyhow::Result<PathBuf> {
-    let dir = backup_dir(db_path).context("cannot resolve backups dir from db path")?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let now = chrono::Utc::now();
-    let ts = now.format("%Y%m%dT%H%M%S");
-    let ns = now.timestamp_nanos_opt().unwrap_or(0) % 1_000_000_000;
-    let path = dir.join(format!("backup-{ts}.{ns:09}.{extension}"));
-    // Atomic write: temp file 0600 + rename (same pattern as import ledger).
-    let tmp = path.with_extension(format!("{extension}.tmp"));
-    crate::import::write_private(&tmp, content)?;
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("installing backup {}", path.display()))?;
-    Ok(path)
+// Distinguish missing legacy metadata from explicit false. Reject explicit null.
+#[derive(Deserialize)]
+struct PortableNote {
+    #[serde(default, deserialize_with = "present")]
+    legacy_unknown: Option<bool>,
+    #[serde(flatten)]
+    note: MemoryNote,
 }
 
-/// Prune old backups, keeping only the most recent `retain` files.
-pub fn prune_backups(db_path: &Path, retain: usize) -> anyhow::Result<usize> {
-    let Some(dir) = backup_dir(db_path) else {
-        return Ok(0);
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(0);
-    };
-    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !is_backup_file(&p) {
-                return None;
-            }
-            let mtime = e.metadata().ok()?.modified().ok()?;
-            Some((p, mtime))
-        })
-        .collect();
-    files.sort_by_key(|b| std::cmp::Reverse(b.1));
-    let mut pruned = 0;
-    for (path, _) in files.iter().skip(retain) {
-        if std::fs::remove_file(path).is_ok() {
-            pruned += 1;
-        }
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub fn read_portable(path: &str) -> anyhow::Result<Vec<ImportItem>> {
+    if path == "-" {
+        read_bounded(io::stdin().lock(), MAX_PORTABLE_BYTES)
+    } else {
+        let file = std::fs::File::open(path).context("opening portable export")?;
+        ensure!(
+            file.metadata()?.len() <= MAX_PORTABLE_BYTES,
+            "portable export exceeds 256 MiB"
+        );
+        read_bounded(file, MAX_PORTABLE_BYTES)
     }
-    Ok(pruned)
 }
 
-/// List existing backups (path + size), newest first.
-pub fn list_backups(db_path: &Path) -> Vec<(PathBuf, u64)> {
-    let Some(dir) = backup_dir(db_path) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !is_backup_file(&p) {
-                return None;
-            }
-            let md = e.metadata().ok()?;
-            let mtime = md.modified().ok()?;
-            Some((p, mtime, md.len()))
-        })
-        .collect();
-    files.sort_by_key(|b| std::cmp::Reverse(b.1));
-    files.into_iter().map(|(p, _, sz)| (p, sz)).collect()
+fn read_bounded(input: impl Read, limit: u64) -> anyhow::Result<Vec<ImportItem>> {
+    let mut text = String::new();
+    input
+        .take(limit + 1)
+        .read_to_string(&mut text)
+        .context("reading UTF-8 portable export")?;
+    ensure!(
+        text.len() as u64 <= limit,
+        "portable export exceeds {limit} bytes"
+    );
+    parse_restore(&text)
 }
 
-fn is_backup_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name.starts_with("backup-"))
-}
-
-// ---------------------------------------------------------------------------
-// Restore (parse export -> ImportItems -> store_items)
-// ---------------------------------------------------------------------------
-
-/// Parse a JSON export envelope into ImportItems suitable for `store_items`.
-/// Content and source are extracted from each memory note. Only active,
-/// non-superseded memories are restored.
-pub fn parse_restore(text: &str) -> anyhow::Result<Vec<ImportItem>> {
-    let mut value: serde_json::Value = serde_json::from_str(text)
-        .context("parsing export JSON (expected a rusty-brain export)")?;
-    let memories = value
-        .get_mut("memories")
-        .and_then(serde_json::Value::as_array_mut)
-        .context("export memories must be an array")?;
-    for memory in memories {
-        let fields = memory
-            .as_object_mut()
-            .context("export memory must be an object")?;
-        if !fields.contains_key("legacy_unknown") {
-            // Only old exports need classification; explicit false on new
-            // identity-less writes must survive backup/restore unchanged.
-            let unknown = fields
-                .get("origin_channel")
-                .is_none_or(serde_json::Value::is_null)
-                && fields
-                    .get("origin_source")
-                    .is_none_or(serde_json::Value::is_null);
-            fields.insert("legacy_unknown".into(), serde_json::Value::Bool(unknown));
-        }
+fn parse_restore(text: &str) -> anyhow::Result<Vec<ImportItem>> {
+    let envelope: ExportEnvelope = serde_json::from_str(text).context(
+        "expected portable JSON v1; for trusted recovery snapshots use restore --recovery FILE",
+    )?;
+    ensure!(
+        envelope.version == 1,
+        "unsupported export version {}; use restore --recovery FILE for trusted recovery snapshots",
+        envelope.version
+    );
+    ensure!(
+        envelope.count == envelope.memories.len(),
+        "portable export count mismatch"
+    );
+    let ns = Namespace::parse_db_string(&envelope.namespace)?;
+    let unknown = envelope.pending_review_ids.is_none();
+    if unknown {
+        eprintln!("warning: legacy portable export has unknown review coverage");
     }
-    let envelope: ExportEnvelope =
-        serde_json::from_value(value).context("parsing export memories")?;
-    if envelope.version != 1 {
-        anyhow::bail!("unsupported export version {}", envelope.version);
+    let mut pending = std::collections::HashSet::new();
+    for id in envelope.pending_review_ids.unwrap_or_default() {
+        ensure!(pending.insert(id), "duplicate pending review ID");
     }
-    let mut items = Vec::with_capacity(envelope.memories.len());
-    for m in envelope.memories {
-        if m.archived_at.is_some() {
+    let mut items = Vec::with_capacity(envelope.count);
+    for PortableNote {
+        legacy_unknown,
+        note: mut m,
+    } in envelope.memories
+    {
+        ensure!(
+            m.namespace == ns,
+            "portable export source namespace mismatch"
+        );
+        ensure!(
+            !pending.contains(&m.id),
+            "memory {} has pending review",
+            m.id
+        );
+        if m.archived_at.is_some() || m.superseded_by.is_some() {
             continue;
         }
-        if m.superseded_by.is_some() {
-            continue;
-        }
+        m.legacy_unknown =
+            legacy_unknown.unwrap_or(m.origin_channel.is_none() && m.origin_source.is_none());
+        ensure!(
+            m.legacy_unknown || !m.is_quarantined(),
+            "memory {} cannot retain HTTP quarantine",
+            m.id
+        );
+        ensure!(
+            m.confidence == 1.0,
+            "memory {} cannot retain confidence",
+            m.id
+        );
+        ensure!(
+            m.trust_class >= TrustClass::AgentAttested,
+            "memory {} cannot retain lower trust",
+            m.id
+        );
+        ensure!(
+            !m.contested && !m.links.iter().any(|l| l.link_type == LinkType::Contradicts),
+            "memory {} has dispute evidence",
+            m.id
+        );
+        ensure!(
+            !unknown
+                || !(m.links.iter().any(|l| l.link_type.is_dependency())
+                    || m.anchors
+                        .iter()
+                        .any(|a| a.is_hashed() || a.range_hash.is_some())),
+            "memory {} has evidence without review coverage",
+            m.id
+        );
         items.push(ImportItem {
             choice_key: m.choice_key,
             legacy_unknown: m.legacy_unknown,
@@ -372,34 +311,96 @@ pub fn parse_restore(text: &str) -> anyhow::Result<Vec<ImportItem>> {
             human_curated: m.human_curated,
         });
     }
+    ensure!(
+        pending.is_empty(),
+        "pending review ID outside portable export"
+    );
+    if items.len() != envelope.count {
+        eprintln!(
+            "portable restore: skipped {} archived or superseded memories",
+            envelope.count - items.len()
+        );
+    }
     Ok(items)
 }
-
-/// Store restored items via the import path (redact + dedup + remember).
-/// Returns the import counts.
-pub async fn restore_items(
-    client: &mut Client,
-    items: &[ImportItem],
-    extra_tags: &[String],
-) -> anyhow::Result<import::ImportCounts> {
-    let batch_id = import::new_batch_id();
-    let tag = import::batch_tag(&batch_id);
-    let (_ids, counts) = import::store_items(client, items, &tag, extra_tags)
-        .await
-        .context("storing restored memories")?;
-    Ok(counts)
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use rb_types::{MemoryId, MemoryType, Namespace};
-    use tempfile::TempDir;
+
+    fn format_json(notes: &[MemoryNote], ns: &str) -> anyhow::Result<String> {
+        Ok(
+            serde_json::json!({"version":1,"namespace":ns,"exported_at":chrono::Utc::now(),
+            "count":notes.len(),"memories":notes})
+            .to_string(),
+        )
+    }
+
+    fn format_markdown(notes: &[MemoryNote]) -> String {
+        let mut out = Vec::new();
+        for note in notes {
+            write_markdown(&mut out, note).unwrap();
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn format_csv(notes: &[MemoryNote]) -> String {
+        let mut out = CSV_HEADER.as_bytes().to_vec();
+        for note in notes {
+            write_csv(&mut out, note).unwrap();
+        }
+        String::from_utf8(out).unwrap().trim_end().to_owned()
+    }
+
+    #[test]
+    fn review_coverage_and_restrictions_fail_closed() {
+        let mut note = sample_note("sample", "body", MemoryType::Insight, 5);
+        note.origin_channel = Some(rb_types::WriteChannel::Http);
+        let parse = |n: &MemoryNote| {
+            parse_restore(&format_json(std::slice::from_ref(n), "project:test").unwrap())
+        };
+        assert!(parse(&note).is_err());
+        note.origin_channel = None;
+        note.links.push(rb_types::MemoryLink {
+            source_id: note.id.clone(),
+            target_id: MemoryId::new(),
+            link_type: LinkType::DerivedFrom,
+            strength: 1.0,
+            reason: String::new(),
+            created_at: note.created_at,
+        });
+        assert!(parse(&note).is_err());
+        note.links.clear();
+        let mut anchor = rb_types::MemoryAnchor::parse_file_spec("src/lib.rs").unwrap();
+        anchor.file_hash = Some("a".repeat(64));
+        note.anchors.push(anchor);
+        assert!(parse(&note).is_err());
+        let mut envelope: serde_json::Value = serde_json::from_str(
+            &format_json(std::slice::from_ref(&note), "project:test").unwrap(),
+        )
+        .unwrap();
+        envelope["pending_review_ids"] = serde_json::json!([]);
+        assert!(parse_restore(&envelope.to_string()).is_ok());
+        for ids in [
+            serde_json::json!([note.id]),
+            serde_json::json!([MemoryId::new()]),
+            serde_json::Value::Null,
+        ] {
+            envelope["pending_review_ids"] = ids;
+            assert!(parse_restore(&envelope.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn limit_rejects_even_whitespace_after_a_complete_document() {
+        let mut text = format_json(&[], "global").unwrap();
+        let limit = text.len() as u64;
+        assert!(read_bounded(text.as_bytes(), limit).is_ok());
+        text.push(' ');
+        assert!(read_bounded(text.as_bytes(), limit).is_err());
+    }
 
     fn sample_note(summary: &str, content: &str, mt: MemoryType, imp: u8) -> MemoryNote {
         MemoryNote {
@@ -416,7 +417,7 @@ mod tests {
             context: "docs/adr.md".to_string(),
             memory_type: mt,
             importance: imp,
-            confidence: 0.9,
+            confidence: 1.0,
             related_files: Vec::new(),
             access_count: 3,
             last_accessed_at: None,
@@ -576,77 +577,6 @@ mod tests {
         let items = parse_restore(&json).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].summary, "Active");
-    }
-
-    #[test]
-    fn filters_by_type_tags_and_importance() {
-        let filters = ExportFilters {
-            memory_type: Some(MemoryType::ArchitectureDecision),
-            tags: vec!["storage".to_string()],
-            min_importance: Some(5),
-        };
-        let notes = [
-            sample_note("Match", "Body", MemoryType::ArchitectureDecision, 8),
-            sample_note("Wrong type", "Body", MemoryType::Insight, 8),
-        ];
-        let result: Vec<_> = notes
-            .iter()
-            .filter(|m| {
-                if let Some(mt) = filters.memory_type {
-                    if m.memory_type != mt {
-                        return false;
-                    }
-                }
-                if !filters.tags.is_empty() {
-                    let has_all = filters.tags.iter().all(|t| m.tags.iter().any(|mt| mt == t));
-                    if !has_all {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].summary, "Match");
-    }
-
-    #[test]
-    fn export_is_sorted_by_id() {
-        let mut notes = [
-            sample_note("B", "body b", MemoryType::Insight, 3),
-            sample_note("A", "body a", MemoryType::Insight, 3),
-        ];
-        // Swap to ensure they're not pre-sorted.
-        notes.sort_by_key(|b| std::cmp::Reverse(b.id.as_uuid()));
-        sort_memories_by_id(&mut notes);
-        assert!(notes[0].id.as_uuid() <= notes[1].id.as_uuid());
-    }
-
-    #[test]
-    fn backup_write_and_prune() {
-        let tmp = TempDir::new().unwrap();
-        let db = tmp.path().join("rb.db");
-
-        // Write 3 backups.
-        for i in 0..3 {
-            let path = write_backup(&db, &format!("{{}}: {i}"), "json").unwrap();
-            assert!(path.exists());
-        }
-
-        let before = list_backups(&db);
-        assert_eq!(before.len(), 3);
-
-        // Prune to retain only 1.
-        let pruned = prune_backups(&db, 1).unwrap();
-        assert_eq!(pruned, 2);
-        assert_eq!(list_backups(&db).len(), 1);
-    }
-
-    #[test]
-    fn backup_dir_is_sibling_of_db() {
-        let db = Path::new("/tmp/data/rb.db");
-        let dir = backup_dir(db).unwrap();
-        assert_eq!(dir, Path::new("/tmp/data/backups"));
     }
 
     #[test]

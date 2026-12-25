@@ -54,7 +54,8 @@ impl RunningDaemon {
             write_gate: rb_types::WriteGateConfig::default(),
             http: None,
         };
-        let daemon = Daemon::bind(cfg, embedder).await.unwrap();
+        let mut daemon = Daemon::bind(cfg, embedder).await.unwrap();
+        daemon.set_audit_timeout_for_test(Duration::from_secs(5));
 
         let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -420,6 +421,61 @@ async fn recall_over_the_wire_excludes_superseded_session_decisions() {
         .archived_at
         .is_some());
 
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recall_audit_uds_hit_and_refusal_are_scoped_or_unverified() {
+    let daemon = RunningDaemon::start(1).await;
+    let ns = Namespace::Project("audit".into());
+    let mut client = Client::connect(&daemon.socket, ns.clone()).await.unwrap();
+    let query = "database checkpoint policy";
+    let id = client
+        .remember(
+            query.into(),
+            None,
+            MemoryType::Insight,
+            8,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let db = daemon._dir.path().join("memory.db");
+    let expected = rb_store::SqliteStore::open(&db, DIM)
+        .unwrap()
+        .recall_snapshot(&ns)
+        .unwrap();
+    assert_eq!(expected.memories, 1);
+    for verified in [true, false] {
+        if !verified {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute("DELETE FROM recall_revision", [])
+                .unwrap();
+        }
+        for refused in [false, true] {
+            let mut filter = rb_types::RecallFilter::default();
+            if refused {
+                filter.tags.push("excluded".into());
+            }
+            let (hits, degraded, reason, snapshot) = client
+                .recall_filtered_with_status(query.into(), filter, 5)
+                .await
+                .unwrap();
+            assert!(!degraded);
+            assert_eq!(snapshot, verified.then_some(expected));
+            if refused {
+                assert!(hits.is_empty());
+                assert_eq!(reason, Some(rb_types::AbstainReason::FilterExcluded));
+            } else {
+                assert_eq!(hits[0].memory.id, id);
+                assert!(hits[0].channels.fts);
+            }
+        }
+    }
     daemon.stop().await;
 }
 
@@ -934,7 +990,10 @@ async fn scrub_over_the_wire_redacts_an_unredacted_stored_secret() {
     let before = client.get(id.clone()).await.unwrap().unwrap();
     assert!(before.content.contains(&secret));
 
-    // Same-uid test client is admin, so the gate admits the op.
+    let reader = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT content FROM memories;")
+        .unwrap();
     let outcome = client.scrub_with_checkpoint().await.unwrap();
     assert!(outcome.scanned >= 1);
     assert_eq!(outcome.redacted, 1);
@@ -942,11 +1001,16 @@ async fn scrub_over_the_wire_redacts_an_unredacted_stored_secret() {
         outcome.reembed_pending, 1,
         "content changed -> needs reembed"
     );
-    assert!(
-        !outcome.wal_checkpoint.unwrap().busy,
-        "wire response must carry the completed at-rest checkpoint"
-    );
-
+    assert!(outcome.wal_checkpoint.unwrap().busy);
+    reader.execute_batch("COMMIT").unwrap();
+    let retry = client.scrub_with_checkpoint().await.unwrap();
+    assert_eq!(retry.redacted, 0);
+    assert!(retry.wal_checkpoint.unwrap().complete(false));
+    let hits = client
+        .recall("rotate key friday".into(), None, vec![], 5)
+        .await
+        .unwrap();
+    assert!(hits.iter().any(|hit| hit.memory.id == id));
     let after = client.get(id).await.unwrap().unwrap();
     assert!(
         !after.content.contains(&secret),
@@ -958,28 +1022,25 @@ async fn scrub_over_the_wire_redacts_an_unredacted_stored_secret() {
     daemon.stop().await;
 }
 
-// W2.7 / Phase 2 gate: a killed-and-reconnected subscriber replays missed
-// events from its cursor instead of going silently empty.
+async fn next_change(sub: &mut Client) -> rb_types::MemoryChanged {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), sub.recv_change())
+            .await
+            .expect("subscribe stream timed out")
+            .unwrap()
+        {
+            rb_proto::SubscribeItem::Change(evt) => break evt,
+            rb_proto::SubscribeItem::Lagged(_) => continue,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnected_subscriber_replays_missed_events_from_its_cursor() {
-    use rb_proto::SubscribeItem;
     use rb_types::ChangeKind;
 
     let daemon = RunningDaemon::start(4).await;
     let ns = Namespace::Project("replay".to_string());
-
-    async fn next_change(sub: &mut Client) -> rb_types::MemoryChanged {
-        loop {
-            match tokio::time::timeout(Duration::from_secs(5), sub.recv_change())
-                .await
-                .expect("subscribe stream timed out")
-                .unwrap()
-            {
-                SubscribeItem::Change(evt) => break evt,
-                SubscribeItem::Lagged(_) => continue,
-            }
-        }
-    }
 
     async fn remember(w: &mut Client, body: &str) -> rb_types::MemoryId {
         w.remember(
@@ -2225,6 +2286,121 @@ async fn hook_correction_retirement_protects_curated_older_facts_and_preserves_d
 // the second (a cosine-1.0 near-dup) absorbs the first via supersede — automatic
 // capture can never pile up redundant rows between consolidation runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unkeyed_hook_concurrent_writes_settle_one_protected_survivor() {
+    let daemon = RunningDaemon::start(2).await;
+    let connect = || {
+        Client::connect_with_identity(
+            &daemon.socket,
+            Namespace::Global,
+            Some(ClientIdentity {
+                source: Some("hook".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut first = connect().await.unwrap();
+    let mut second = connect().await.unwrap();
+    first.set_next_choice_key("transport".into()).unwrap();
+    let holder = store_plain(&mut first, "preferred transport", 0.7).await;
+    let mut subscriber = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    subscriber.subscribe().await.unwrap();
+    let (a, b) = tokio::join!(
+        store_plain(&mut first, "preferred transport", 0.7),
+        store_plain(&mut second, "preferred transport", 0.7),
+    );
+    // The first transaction redirects to the holder. Its new predecessor
+    // protects it when the next transaction evaluates the same pair.
+    let created = next_change(&mut subscriber).await;
+    let archived = next_change(&mut subscriber).await;
+    let separate = next_change(&mut subscriber).await;
+    assert_eq!(created.kind, rb_types::ChangeKind::Created);
+    assert_eq!(archived.kind, rb_types::ChangeKind::Archived);
+    assert_eq!(archived.id, created.id);
+    assert_eq!(separate.kind, rb_types::ChangeKind::Created);
+    assert!(
+        created.seq.unwrap() < archived.seq.unwrap()
+            && archived.seq.unwrap() < separate.seq.unwrap()
+    );
+    assert_ne!(a, b);
+    assert!([&a, &b].contains(&&holder));
+    assert!([&a, &b].contains(&&separate.id));
+    for id in [a, b] {
+        assert!(first.get(id).await.unwrap().unwrap().archived_at.is_none());
+    }
+    daemon.stop().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unkeyed_hook_collapse_failure_cannot_commit_the_insert_alone() {
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("hook-atomic".into());
+    let mut hook = Client::connect_with_identity(
+        &daemon.socket,
+        ns.clone(),
+        Some(ClientIdentity {
+            source: Some("hook".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let original = store_plain(&mut hook, "atomic capture", 0.7).await;
+    let mut sub = Client::connect(&daemon.socket, ns).await.unwrap();
+    sub.subscribe().await.unwrap();
+    let db = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    let seq = || {
+        db.query_row("SELECT MAX(seq) FROM memory_oplog", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = seq();
+    db.execute_batch(
+        "CREATE TRIGGER reject_collapse BEFORE INSERT ON memory_oplog
+        WHEN NEW.op='supersede' BEGIN SELECT RAISE(ABORT, 'collapse refused'); END;",
+    )
+    .unwrap();
+    let result = hook
+        .remember(
+            "atomic capture".into(),
+            None,
+            MemoryType::Insight,
+            5,
+            vec![],
+            vec![],
+            vec![],
+            Some(0.7),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "failed collapse reported as a successful insert: {result:?}"
+    );
+    assert_eq!(seq(), before);
+    assert_eq!(hook.list(None, 5).await.unwrap()[0].id, original);
+    db.execute_batch("DROP TRIGGER reject_collapse").unwrap();
+    let committed = store_plain(&mut hook, "atomic capture", 0.7).await;
+    let created = next_change(&mut sub).await;
+    let archived = next_change(&mut sub).await;
+    assert_eq!(created.id, committed);
+    assert_eq!(created.kind, rb_types::ChangeKind::Created);
+    assert_eq!(archived.id, original);
+    assert_eq!(archived.kind, rb_types::ChangeKind::Archived);
+    assert!(created.seq.unwrap() < archived.seq.unwrap());
+    assert_eq!(
+        hook.get(original).await.unwrap().unwrap().superseded_by,
+        Some(committed)
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM remember_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    daemon.stop().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hook_writes_collapse_near_duplicates_at_write_time() {
     let daemon = RunningDaemon::start(2).await;
     let ns = Namespace::Project("hook-neardup".to_string());
@@ -2298,15 +2474,32 @@ async fn hook_writes_collapse_near_duplicates_at_write_time() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        reported, second,
-        "hook receipts must name the curated survivor"
-    );
-    let survivor = client.get(reported).await.unwrap().unwrap();
+    assert_ne!(reported, second, "an incoming predecessor protects the tip");
+    let survivor = client.get(second).await.unwrap().unwrap();
     assert!(survivor.human_curated && survivor.archived_at.is_none());
-    let live = client.list(None, 50).await.unwrap();
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].id, second);
+    assert!(client
+        .get(reported)
+        .await
+        .unwrap()
+        .unwrap()
+        .archived_at
+        .is_none());
+    assert_eq!(client.list(None, 50).await.unwrap().len(), 2);
+    let protected = store_plain(&mut client, "fresh hook pair", 0.7).await;
+    curator
+        .update(
+            protected.clone(),
+            MemoryUpdates {
+                human_curated: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store_plain(&mut client, "fresh hook pair", 0.7).await,
+        protected
+    );
 
     daemon.stop().await;
 }
@@ -2636,12 +2829,44 @@ async fn retention_forget_flow_over_the_wire_respects_guards() {
 
     // Hard execute (same-uid peer passes the admin gate, like scrub): purged
     // from the DB — get returns None.
+    let reader = rusqlite::Connection::open(dir.path().join("memory.db")).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT content FROM memories")
+        .unwrap();
+    let mut live = Client::connect(&socket, ns.clone()).await.unwrap();
+    live.subscribe().await.unwrap();
     let outcome = client
         .forget_execute(policy.clone(), rb_types::ForgetMode::Hard)
         .await
         .unwrap();
     assert_eq!((outcome.archived, outcome.purged), (0, 1));
     assert!(client.get(old_low_id.clone()).await.unwrap().is_none());
+    assert!(outcome.failure.is_some() && outcome.wal_checkpoint.unwrap().busy);
+    let rb_proto::SubscribeItem::Change(event) = live.recv_change().await.unwrap() else {
+        panic!("missing live purge");
+    };
+    assert_eq!(event.id, old_low_id);
+    assert_eq!(event.kind, rb_types::ChangeKind::Archived);
+    let mut replay = Client::connect(&socket, ns.clone()).await.unwrap();
+    replay
+        .subscribe_since(Some(event.seq.unwrap() - 1))
+        .await
+        .unwrap();
+    let rb_proto::SubscribeItem::Change(replayed) = replay.recv_change().await.unwrap() else {
+        panic!("missing replayed purge");
+    };
+    assert_eq!((replayed.id, replayed.seq), (event.id, event.seq));
+    assert!(client.retry_cleanup().await.unwrap().0.unwrap().busy);
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(client
+        .retry_cleanup()
+        .await
+        .unwrap()
+        .0
+        .unwrap()
+        .complete(false));
+    drop(live);
+    drop(replay);
 
     // Every guardrail memory SURVIVED all three passes, active and intact.
     for (id, label) in [
@@ -2970,6 +3195,124 @@ async fn dependency_review_flags_marks_and_resolves_over_the_wire() {
         DependencyEventKind::MarkedWrong
     );
 
+    // The purge warning is independent of its link and of the original log.
+    let text = "Billing ledger service requires audit receipts";
+    let remember = async |client: &mut Client| {
+        client
+            .remember(
+                text.into(),
+                None,
+                MemoryType::ArchitectureDecision,
+                8,
+                vec![],
+                vec![],
+                vec![],
+                Some(1.0),
+            )
+            .await
+            .unwrap()
+    };
+    let retained = remember(&mut client).await;
+    let twin = remember(&mut client).await;
+    client
+        .link(
+            retained.clone(),
+            revised.clone(),
+            LinkType::DerivedFrom,
+            None,
+        )
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    db.execute(
+        "UPDATE memories SET created_at=1,importance=2,base_importance=2 WHERE memory_id=?1",
+        [revised.to_string()],
+    )
+    .unwrap();
+    let out = client
+        .forget_execute(
+            rb_types::RetentionPolicy {
+                enabled: true,
+                max_age_days: Some(30),
+                ..Default::default()
+            },
+            rb_types::ForgetMode::Hard,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.purged, 1);
+    let shown = dependency_items(&mut client)
+        .await
+        .into_iter()
+        .find(|item| item.members[0].id == retained)
+        .unwrap();
+    assert_eq!(shown.dependencies[0].id, revised);
+    assert!(shown.dependencies[0].purged && shown.dependencies[0].summary.is_empty());
+    client
+        .resolve_listed_item(&shown, ReviewAction::Snooze { days: 2 }, None)
+        .await
+        .unwrap();
+    assert!(!dependency_items(&mut client)
+        .await
+        .iter()
+        .any(|item| item.members[0].id == retained));
+    client
+        .review_apply(rb_types::ReviewPolicy::AutoMergeDups, None, None, None)
+        .await
+        .unwrap();
+    for id in [&retained, &twin] {
+        assert!(client
+            .get(id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none());
+    }
+    let order = ranked(&mut client).await;
+    for pending in [true, false] {
+        let context = client.context().await.unwrap();
+        assert_eq!(
+            context
+                .stable
+                .iter()
+                .find(|entry| entry.id == retained)
+                .unwrap()
+                .dependency_review,
+            pending
+        );
+        let hits = client
+            .recall("billing ledger".into(), None, vec![], 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .find(|hit| hit.memory.id == retained)
+                .unwrap()
+                .dependency_review,
+            pending
+        );
+        if pending {
+            client
+                .resolve_listed_item(
+                    &shown,
+                    ReviewAction::Keep {
+                        bump: false,
+                        observations: vec![],
+                        state: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    same_ranking(
+        &order,
+        &ranked(&mut client).await,
+        "purge marker must not affect rank",
+    );
+
     daemon.stop().await;
 }
 
@@ -3275,10 +3618,25 @@ async fn review_apply_auto_merge_dups_merges_pair_and_feeds_history() {
     let ns = Namespace::Project("review-apply".to_string());
     let mut client = cli_client(&daemon.socket, &ns).await.unwrap();
 
-    let dup_a = store_plain(&mut client, "retro notes live in the shared drive", 0.9).await;
-    let dup_b = store_plain(&mut client, "retro notes live in the shared drive", 0.6).await;
+    let unequal = [
+        store_plain(&mut client, "different confidence", 0.9).await,
+        store_plain(&mut client, "different confidence", 0.6).await,
+    ];
+    let mut author = Client::connect_with_identity(
+        &daemon.socket,
+        ns.clone(),
+        Some(ClientIdentity {
+            source: Some("mcp".into()),
+            session_id: Some("session".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let dup_a = store_plain(&mut author, "retro notes live in the shared drive", 0.9).await;
+    let dup_b = store_plain(&mut author, "retro notes live in the shared drive", 0.9).await;
     let con_a = store_plain(&mut client, "use tabs in this repository", 1.0).await;
-    let con_b = store_plain(&mut client, "use spaces in this repository", 1.0).await;
+    let con_b = store_plain(&mut client, "use tabs in this repository", 1.0).await;
     client
         .link(
             con_a.clone(),
@@ -3289,6 +3647,18 @@ async fn review_apply_auto_merge_dups_merges_pair_and_feeds_history() {
         .await
         .unwrap();
 
+    let mut sub = Client::connect(&daemon.socket, ns.clone()).await.unwrap();
+    sub.subscribe().await.unwrap();
+    let err = client
+        .resolve_review_item(
+            rb_types::ReviewReason::NearDuplicate,
+            vec![con_a.clone(), con_b.clone()],
+            rb_types::ReviewAction::Merge,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
     let outcome = client
         .review_apply(rb_types::ReviewPolicy::AutoMergeDups, None, None, None)
         .await
@@ -3301,6 +3671,10 @@ async fn review_apply_auto_merge_dups_merges_pair_and_feeds_history() {
     );
     assert_eq!(outcome.total_items, 2);
     assert_eq!(outcome.failure, None);
+
+    for id in unequal {
+        assert!(client.get(id).await.unwrap().unwrap().archived_at.is_none());
+    }
 
     // Both originals archived and superseded by ONE combined memory.
     let a = client.get(dup_a.clone()).await.unwrap().unwrap();
@@ -3318,19 +3692,23 @@ async fn review_apply_auto_merge_dups_merges_pair_and_feeds_history() {
     );
     assert!(
         (merged.confidence - 0.9).abs() < 1e-6,
-        "merge keeps the strongest confidence, got {}",
+        "merge keeps the common confidence, got {}",
         merged.confidence
     );
     assert_eq!(
         merged.origin_source.as_deref(),
-        Some("cli"),
-        "REV-4: the resolution records the standard provenance"
+        Some("mcp"),
+        "the reviewer must not replace the author's provenance"
     );
+    assert_eq!(merged.session_id, a.session_id);
+    assert_eq!(merged.origin_channel, a.origin_channel);
+    assert_eq!(merged.trust_class, a.trust_class);
+    assert_eq!(merged.summary, a.summary);
 
     // The contradiction pair is untouched.
     for id in [&con_a, &con_b] {
         let m = client.get((*id).clone()).await.unwrap().unwrap();
-        assert!(m.archived_at.is_none());
+        assert!(m.archived_at.is_none() && m.contested);
     }
 
     // History (PRD 5 integration): the original's timeline walks forward to
@@ -3342,13 +3720,53 @@ async fn review_apply_auto_merge_dups_merges_pair_and_feeds_history() {
         "the merge shows up in the supersede chain: {history:?}"
     );
 
-    // The queue converges: re-running review no longer surfaces the dup pair.
-    let plan = client.review_plan(None, None, None, None).await.unwrap();
+    let created = next_change(&mut sub).await;
+    let first = next_change(&mut sub).await;
+    let second = next_change(&mut sub).await;
+    assert_eq!(created.kind, rb_types::ChangeKind::Created);
+    assert_eq!(created.id, merged_id);
+    assert_eq!(first.kind, rb_types::ChangeKind::Archived);
+    assert_eq!(second.kind, rb_types::ChangeKind::Archived);
     assert!(
-        plan.items
-            .iter()
-            .all(|i| i.reason != rb_types::ReviewReason::NearDuplicate),
-        "merged pair must not resurface: {plan:?}"
+        first.id != second.id
+            && [&first.id, &second.id].contains(&&dup_a)
+            && [&first.id, &second.id].contains(&&dup_b)
+    );
+    let db = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    for (event, op) in [
+        (&created, "insert"),
+        (&first, "supersede"),
+        (&second, "supersede"),
+    ] {
+        let (id, kind): (String, String) = db
+            .query_row(
+                "SELECT memory_id, op FROM memory_oplog WHERE seq=?1",
+                [event.seq.unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((id, kind.as_str()), (event.id.to_string(), op));
+    }
+    let actor: String = db.query_row("SELECT json_extract(details,'$.actor.source') FROM memory_oplog WHERE op='review_resolve'",[],|r| r.get(0)).unwrap();
+    assert_eq!(actor, "cli");
+    assert!(client
+        .history(dup_b, None)
+        .await
+        .unwrap()
+        .chain
+        .iter()
+        .any(|entry| entry.id == merged_id));
+    let repeated = client
+        .review_apply(rb_types::ReviewPolicy::AutoMergeDups, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(repeated.merged, 0);
+    assert_eq!(repeated.failure, None);
+    let sentinel = store_plain(&mut client, "event fence", 1.0).await;
+    assert_eq!(
+        next_change(&mut sub).await.id,
+        sentinel,
+        "no extra mutation events"
     );
 
     daemon.stop().await;
@@ -4377,11 +4795,11 @@ async fn choice_key_hook_duplicate_keeps_the_holder_in_either_order() {
         Some(holder.clone())
     );
     let next = store_plain(&mut hook, "use reqwest", 0.7).await;
-    assert_eq!(next, holder);
+    assert_ne!(next, holder);
     hook.set_next_choice_key("transport".into()).unwrap();
-    let other = store_plain(&mut hook, "use reqwest", 0.7).await;
-    assert_ne!(other, holder);
-    assert_eq!(hook.list(None, 10).await.unwrap().len(), 2);
+    let other = store_plain(&mut hook, "use hyper", 0.7).await;
+    assert_eq!(store_plain(&mut hook, "use hyper", 0.7).await, other);
+    assert_eq!(hook.list(None, 10).await.unwrap().len(), 3);
     daemon.stop().await;
 }
 
@@ -4417,6 +4835,25 @@ async fn keyed_hook_survivor_is_stable_across_concurrent_retries() {
         matches!(remember_keyed(&mut a,"retry","use curl",&[],5).await, Err(Error::RequestIdReused {memory_id: Some(id),..}) if id == holder)
     );
     assert_eq!(a.list(None, 10).await.unwrap().len(), 1);
+    let (third, replayed) = remember_keyed(&mut a, "third", "use reqwest", &[], 5)
+        .await
+        .unwrap();
+    assert!(!replayed);
+    assert_ne!(third, holder);
+    drop(a);
+    assert_eq!(
+        remember_keyed(&mut b, "third", "use reqwest", &[], 5)
+            .await
+            .unwrap(),
+        (third, true)
+    );
+    assert_eq!(
+        remember_keyed(&mut b, "retry", "use reqwest", &[], 5)
+            .await
+            .unwrap(),
+        (holder, true)
+    );
+    assert_eq!(b.list(None, 10).await.unwrap().len(), 2);
     daemon.stop().await;
 }
 

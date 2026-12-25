@@ -84,31 +84,43 @@ pub(crate) fn archive_with_details(
     namespace: Option<&Namespace>,
 ) -> Result<bool> {
     immediate_tx(conn, || {
-        let affected = conn
-            .execute(
-                "UPDATE memories
+        archive_in_tx(conn, site_id, id, details, protect_curated, namespace)
+    })
+}
+
+/// Caller owns the immediate transaction, including any retention recheck.
+pub(crate) fn archive_in_tx(
+    conn: &rusqlite::Connection,
+    site_id: &str,
+    id: &MemoryId,
+    details: &str,
+    protect_curated: bool,
+    namespace: Option<&Namespace>,
+) -> Result<bool> {
+    let affected = conn
+        .execute(
+            "UPDATE memories
                  SET archived_at = ?1, updated_at = ?1
                  WHERE memory_id = ?2 AND archived_at IS NULL
                    AND (?3 IS NULL OR namespace = ?3)
                    AND (?4 = 0 OR human_curated = 0)",
-                rusqlite::params![
-                    chrono::Utc::now().timestamp(),
-                    id.to_string(),
-                    namespace.map(Namespace::as_db_string),
-                    protect_curated,
-                ],
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        if affected > 0 {
-            conn.execute(
-                "DELETE FROM memory_vectors WHERE memory_id = ?1",
-                rusqlite::params![id.to_string()],
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-            append_oplog(conn, site_id, "archive", id, details)?;
-        }
-        Ok(affected > 0)
-    })
+            rusqlite::params![
+                chrono::Utc::now().timestamp(),
+                id.to_string(),
+                namespace.map(Namespace::as_db_string),
+                protect_curated,
+            ],
+        )
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    if affected > 0 {
+        conn.execute(
+            "DELETE FROM memory_vectors WHERE memory_id = ?1",
+            rusqlite::params![id.to_string()],
+        )
+        .map_err(|e| Error::Storage(e.to_string()))?;
+        append_oplog(conn, site_id, "archive", id, details)?;
+    }
+    Ok(affected > 0)
 }
 pub(crate) fn embedding_bytes(embedding: &[f32]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(embedding.len() * 4);

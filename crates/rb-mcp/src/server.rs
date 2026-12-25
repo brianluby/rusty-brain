@@ -380,6 +380,7 @@ mod tests {
                     moved: 0,
                     vectors: 0,
                 },
+                Request::RetryCleanup => unreachable!("no MCP operation retries cleanup"),
                 Request::Scrub => Response::Scrubbed {
                     scanned: 0,
                     redacted: 0,

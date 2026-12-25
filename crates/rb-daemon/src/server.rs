@@ -218,6 +218,9 @@ impl Daemon {
         embedder: SharedEmbedder,
         accept_model_change: bool,
     ) -> Result<Self> {
+        if let Some(threshold) = config.abstain_threshold {
+            rb_config::validate_abstain_threshold(f64::from(threshold))?;
+        }
         let dim = embedder.dim();
 
         // Fail closed on a non-loopback HTTP bind BEFORE any filesystem or
@@ -343,6 +346,12 @@ impl Daemon {
             http,
             http_addr,
         })
+    }
+
+    /// Set the optional recall probe budget before `run` clones the store for connections.
+    #[doc(hidden)]
+    pub fn set_audit_timeout_for_test(&mut self, timeout: std::time::Duration) {
+        self.store.audit_timeout = timeout;
     }
 
     /// The actual bound address of the opt-in HTTP listener (port 0 resolved),
@@ -581,6 +590,7 @@ fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
 /// storage workers so cancellation cannot release it before connections close.
 pub(crate) struct DatabaseGuard {
     _database_file: File,
+    pub(crate) file_identity: (u64, u64),
     _admission_file: File,
     database_existed: bool,
 }
@@ -649,6 +659,7 @@ impl DatabaseGuard {
             .map_err(|e| Error::Io(format!("chmod 0600 {}: {e}", path.display())))?;
         Ok(Self {
             _database_file: database_file,
+            file_identity: (database_metadata.dev(), database_metadata.ino()),
             _admission_file: admission_file,
             database_existed,
         })
@@ -996,7 +1007,8 @@ fn is_admin_op(req: &Request) -> bool {
         Request::RunJob { .. }
         | Request::Reembed { .. }
         | Request::NamespaceRename { .. }
-        | Request::Scrub => true,
+        | Request::Scrub
+        | Request::RetryCleanup => true,
         // Forget: only the HARD EXECUTE purges irreversibly — peer-gated
         // like Scrub. Apply-execute archives (reversible, namespace-scoped
         // like Delete) and dry-runs of either mode are read-only, so none of
@@ -1061,6 +1073,26 @@ impl rb_engine::RepoStateProvider for GitRepoState {
             self.0.as_deref()?,
             std::time::Duration::from_secs(2),
         )
+    }
+}
+
+/// An omitted daemon override inherits the engine's calibrated gate. Only
+/// an explicit zero requests the low-level builder's `None` (gate off).
+pub(crate) fn configured_engine(
+    store: StoreHandle,
+    embedder: SharedEmbedder,
+    namespace: rb_types::Namespace,
+    fusion: rb_engine::FusionMode,
+    threshold: Option<f32>,
+    gate: rb_types::WriteGateConfig,
+) -> MemoryEngine<StoreHandle, SharedEmbedder> {
+    let engine = MemoryEngine::new(store, embedder, namespace)
+        .with_fusion_mode(fusion)
+        .with_write_gate(gate);
+    match threshold {
+        None => engine,
+        Some(0.0) => engine.with_abstain_threshold(None),
+        Some(value) => engine.with_abstain_threshold(Some(value)),
     }
 }
 
@@ -1181,11 +1213,15 @@ async fn handle_connection(
     // engine; the stats path reports it alongside the DB's recorded model.
     let provider_model = embedder.model_id().to_string();
     let engine = {
-        let base = MemoryEngine::new(store, embedder, namespace.clone())
-            .with_fusion_mode(fusion_mode)
-            .with_abstain_threshold(abstain_threshold)
-            .with_write_gate(write_gate)
-            .with_repo_state_provider(repo_state);
+        let base = configured_engine(
+            store,
+            embedder,
+            namespace.clone(),
+            fusion_mode,
+            abstain_threshold,
+            write_gate,
+        )
+        .with_repo_state_provider(repo_state);
         match enricher {
             Some(e) => base.with_enricher(e),
             None => base,
@@ -1335,66 +1371,6 @@ pub(crate) fn validate_namespace(namespace: rb_types::Namespace) -> Result<rb_ty
     }
 }
 
-/// Best-effort, bounded deduplication of proven-equivalent hook captures.
-/// Semantic neighbors alone never authorize supersede; the store rechecks exact
-/// authored fields, namespace and safety metadata in the mutation transaction.
-/// Only hook-sourced candidates are eligible, so user/cli/mcp/job rows stay live.
-/// Return the final survivor so capture ledgers never record a row we just archived.
-async fn suppress_hook_near_duplicates<P>(
-    engine: &MemoryEngine<StoreHandle, P>,
-    job_store: &StoreHandle,
-    namespace: &rb_types::Namespace,
-    new_id: rb_types::MemoryId,
-) -> rb_types::MemoryId
-where
-    P: EmbeddingProvider,
-{
-    let dups = match job_store
-        .equivalent_duplicates(
-            namespace.clone(),
-            new_id.clone(),
-            rb_store::SqliteStore::HOOK_NEAR_DUP_THRESHOLD,
-            rb_store::SqliteStore::HOOK_NEAR_DUP_LIMIT,
-        )
-        .await
-    {
-        Ok(dups) => dups,
-        Err(e) => {
-            warn!(error = %e, "near-dup scan failed; skipping write-time suppression");
-            return new_id;
-        }
-    };
-    let mut survivor = new_id;
-    for (dup_id, _similarity) in dups {
-        if dup_id == survivor {
-            continue;
-        }
-        // Only collapse hook captures; concurrent curation can select an older survivor.
-        // `peek` (not `get`) so inspecting a candidate's provenance never
-        // records an access — a maintenance scan must not pollute the W3.7
-        // usefulness signal on memories it deliberately leaves alone.
-        match engine.peek(dup_id.clone()).await {
-            Ok(Some(note)) if note.origin_source.as_deref() == Some("hook") => {
-                match job_store
-                    .supersede_duplicate(namespace.clone(), dup_id, survivor.clone())
-                    .await
-                {
-                    Ok(Some(receipt)) => survivor = receipt.survivor,
-                    Ok(None) => {}
-                    Err(e) => {
-                        warn!(error = %e, "near-dup supersede failed; leaving the duplicate live");
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(error = %e, "near-dup candidate fetch failed; skipping it");
-            }
-        }
-    }
-    survivor
-}
-
 /// Apply ONE review resolution (PRD 2026-07-02 REV-2). Fail-closed order:
 /// validate the action shape against the item's REASON and member ids
 /// (merge is near-duplicate-only), re-validate the planned relationship at
@@ -1477,6 +1453,9 @@ where
     for id in ids {
         match engine.peek(id.clone()).await? {
             Some(note) => notes.push(note),
+            None if !explicit => {
+                return Err(Error::StalePlan(format!("{id} disappeared before review")))
+            }
             None => return Err(Error::NotFound(id.clone())),
         }
     }
@@ -1567,7 +1546,10 @@ where
             }
         }
         ReviewAction::Merge => {
-            let (a, b) = (&notes[0], &notes[1]);
+            let originals: [rb_types::MemoryNote; 2] = notes
+                .try_into()
+                .map_err(|_| Error::InvalidArgument("merge requires two originals".into()))?;
+            let [a, b] = &originals;
             // A review merge retires both originals. Only a superseding write
             // can transfer a choice key to its replacement.
             if a.choice_key.is_some() || b.choice_key.is_some() {
@@ -1587,91 +1569,105 @@ where
             // `[quarantined]` marker. Refuse; the quarantine must be
             // explicitly resolved (e.g. admin forget) first.
             if a.is_quarantined() || b.is_quarantined() {
+                if !explicit {
+                    return Err(Error::StalePlan("a member is quarantined".into()));
+                }
                 return Err(Error::InvalidArgument(
                     "merge refused: one member is quarantined (untrusted origin); \
                      resolve its quarantine before merging"
                         .to_string(),
                 ));
             }
-            // Deterministic combine: identical contents collapse to one;
-            // otherwise both bodies are kept, first member first. Metadata
-            // keeps the strongest signal (max importance/confidence) and the
-            // union of keywords/tags/files/anchors; the graph edges are
-            // unioned inside the store transaction.
-            let content = if a.content == b.content {
-                a.content.clone()
+            let (note, embedding) = if explicit {
+                // Deterministic combine: identical contents collapse to one;
+                // otherwise both bodies are kept, first member first. Metadata
+                // keeps the strongest signal (max importance/confidence) and the
+                // union of keywords/tags/files/anchors; the graph edges are
+                // unioned inside the store transaction.
+                let content = if a.content == b.content {
+                    a.content.clone()
+                } else {
+                    format!("{}\n\n---\n\n{}", a.content, b.content)
+                };
+                let mut keywords = a.keywords.clone();
+                for k in &b.keywords {
+                    if !keywords.contains(k) {
+                        keywords.push(k.clone());
+                    }
+                }
+                let mut tags = a.tags.clone();
+                for t in &b.tags {
+                    if !tags.contains(t) {
+                        tags.push(t.clone());
+                    }
+                }
+                let mut related_files = a.related_files.clone();
+                for f in &b.related_files {
+                    if !related_files.contains(f) {
+                        related_files.push(f.clone());
+                    }
+                }
+                let mut anchors = a.anchors.clone();
+                for an in &b.anchors {
+                    if !anchors.contains(an) {
+                        anchors.push(an.clone());
+                    }
+                }
+                let context = [&a.context, &b.context]
+                    .into_iter()
+                    .find(|c| !c.is_empty())
+                    .cloned();
+                let memory_type = if b.importance > a.importance {
+                    b.memory_type
+                } else {
+                    a.memory_type
+                };
+                engine
+                    .compose_note(rb_engine::RememberInput {
+                        legacy_unknown: false,
+                        content,
+                        context,
+                        memory_type,
+                        importance: a.importance.max(b.importance),
+                        keywords,
+                        tags,
+                        related_files,
+                        human_curated: false,
+                        confidence: Some(a.confidence.max(b.confidence)),
+                        provenance: provenance.clone(),
+                        // Daemon-internal continuity (Vikunja #63), conservative
+                        // (PR #89 review): the merged body is only as backed as
+                        // its WEAKEST member — max() would let an
+                        // agent-attested near-duplicate ride a measured row's
+                        // class, the exact self-promotion the ladder forbids.
+                        trust_class: Some(a.trust_class.min(b.trust_class)),
+                        choice_key: None,
+                        anchors,
+                    })
+                    .await?
             } else {
-                format!("{}\n\n---\n\n{}", a.content, b.content)
+                engine
+                    .compose_policy_merge(a, a.importance.max(b.importance), provenance.channel)
+                    .await?
             };
-            let mut keywords = a.keywords.clone();
-            for k in &b.keywords {
-                if !keywords.contains(k) {
-                    keywords.push(k.clone());
-                }
-            }
-            let mut tags = a.tags.clone();
-            for t in &b.tags {
-                if !tags.contains(t) {
-                    tags.push(t.clone());
-                }
-            }
-            let mut related_files = a.related_files.clone();
-            for f in &b.related_files {
-                if !related_files.contains(f) {
-                    related_files.push(f.clone());
-                }
-            }
-            let mut anchors = a.anchors.clone();
-            for an in &b.anchors {
-                if !anchors.contains(an) {
-                    anchors.push(an.clone());
-                }
-            }
-            let context = [&a.context, &b.context]
-                .into_iter()
-                .find(|c| !c.is_empty())
-                .cloned();
-            let memory_type = if b.importance > a.importance {
-                b.memory_type
-            } else {
-                a.memory_type
-            };
-            let (note, embedding) = engine
-                .compose_note(rb_engine::RememberInput {
-                    legacy_unknown: false,
-                    content,
-                    context,
-                    memory_type,
-                    importance: a.importance.max(b.importance),
-                    keywords,
-                    tags,
-                    related_files,
-                    human_curated: false,
-                    confidence: Some(a.confidence.max(b.confidence)),
-                    provenance: provenance.clone(),
-                    // Daemon-internal continuity (Vikunja #63), conservative
-                    // (PR #89 review): the merged body is only as backed as
-                    // its WEAKEST member — max() would let an
-                    // agent-attested near-duplicate ride a measured row's
-                    // class, the exact self-promotion the ladder forbids.
-                    trust_class: Some(a.trust_class.min(b.trust_class)),
-                    choice_key: None,
-                    anchors,
-                })
-                .await?;
             let new_id = note.id.clone();
             let details = serde_json::json!({
                 "key": key,
                 "action": "merge",
                 "ids": ids.iter().map(std::string::ToString::to_string).collect::<Vec<_>>(),
                 "merged_into": new_id.to_string(),
+                "actor": {
+                    "source": provenance.origin_source,
+                    "channel": provenance.channel,
+                    "user": provenance.origin_user,
+                    "agent": provenance.origin_agent,
+                },
             })
             .to_string();
             job_store
                 .review_merge(
                     namespace.clone(),
-                    a.id.clone(),
-                    b.id.clone(),
+                    originals,
                     threshold,
                     note,
                     embedding,
@@ -2206,8 +2202,6 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
-            let unkeyed_hook =
-                request_key.is_none() && provenance.origin_source.as_deref() == Some("hook");
             let remembered = match (request_key, supersedes) {
                 (Some(key), supersedes) => {
                     engine
@@ -2225,16 +2219,7 @@ where
                 (None, None) => engine.remember(input).await.map(|id| (id, false)),
             };
             match remembered {
-                // A replay wrote nothing: it returns the first request's
-                // memory id and skips the post-write hook dedup.
-                Ok((id, true)) => Response::Remembered { id, replay: true },
-                Ok((mut id, false)) => {
-                    // Request-ID writes already settled their survivor in the ledger transaction.
-                    if unkeyed_hook {
-                        id = suppress_hook_near_duplicates(engine, job_store, namespace, id).await;
-                    }
-                    Response::Remembered { id, replay: false }
-                }
+                Ok((id, replay)) => Response::Remembered { id, replay },
                 Err(e) => error_to_response(e),
             }
         }
@@ -2618,20 +2603,23 @@ where
                 Err(e) => error_to_response(e),
             }
         }
-        // Admin op (peer-gated above): retroactive secret redaction across all
-        // namespaces through the single writer (W2.4).
+        // Database-wide checkpoint; no policy lookup, sweep or event.
+        Request::RetryCleanup => {
+            let (wal_checkpoint, wal_checkpoint_error) = match job_store.retry_cleanup().await {
+                Ok(row) => (Some(row), None),
+                Err(_) => (None, Some("WAL checkpoint unavailable".into())),
+            };
+            Response::CleanupRetried {
+                wal_checkpoint,
+                wal_checkpoint_error,
+            }
+        }
         Request::Scrub => match job_store.scrub().await {
             Ok(outcome) => Response::Scrubbed {
                 scanned: outcome.scanned,
                 redacted: outcome.redacted,
                 reembed_pending: outcome.reembed_pending,
-                wal_checkpoint: outcome.wal_checkpoint.map(|checkpoint| {
-                    rb_proto::ScrubCheckpoint {
-                        busy: checkpoint.busy,
-                        log_frames: checkpoint.log_frames,
-                        checkpointed_frames: checkpoint.checkpointed_frames,
-                    }
-                }),
+                wal_checkpoint: outcome.wal_checkpoint,
                 wal_checkpoint_error: outcome.wal_checkpoint_error,
             },
             Err(e) => error_to_response(e),
@@ -2676,6 +2664,7 @@ mod tests {
         }));
         // Scrub is the W2.4 cross-namespace admin op; it MUST be gated too.
         assert!(is_admin_op(&Request::Scrub));
+        assert!(is_admin_op(&Request::RetryCleanup));
         for not_admin in [
             Request::Ping,
             Request::Context,
@@ -2768,7 +2757,15 @@ mod tests {
                 };
                 let left_note = make_note(&ns, left, 5);
                 let right_note = make_note(&ns, right, 9);
-                let duplicate = make_note(&ns, left, 3);
+                let decision_twin = make_note(&ns, left, 3);
+                let twin_id = decision_twin.id.clone();
+                let mut control = make_note(&ns, left, 5);
+                control.memory_type = MemoryType::Insight;
+                control.tags = vec!["hook".into()];
+                let control_id = control.id.clone();
+                let mut duplicate = control.clone();
+                duplicate.id = rb_types::MemoryId::new();
+                duplicate.importance = 3;
                 let foreign = make_note(&foreign_ns, left, 10);
                 let (left_id, right_id, duplicate_id, foreign_id) = (
                     left_note.id.clone(),
@@ -2780,12 +2777,16 @@ mod tests {
                     (left_note, &vectors[index * 2]),
                     (right_note, &vectors[index * 2 + 1]),
                     (foreign, &vectors[index * 2]),
+                    (decision_twin, &vectors[index * 2]),
+                    (control, &vectors[index * 2]),
                 ] {
-                    let id = note.id.clone();
-                    let is_local = note.namespace == ns;
-                    store.write(note, Some(vector.clone())).await.unwrap();
-                    if eager && is_local {
-                        suppress_hook_near_duplicates(&engine, &store, &ns, id).await;
+                    if eager && note.namespace == ns {
+                        store
+                            .write_with_receipt(note, Some(vector.clone()), None, None)
+                            .await
+                            .unwrap();
+                    } else {
+                        store.write(note, Some(vector.clone())).await.unwrap();
                     }
                 }
                 let neighbors = store
@@ -2805,12 +2806,14 @@ mod tests {
                 if eager && similarity >= rb_store::SqliteStore::HOOK_NEAR_DUP_THRESHOLD {
                     eager_near_pairs += 1;
                 }
-                store
-                    .write(duplicate, Some(vectors[index * 2].clone()))
-                    .await
-                    .unwrap();
+                let vector = Some(vectors[index * 2].clone());
                 if eager {
-                    suppress_hook_near_duplicates(&engine, &store, &ns, duplicate_id.clone()).await;
+                    store
+                        .write_with_receipt(duplicate, vector, None, None)
+                        .await
+                        .unwrap();
+                } else {
+                    store.write(duplicate, vector).await.unwrap();
                 }
                 let config = crate::jobs::ConsolidationConfig {
                     enabled: true,
@@ -2832,9 +2835,9 @@ mod tests {
                 assert_eq!(second.changed, 0, "repeat pass must be idempotent");
 
                 let (survivor_id, retired_id) = if eager {
-                    (&duplicate_id, &left_id)
+                    (&duplicate_id, &control_id)
                 } else {
-                    (&left_id, &duplicate_id)
+                    (&control_id, &duplicate_id)
                 };
                 let retired = store
                     .get(ns.clone(), retired_id.clone())
@@ -2845,6 +2848,8 @@ mod tests {
                 assert!(retired.archived_at.is_some());
                 for (namespace, id, content) in [
                     (&ns, survivor_id, *left),
+                    (&ns, &left_id, *left),
+                    (&ns, &twin_id, *left),
                     (&ns, &right_id, *right),
                     (&foreign_ns, &foreign_id, *left),
                 ] {
@@ -2865,7 +2870,17 @@ mod tests {
                 assert!(recalled.iter().all(|r| r.memory.id != *retired_id));
                 assert!(recalled.iter().all(|r| r.memory.namespace == ns));
                 if eager {
-                    suppress_hook_near_duplicates(&engine, &store, &ns, survivor_id.clone()).await;
+                    assert!(store
+                        .equivalent_duplicates(
+                            ns.clone(),
+                            survivor_id.clone(),
+                            0.97,
+                            8,
+                            rb_store::DuplicateIntent::Hook
+                        )
+                        .await
+                        .unwrap()
+                        .is_empty());
                 }
                 assert_eq!(
                     crate::jobs::consolidation::run(&store, &config)
@@ -2914,6 +2929,36 @@ mod tests {
 
     // W2.6: the admin decision is the kernel-verified uid equaling the
     // daemon's euid — unreadable peer creds and foreign uids fail closed.
+    #[tokio::test]
+    async fn admin_ops_retry_cleanup_refuses_unverified_and_foreign_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreHandle::start(dir.path().join("peer.db"), 8, 1).unwrap();
+        let engine = MemoryEngine::new(
+            store.clone(),
+            rb_embed::DeterministicProvider::new(8),
+            Namespace::Global,
+        );
+        for uid in [None, Some(process_euid().wrapping_add(1))] {
+            let response = dispatch(
+                &engine,
+                &store,
+                &JobsConfig::default(),
+                None,
+                &rb_engine::Provenance::default(),
+                &RecallChannelCounters::default(),
+                &Namespace::Global,
+                "deterministic",
+                PeerIdentity { uid },
+                Request::RetryCleanup,
+            )
+            .await;
+            assert!(
+                matches!(response, Response::Error { kind, .. } if kind == "permission_denied")
+            );
+        }
+        store.shutdown().await;
+    }
+
     #[test]
     fn peer_identity_admin_is_same_euid_and_fails_closed() {
         let me = process_euid();
@@ -3829,6 +3874,142 @@ mod tests {
         store.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_sweep_rechecks_both_inputs_after_document_embedding() {
+        use rb_engine::MemoryBackend;
+        use rb_types::{MemoryNote, MemoryType, Namespace, ReviewAction, ReviewReason};
+        struct Paused(Arc<tokio::sync::Barrier>);
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for Paused {
+            fn dim(&self) -> usize {
+                8
+            }
+            fn model_id(&self) -> &str {
+                "paused"
+            }
+            async fn embed(
+                &self,
+                texts: &[String],
+                kind: rb_embed::EmbedKind,
+            ) -> Result<Vec<Vec<f32>>> {
+                self.0.wait().await;
+                self.0.wait().await;
+                rb_embed::DeterministicProvider::new(8)
+                    .embed(texts, kind)
+                    .await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let handle = StoreHandle::start(dir.path().join("race.db"), 8, 2).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let ns = Namespace::Global;
+        let engine = MemoryEngine::new(handle.clone(), Paused(barrier.clone()), ns.clone());
+        let actor = rb_engine::Provenance::default();
+        for case in 0..7 {
+            let text = if case == 1 {
+                format!("token ghp_{}", "A".repeat(36))
+            } else {
+                format!("fact {case}")
+            };
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let n = MemoryNote::new(ns.clone(), text.clone(), MemoryType::Insight, 5);
+                ids.push(n.id.clone());
+                handle.write(n, Some(vec![1.; 8])).await.unwrap();
+            }
+            let mut events = handle.subscribe();
+            let apply = apply_review_action(
+                &engine,
+                &handle,
+                &actor,
+                &ns,
+                ReviewReason::NearDuplicate,
+                &ids,
+                &ReviewAction::Merge,
+                0.95,
+                case == 1,
+                None,
+            );
+            let change = async {
+                barrier.wait().await;
+                let id = ids[0].clone();
+                match case {
+                    0 => handle
+                        .update(
+                            ns.clone(),
+                            id,
+                            rb_types::MemoryUpdates {
+                                content: Some("edited".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    1 => {
+                        handle.scrub().await.unwrap();
+                    }
+                    2 => handle.archive(ns.clone(), id).await.unwrap(),
+                    3 => handle
+                        .add_link(rb_types::MemoryLink {
+                            source_id: id,
+                            target_id: ids[1].clone(),
+                            link_type: rb_types::LinkType::References,
+                            reason: "similar".into(),
+                            strength: 1.,
+                            created_at: chrono::Utc::now(),
+                        })
+                        .await
+                        .unwrap(),
+                    4 => handle
+                        .update(
+                            ns.clone(),
+                            id,
+                            rb_types::MemoryUpdates {
+                                choice_key: Some(Some("http".into())),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    5 => handle
+                        .update(
+                            ns.clone(),
+                            id,
+                            rb_types::MemoryUpdates {
+                                human_curated: Some(true),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    _ => {
+                        let old =
+                            MemoryNote::new(ns.clone(), "earlier".into(), MemoryType::Insight, 5);
+                        let old_id = old.id.clone();
+                        handle.write(old, None).await.unwrap();
+                        handle.supersede(ns.clone(), old_id, id).await.unwrap();
+                    }
+                }
+                barrier.wait().await;
+            };
+            let (result, ()) = tokio::join!(apply, change);
+            assert!(
+                matches!(result, Err(Error::StalePlan(_))),
+                "case {case}: {result:?}"
+            );
+            assert!(engine
+                .peek(ids[1].clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .archived_at
+                .is_none());
+            assert!(!std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| e.id == ids[1] && e.kind == rb_types::ChangeKind::Archived));
+        }
+        handle.shutdown().await;
+    }
+
     /// PR #63 MEDIUM: a policy sweep must skip-and-continue past a BENIGN
     /// stale-plan collision (an item resolved concurrently between plan and
     /// apply) instead of aborting the whole batch; real errors still stop
@@ -3997,6 +4178,7 @@ mod review_frame_tests {
                 .map(|n| DependencyEvent {
                     id: MemoryId::new(),
                     event: DependencyEventKind::MarkedWrong,
+                    purged: false,
                     at: 1_800_000_000,
                     summary: "\u{1F9E0}".repeat(REVIEW_DEPENDENCY_SUMMARY_CHARS),
                     seq: n as u64 + 1,

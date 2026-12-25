@@ -123,6 +123,7 @@ fn run() -> serde_json::Value {
     let scratch = ctx
         .session_id
         .as_deref()
+        .filter(|sid| !sid.trim().is_empty())
         .map(|sid| Scratch::for_session(&namespace, sid));
 
     // Build a runtime; if that fails, fail open.
@@ -159,6 +160,7 @@ fn run() -> serde_json::Value {
         match tokio::time::timeout(
             CAPTURE_TIMEOUT,
             capture_phase(
+                args.agent,
                 &socket,
                 &namespace,
                 auto_start,
@@ -203,6 +205,7 @@ fn run() -> serde_json::Value {
 /// Connect (best-effort, only when the event needs the store) and dispatch the
 /// event to its capture flow.
 async fn capture_phase(
+    agent: rb_agents::AgentId,
     socket: &std::path::Path,
     namespace: &rb_types::Namespace,
     auto_start: Option<AutoStart>,
@@ -230,7 +233,7 @@ async fn capture_phase(
     // on the other end.
     let daemon_reached = client.is_some();
     (
-        dispatch::dispatch(client.as_mut(), scratch, ctx).await,
+        dispatch::dispatch(agent, client.as_mut(), scratch, ctx).await,
         daemon_reached,
     )
 }
@@ -606,6 +609,7 @@ mod tests {
         // Local-only events skip the connect cost; none read or write the store.
         let local_events = [
             HookEvent::PostToolUse {
+                tool_call_id: None,
                 tool_name: "Edit".to_string(),
                 tool_input: serde_json::json!({"file_path": "/x"}),
                 tool_response: serde_json::json!("ok"),

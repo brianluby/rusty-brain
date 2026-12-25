@@ -6,7 +6,7 @@ use crate::error::{io_err, storage_err};
 use crate::migrations::run_migrations;
 use std::path::Path;
 
-const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WAL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
 
 impl SqliteStore {
@@ -131,6 +131,7 @@ impl SqliteStore {
         conn: &rusqlite::Connection,
         embedding_dim: usize,
     ) -> Result<()> {
+        advance_recall_revision(conn)?;
         conn.execute_batch("DROP TABLE IF EXISTS memory_vectors;")
             .map_err(storage_err)?;
         conn.execute_batch(&vector_table_ddl(embedding_dim))
@@ -345,7 +346,7 @@ static VEC_REGISTERED: std::sync::OnceLock<std::result::Result<(), String>> =
 /// Fails closed: if registration does not return `SQLITE_OK`, this returns an
 /// error so the caller never proceeds with a connection that silently lacks
 /// the `vec0` module. Runs exactly once per process via `VEC_REGISTERED`.
-fn register_vec() -> Result<()> {
+pub(super) fn register_vec() -> Result<()> {
     let outcome = VEC_REGISTERED.get_or_init(|| {
         // SAFETY: `sqlite_vec::sqlite3_vec_init` is the FFI entry point published
         // by the sqlite-vec crate. We transmute its address to the
@@ -375,7 +376,7 @@ fn register_vec() -> Result<()> {
 /// in place exactly once at open; a fresh DB is created directly in final
 /// form. One marker covers both properties so the rebuild matrix stays
 /// two-state: marker present (current) or absent (full rebuild + cleanup).
-const VECTOR_SCHEMA_VERSION: &str = "2";
+pub(super) const VECTOR_SCHEMA_VERSION: &str = "2";
 
 /// Meta key where one-shot vector-rebuild statistics are recorded (JSON:
 /// pruned/reinserted vector counts, similarity links rescored/dropped).
@@ -455,6 +456,7 @@ where
             )
             .map_err(storage_err)?;
         if table_exists > 0 {
+            advance_recall_revision(conn)?;
             rebuild_vector_table(conn, embedding_dim)?;
         } else {
             conn.execute_batch(&vector_table_ddl(embedding_dim))
@@ -466,6 +468,18 @@ where
         Ok(())
     })
 }
+
+/// Derived-index replacements can change retrieval without touching owner rows.
+fn advance_recall_revision(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE recall_revision SET revision = revision + 1
+         WHERE typeof(revision) = 'integer' AND revision BETWEEN 0 AND 9223372036854775806",
+        [],
+    )
+    .map_err(storage_err)?;
+    Ok(())
+}
+
 /// Rebuild `memory_vectors` from a previous layout into the version-2 layout.
 /// MUST be called inside an open transaction (see [`ensure_vector_schema`]).
 ///
@@ -475,8 +489,8 @@ where
 /// Vector bytes are copied unchanged: cosine vs L2 is a query-time metric, no
 /// re-embed is needed.
 ///
-/// One-shot link revalidation (W1.1): links produced by the similarity linker
-/// (`reason = 'similar'`) were created under the L2 threshold; every such link
+/// One-shot link revalidation (W1.1): only proven similarity hints may be
+/// revalidated. Historical reasons alone are not proof. Every marked link
 /// whose endpoints both still have live vectors is re-scored with
 /// `vec_distance_cosine` and DROPPED when above
 /// [`rb_types::SIMILARITY_LINK_MAX_COSINE_DISTANCE`] (links the recalibrated
@@ -519,7 +533,7 @@ fn rebuild_vector_table(conn: &rusqlite::Connection, embedding_dim: usize) -> Re
             "SELECT COUNT(*) FROM memory_links l
                JOIN _vector_rebuild_stash s ON s.memory_id = l.source_id
                JOIN _vector_rebuild_stash t ON t.memory_id = l.target_id
-             WHERE l.reason = 'similar'",
+             WHERE l.is_similarity_hint = 1",
             [],
             |r| r.get(0),
         )
@@ -530,7 +544,7 @@ fn rebuild_vector_table(conn: &rusqlite::Connection, embedding_dim: usize) -> Re
                SELECT l.rowid FROM memory_links l
                  JOIN _vector_rebuild_stash s ON s.memory_id = l.source_id
                  JOIN _vector_rebuild_stash t ON t.memory_id = l.target_id
-               WHERE l.reason = 'similar'
+               WHERE l.is_similarity_hint = 1
                  AND vec_distance_cosine(s.embedding, t.embedding) > ?1
              )",
             rusqlite::params![max_dist],
@@ -1715,7 +1729,7 @@ mod vector_schema_tests {
 
         // L2-era links:
         //  - m1 -> m2 'similar': cosine distance 0 (same direction) => KEPT.
-        //  - m1 -> m3 'similar': cosine distance 1.0 > 0.18 => DROPPED.
+        //  - m1 -> m3 'similar': unmarked, protected despite distance 1.0.
         //  - m2 -> m3 'llm': not similarity-produced => KEPT regardless.
         //  - m1 -> m4 'similar': endpoint archived (vector pruned) => cannot
         //    be re-scored => KEPT.
@@ -1740,10 +1754,102 @@ mod vector_schema_tests {
     }
 
     #[test]
+    fn similarity_hint_migration_protects_legacy_rows_and_indexes_predecessors() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations_up_to(&conn, 19).unwrap();
+        conn.execute_batch("INSERT INTO memories(memory_id,namespace,created_at,updated_at,content,summary,keywords,tags,memory_type,importance,confidence,embedding_model)
+            VALUES ('a','global',0,0,'fact','','[]','[]','insight',5,1,''),('b','global',0,0,'fact','','[]','[]','insight',5,1,'');
+            INSERT INTO memory_links(source_id,target_id,link_type,strength,reason,created_at)
+            VALUES ('a','b','references',1,'similar',0),('b','a','contradicts',1,'similar',0);").unwrap();
+        for _ in 0..2 {
+            run_migrations(&conn).unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM memory_links WHERE is_similarity_hint=0",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                2
+            );
+            assert!(conn
+                .execute(
+                    "UPDATE memory_links SET is_similarity_hint=1 WHERE link_type='contradicts'",
+                    []
+                )
+                .is_err());
+            assert!(conn
+                .execute("UPDATE memory_links SET is_similarity_hint=2", [])
+                .is_err());
+            let plan: String = conn
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM memories WHERE superseded_by IN ('a','b')",
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+            assert!(plan.contains("idx_memories_superseded_by"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn similarity_hint_reason_alone_never_authorizes_rebuild_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let (a, _, b, _, _) = build_v1_fixture(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO memory_links(source_id,target_id,link_type,strength,reason,created_at)
+             VALUES (?1,?2,'contradicts',1,'similar',0)",
+            rusqlite::params![b.to_string(), a.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = SqliteStore::open(&path, DIM).unwrap();
+            assert!(
+                link_exists(&store, &a, &b),
+                "authored reference was deleted"
+            );
+            assert!(link_exists(&store, &b, &a), "contradiction was deleted");
+        }
+    }
+
+    #[test]
+    fn recall_revision_empty_index_rebuild_advances_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        drop(open_v1_schema(&path));
+        let store = SqliteStore::open(&path, DIM).unwrap();
+        let rebuilt = store.recall_revision().unwrap();
+        assert!(rebuilt > 0);
+        drop(store);
+        assert_eq!(
+            SqliteStore::open(&path, DIM)
+                .unwrap()
+                .recall_revision()
+                .unwrap(),
+            rebuilt
+        );
+    }
+
+    #[test]
     fn v1_db_rebuilds_once_to_cosine_partitioned_prunes_and_revalidates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v1.db");
         let (m1, m2, m3, m4, m5) = build_v1_fixture(&path);
+
+        // Only proven hints are eligible for revalidation.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE memory_links SET is_similarity_hint=1 WHERE target_id=?1",
+                [m2.to_string()],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO memory_links(source_id,target_id,link_type,strength,reason,created_at,is_similarity_hint)
+                          VALUES (?1,?2,'references',1,'similar',0,1)", [m3.to_string(),m1.to_string()]).unwrap();
+        }
 
         // The open path performs the one-shot rebuild.
         let store = SqliteStore::open(&path, DIM).unwrap();
@@ -1801,7 +1907,11 @@ mod vector_schema_tests {
         // dropped; the same-direction 'similar' link, the non-similarity
         // ('llm') link, and the unscoreable archived-endpoint link survive.
         assert!(link_exists(&store, &m1, &m2), "near similar link kept");
-        assert!(!link_exists(&store, &m1, &m3), "far similar link dropped");
+        assert!(
+            link_exists(&store, &m1, &m3),
+            "unmarked reference protected"
+        );
+        assert!(!link_exists(&store, &m3, &m1), "far hint dropped");
         assert!(link_exists(&store, &m2, &m3), "non-similarity link kept");
         assert!(link_exists(&store, &m1, &m4), "unscoreable link kept");
 

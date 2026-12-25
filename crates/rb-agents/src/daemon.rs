@@ -264,26 +264,26 @@ impl DaemonClient {
     /// Link `from` to each of `targets` with `derived_from` (openspec
     /// `session-read-set`): the summary `from` was produced by a session
     /// that read those memories. Best-effort and bounded by `budget` as a
-    /// whole. A target the daemon refuses (archived, missing, already
-    /// linked) is skipped and the rest continue. A timeout or a transport
-    /// failure stops the run, because the connection may still carry a late
-    /// reply. Returns how many requested edges were created or already present.
+    /// whole. Returns the count created or already present and the unresolved
+    /// targets in their original order. Archived, missing and self targets
+    /// are settled. A timeout or transport failure leaves the current target
+    /// and the unsent tail unresolved: the connection may carry a late reply.
     pub async fn link_derived_from(
         &mut self,
         from: &MemoryId,
         targets: Vec<MemoryId>,
         budget: Duration,
-    ) -> usize {
+    ) -> (usize, Vec<MemoryId>) {
         let deadline = tokio::time::Instant::now() + budget;
         let mut linked = 0;
-        for target in targets {
-            if &target == from {
-                continue;
-            }
+        let mut unresolved = Vec::new();
+        let mut targets = targets.into_iter().filter(|target| target != from);
+        for target in targets.by_ref() {
             let wait = deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(self.timeout);
             if wait.is_zero() {
+                unresolved.push(target);
                 break;
             }
             let fut = self.client.link(
@@ -301,30 +301,26 @@ impl DaemonClient {
                 {
                     linked += 1
                 }
-                // A transport failure leaves the connection in an unknown
-                // state: stop.
+                Ok(Err(rb_types::Error::InvalidArgument(message)))
+                    if message
+                        == format!("cannot record derived_from to {target}: it is archived") => {}
+                // The wire preserves not_found as the original message in Storage.
+                Ok(Err(rb_types::Error::Storage(message)))
+                    if message == rb_types::Error::NotFound(target.clone()).to_string() => {}
                 Ok(Err(
-                    e @ (rb_types::Error::Io(_)
+                    rb_types::Error::Io(_)
                     | rb_types::Error::IoKind { .. }
-                    | rb_types::Error::Serialization(_)),
-                )) => {
-                    tracing::debug!(error = %e, "read-set linking stopped");
+                    | rb_types::Error::Serialization(_),
+                ))
+                | Err(_) => {
+                    unresolved.push(target);
                     break;
                 }
-                // Any other error is the daemon's answer for this one target
-                // (archived or missing): skip it. A missing
-                // memory arrives as a storage-kind error on this side of the
-                // wire, so the kind cannot be narrowed further.
-                Ok(Err(e)) => {
-                    tracing::debug!(error = %e, "read-set member not linked");
-                }
-                Err(_) => {
-                    tracing::debug!("read-set linking ran out of time");
-                    break;
-                }
+                Ok(Err(_)) => unresolved.push(target),
             }
         }
-        linked
+        unresolved.extend(targets);
+        (linked, unresolved)
     }
 
     /// Hashed file anchors of `memory_ids` (openspec `anchor-drift`), for the
@@ -376,11 +372,17 @@ impl DaemonClient {
         let _ = tokio::time::timeout(self.timeout, fut).await;
     }
 
-    /// Best-effort reversible archive. Returns `None` on any error/timeout.
-    pub async fn archive(&mut self, id: MemoryId) -> Option<()> {
+    /// `Some(false)` is an answered refusal. Never reuse the stream on `None`.
+    pub async fn archive(&mut self, id: MemoryId) -> Option<bool> {
         match tokio::time::timeout(self.timeout, self.client.delete(id)).await {
-            Ok(Ok(())) => Some(()),
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Ok(())) => Some(true),
+            Ok(Err(
+                rb_types::Error::Io(_)
+                | rb_types::Error::IoKind { .. }
+                | rb_types::Error::Serialization(_),
+            ))
+            | Err(_) => None,
+            Ok(Err(_)) => Some(false),
         }
     }
 
@@ -671,6 +673,56 @@ mod tests {
         (dir, socket, tx, handle)
     }
 
+    #[tokio::test]
+    async fn abstain_keeps_the_wire_reason_when_the_agent_drops_the_flag() {
+        use rb_proto::{read_frame, write_frame, Handshake, HandshakeAck, Request, Response};
+        use rb_types::AbstainReason::{BelowThreshold, DegradedBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let mut framed = rb_proto::bounded_framed(listener.accept().await.unwrap().0);
+            let hello: Handshake = read_frame(&mut framed).await.unwrap();
+            write_frame(
+                &mut framed,
+                &HandshakeAck {
+                    contract_version: hello.contract_version,
+                    ok: true,
+                    message: None,
+                    capabilities: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            for reason in [BelowThreshold, DegradedBackend] {
+                let req: Request = read_frame(&mut framed).await.unwrap();
+                assert!(matches!(req, Request::Recall { .. }));
+                write_frame(
+                    &mut framed,
+                    &Response::Recalled {
+                        results: vec![],
+                        degraded: reason == DegradedBackend,
+                        abstained: Some(reason),
+                        snapshot: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let mut client =
+            DaemonClient::connect(&path, Namespace::Global, Duration::from_secs(5), None, None)
+                .await
+                .unwrap();
+        for expected in [BelowThreshold, DegradedBackend] {
+            let (hits, reason) = client.recall_with_abstain("query".into(), 5).await.unwrap();
+            assert!(hits.is_empty());
+            assert_eq!(reason, Some(expected));
+        }
+        peer.await.unwrap();
+    }
+
     /// openspec `session-read-set` against a real daemon: the summary is
     /// linked to what the session read, an archived member is skipped, and
     /// the links are what later puts the summary up for dependency review.
@@ -722,7 +774,8 @@ mod tests {
             )
             .await;
         assert_eq!(
-            linked, 2,
+            linked,
+            (2, vec![]),
             "the archived, self and unknown targets are skipped"
         );
         let stored = client.client.get(summary.clone()).await.unwrap().unwrap();
@@ -741,14 +794,19 @@ mod tests {
             client
                 .link_derived_from(&summary, vec![source.clone()], Duration::from_secs(5))
                 .await,
-            1
+            (1, vec![])
         );
-        // No time left: nothing is sent.
+        // No time left: nothing is sent, but a self target still needs no retry.
+        let unsent = MemoryId::new();
         assert_eq!(
             client
-                .link_derived_from(&summary, vec![MemoryId::new()], Duration::ZERO)
+                .link_derived_from(
+                    &summary,
+                    vec![unsent.clone(), summary.clone(), other.clone()],
+                    Duration::ZERO
+                )
                 .await,
-            0
+            (0, vec![unsent, other])
         );
 
         // The source is marked wrong: the summary comes up for review.
