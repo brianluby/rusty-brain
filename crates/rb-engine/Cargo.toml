@@ -12,9 +12,9 @@ name = "rb_engine"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-search = { path = "../rb-search" }
-rb-embed = { path = "../rb-embed" }
+rb-types = { workspace = true }
+rb-search = { workspace = true }
+rb-embed = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }

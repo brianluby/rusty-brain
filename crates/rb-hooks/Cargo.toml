@@ -12,10 +12,10 @@ name = "rusty-brain-hooks"
 path = "src/main.rs"
 
 [dependencies]
-rb-agents = { path = "../rb-agents" }
-rb-types = { path = "../rb-types" }
-rb-config = { path = "../rb-config" }
-rb-proto = { path = "../rb-proto" }
+rb-agents = { workspace = true }
+rb-types = { workspace = true }
+rb-config = { workspace = true }
+rb-proto = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -23,15 +23,15 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Minimal capture-time secret redaction (W0.5).
-rb-redact = { path = "../rb-redact" }
+rb-redact = { workspace = true }
 # W3.3: enforce the <=600-token SessionStart injection budget at capture time
 # (fail-safe — count_tokens never panics, preserving the fail-open contract).
-rb-tokens = { path = "../rb-tokens" }
+rb-tokens = { workspace = true }
 
 [dev-dependencies]
 # Dev-only: the path-agreement tests pin hooks-resolution == daemon-resolution.
-rb-daemon = { path = "../rb-daemon" }
-rb-embed = { path = "../rb-embed" }
+rb-daemon = { workspace = true }
+rb-embed = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tempfile = { workspace = true }

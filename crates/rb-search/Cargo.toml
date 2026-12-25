@@ -12,7 +12,7 @@ name = "rb_search"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
+rb-types = { workspace = true }
 chrono = { workspace = true }
 
 [lints]

@@ -12,9 +12,9 @@ name = "rb_mcp"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-proto = { path = "../rb-proto" }
-rb-tokens = { path = "../rb-tokens" }
+rb-types = { workspace = true }
+rb-proto = { workspace = true }
+rb-tokens = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

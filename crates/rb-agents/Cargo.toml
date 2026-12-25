@@ -12,18 +12,18 @@ name = "rb_agents"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-config = { path = "../rb-config" }
-rb-proto = { path = "../rb-proto" }
-rb-tokens = { path = "../rb-tokens" }
+rb-types = { workspace = true }
+rb-config = { workspace = true }
+rb-proto = { workspace = true }
+rb-tokens = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-rb-embed = { path = "../rb-embed" }
-rb-daemon = { path = "../rb-daemon" }
+rb-embed = { workspace = true }
+rb-daemon = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

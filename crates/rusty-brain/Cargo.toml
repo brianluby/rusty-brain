@@ -21,15 +21,15 @@ path = "src/lib.rs"
 local = ["rb-embed/local"]
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-config = { path = "../rb-config" }
-rb-proto = { path = "../rb-proto" }
-rb-daemon = { path = "../rb-daemon" }
-rb-embed = { path = "../rb-embed" }
-rb-mcp = { path = "../rb-mcp" }
-rb-redact = { path = "../rb-redact" }
-rb-store = { path = "../rb-store" }
-rb-tokens = { path = "../rb-tokens" }
+rb-types = { workspace = true }
+rb-config = { workspace = true }
+rb-proto = { workspace = true }
+rb-daemon = { workspace = true }
+rb-embed = { workspace = true }
+rb-mcp = { workspace = true }
+rb-redact = { workspace = true }
+rb-store = { workspace = true }
+rb-tokens = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
@@ -50,7 +50,7 @@ predicates = { workspace = true }
 anyhow = { workspace = true }
 # The end-to-end test launches the background anchor pass the way the
 # session-start hook does.
-rb-agents = { path = "../rb-agents" }
+rb-agents = { workspace = true }
 
 [lints]
 workspace = true

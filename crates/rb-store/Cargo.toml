@@ -15,8 +15,8 @@ name = "rb_store"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-redact = { path = "../rb-redact" }
+rb-types = { workspace = true }
+rb-redact = { workspace = true }
 rusqlite = { workspace = true }
 sqlite-vec = { workspace = true }
 include_dir = { workspace = true }

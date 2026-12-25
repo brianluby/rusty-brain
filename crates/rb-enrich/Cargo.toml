@@ -12,8 +12,8 @@ name = "rb_enrich"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-engine = { path = "../rb-engine" }
+rb-types = { workspace = true }
+rb-engine = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

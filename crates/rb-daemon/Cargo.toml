@@ -15,13 +15,13 @@ path = "src/lib.rs"
 local = ["rb-embed/local"]
 
 [dependencies]
-rb-types = { path = "../rb-types" }
-rb-config = { path = "../rb-config" }
-rb-store = { path = "../rb-store" }
-rb-engine = { path = "../rb-engine" }
-rb-embed = { path = "../rb-embed" }
-rb-enrich = { path = "../rb-enrich" }
-rb-proto = { path = "../rb-proto" }
+rb-types = { workspace = true }
+rb-config = { workspace = true }
+rb-store = { workspace = true }
+rb-engine = { workspace = true }
+rb-embed = { workspace = true }
+rb-enrich = { workspace = true }
+rb-proto = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

@@ -16,8 +16,8 @@ name = "rb_install"
 path = "src/lib.rs"
 
 [dependencies]
-rb-agents = { path = "../rb-agents" }
-rb-types = { path = "../rb-types" }
+rb-agents = { workspace = true }
+rb-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -26,14 +26,14 @@ clap = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-rb-types = { path = "../rb-types" }
-rb-proto = { path = "../rb-proto" }
-rb-daemon = { path = "../rb-daemon" }
-rb-embed = { path = "../rb-embed" }
+rb-types = { workspace = true }
+rb-proto = { workspace = true }
+rb-daemon = { workspace = true }
+rb-embed = { workspace = true }
 # W3.6a drift guard: the permissions.allow list must equal the MCP server's
 # default advertised toolset (rb_mcp::tools::DEFAULT_TOOLS), so no advertised
 # tool stalls a headless run.
-rb-mcp = { path = "../rb-mcp" }
+rb-mcp = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 assert_cmd = { workspace = true }
