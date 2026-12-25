@@ -775,7 +775,7 @@ mod retention_tests {
         let path = dir.path().join("pinned.db");
         let store = SqliteStore::open(&path, 8).unwrap();
         store.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
-        let token = "wal-canary-purge-78a41";
+        let token = "pinned WAL test canary";
         let id = insert_aged(&store, 60, 2, |m| m.content = token.into());
         let reader = rusqlite::Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();

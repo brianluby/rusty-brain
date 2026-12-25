@@ -184,7 +184,7 @@ fn only_stored_scrubbed_values_are_published() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("scrub");
     let src = SqliteStore::open_with_model(&db, 4, "test").unwrap();
-    let canary = "AKIAABCDEFGHIJKLMNOP";
+    let canary = "AKIAIOSFODNN7EXAMPLE";
     let ns = Namespace::Global;
     let m = note(&ns, &format!("service {canary}"));
     src.insert_memory(&m, Some(&[1., 0., 0., 0.])).unwrap();

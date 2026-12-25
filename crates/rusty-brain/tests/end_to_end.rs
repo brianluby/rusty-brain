@@ -2159,7 +2159,7 @@ fn retry_cleanup_after_restart_does_not_take_another_batch() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let token = "private-purge-canary-6e1f";
+    let token = "restart purge test canary";
     let victim_args = [
         "remember",
         token,
