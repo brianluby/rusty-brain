@@ -4,7 +4,8 @@
 #
 #   scripts/publish-release.sh --repo OWNER/REPO --tag vX.Y.Z FILE...
 #
-# - No release for the tag: `gh release create --verify-tag --generate-notes`.
+# - New release: create a draft with notes, verify uploads, then publish it.
+# - GITHUB_SHA must match the commit behind the tag, including on retries.
 # - Existing release (draft or published): the tag must still exist; metadata,
 #   notes, prerelease and draft status are left untouched; only assets missing
 #   by name are uploaded, to that exact release ID.
@@ -51,12 +52,19 @@ matches="$(jq -ce --arg tag "$tag" "if $(entries tag_name) then [.[][] | select(
   <<<"$releases" 2>/dev/null)" || die "unexpected release listing for $repo"
 count="$(jq length <<<"$matches")"
 
+verify_tag() {
+  local commit
+  commit="$(gh api "repos/$repo/commits/tags/$tag" --jq .sha)" || die "could not verify tag $tag exists in $repo"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "${GITHUB_SHA:?missing workflow commit}" ]] \
+    || die "tag $tag no longer points to the tested commit"
+}
+[ "$count" -le 1 ] || die "$count releases match tag $tag; resolve manually"
+verify_tag
 if [ "$count" = 0 ]; then
-  echo "No release for $tag; creating it."
-  # gh creates a draft, uploads, then publishes; a concurrent creator makes this fail, and a rerun resumes below.
-  exec gh release create --repo "$repo" --verify-tag --generate-notes -- "$tag" "$@"
+  draft="$(gh api --method POST "repos/$repo/releases" -f tag_name="$tag" -F draft=true -F generate_release_notes=true)"
+  matches="$(jq -ce --arg tag "$tag" 'select(.tag_name == $tag and .draft == true) | [.]' <<<"$draft")" \
+    || die "could not verify new draft for $tag"
 fi
-[ "$count" = 1 ] || die "$count releases match tag $tag; resolve manually"
 
 release_id="$(jq -r '.[0].id' <<<"$matches")"
 upload_url="$(jq -r '.[0].upload_url // "" | sub("\\{.*$"; "")' <<<"$matches")"
@@ -65,13 +73,12 @@ case "$upload_url" in
   "https://uploads.github.com/repos/$repo/releases/$release_id/assets") ;;
   *) die "release $release_id has no usable upload URL" ;;
 esac
-# A draft can hold a pending tag that was never pushed, or the tag may have been deleted since preflight.
-gh api "repos/$repo/git/ref/tags/$tag" >/dev/null \
-  || die "could not verify tag $tag exists in $repo"
-
-assets="$(gh api --paginate --slurp "repos/$repo/releases/$release_id/assets?per_page=100")" \
-  || die "could not list assets of release $release_id"
-jq -e "$(entries name)" <<<"$assets" >/dev/null 2>&1 || die "unexpected asset listing for release $release_id"
+assets='[[]]'
+if [ "$count" = 1 ]; then
+  assets="$(gh api --paginate --slurp "repos/$repo/releases/$release_id/assets?per_page=100")" \
+    || die "could not list assets of release $release_id"
+  jq -e "$(entries name)" <<<"$assets" >/dev/null 2>&1 || die "unexpected asset listing for release $release_id"
+fi
 
 missing=()
 for f in "$@"; do
@@ -89,15 +96,30 @@ If this is a rerun, use 'Re-run failed jobs' so the original build artifacts are
   echo "Keeping $name (digest matches)."
 done
 
-[ "$(jq -r '.[0].draft' <<<"$matches")" = true ] && echo "Release $tag is a draft; leaving its draft status unchanged."
+if [ "$count" = 1 ] && [ "$(jq -r '.[0].draft' <<<"$matches")" = true ]; then
+  echo "Release $tag is a draft; leaving its draft status unchanged."
+fi
 if [ ${#missing[@]} -eq 0 ]; then
   echo "Release $tag already has every asset; nothing to publish."
   exit 0
 fi
 echo "Uploading ${#missing[@]} missing asset(s) to existing release $tag (id $release_id)."
 for f in "${missing[@]}"; do
-  name="$(jq -rn --arg n "$(basename -- "$f")" '$n | @uri')"
+  name="$(basename -- "$f")"
+  encoded="$(jq -rn --arg n "$name" '$n | @uri')"
+  local_digest="sha256:$(sha256sum -- "$f" | cut -d' ' -f1)"
   # POST to the inspected release ID never replaces: a same-name asset (e.g. a concurrent upload) is a 422.
-  gh api --method POST -H "Content-Type: application/octet-stream" --input "$f" \
-    "$upload_url?name=$name" >/dev/null || die "upload of $f to release $release_id failed"
+  uploaded="$(gh api --method POST -H "Content-Type: application/octet-stream" --input "$f" \
+    "$upload_url?name=$encoded")" || die "upload of $f to release $release_id failed"
+  jq -e --arg name "$name" --arg digest "$local_digest" \
+    '.name == $name and .state == "uploaded" and .digest == $digest' <<<"$uploaded" >/dev/null \
+    || die "could not verify upload of $name"
 done
+
+# Only the invocation that created this draft may publish it.
+if [ "$count" = 0 ]; then
+  verify_tag
+  gh api --method PATCH "repos/$repo/releases/$release_id" -F draft=false | \
+    jq -e --arg tag "$tag" --argjson id "$release_id" '.id == $id and .tag_name == $tag and .draft == false' >/dev/null \
+    || die "could not confirm publication of release $release_id"
+fi

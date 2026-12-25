@@ -118,7 +118,7 @@ jobs:
   release:
     name: publish release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [preflight, build, smoke]
+    needs: [matrix, preflight, build, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -135,8 +135,16 @@ jobs:
           path: dist
           pattern: tarball-*
           merge-multiple: true
-      - name: Generate SHA256SUMS
-        run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS
+      - name: Verify release archive set and generate SHA256SUMS
+        working-directory: dist
+        env:
+          TARGET_MATRIX: ${{ needs.matrix.outputs.targets }}
+        run: |
+          set -euo pipefail
+          expected="$(jq -er --arg version "$ARTIFACT_VERSION" '.include[].target | "rusty-brain-\($version)-\(.).tar.gz"' <<<"$TARGET_MATRIX" | LC_ALL=C sort)"
+          actual="$(printf '%s\n' *.tar.gz | LC_ALL=C sort)"
+          diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+          sha256sum -- *.tar.gz > SHA256SUMS
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
