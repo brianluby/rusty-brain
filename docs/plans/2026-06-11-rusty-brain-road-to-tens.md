@@ -1,12 +1,18 @@
 # rusty-brain — Road to Tens: Uplevel Roadmap
 
-- **Status:** Proposed (synthesized from the 2026-06-11 intensive review + adversarial plan critique)
+- **Status:** June roadmap proposal, with progress recorded below. [Milestone 1 — Trustworthy memory](2026-12-24-trustworthy-memory.md) merged into `main` on 2026-12-25 ([#133](https://github.com/brianluby/rusty-brain/pull/133), `f415817`).
 - **Date:** 2026-06-11
 - **Author:** Brian Luby (plan drafted with Claude, critiqued by a 6-agent panel against the 57-finding review digest)
 - **Baseline scores (2026-06-11 review, adversarially verified):** architecture 6.5 · correctness 6 · security 6 · retrieval 4.5 · teamfit 4 · claudecode 3
 - **References:** review findings digest (F01–F57, archived from the 2026-06-11 review run); `docs/specs/2026-06-02-rusty-brain-p7-apm-distribution.md`; `docs/specs/2026-06-02-rusty-brain-p6-llm-evolution.md`
 
 ---
+
+## Milestone 1 closeout — 2026-12-26
+
+Milestone 1 cuts across the June phases; it is not the Phase 1 retrieval gate. It covers consistent namespace backups, transactional offline recovery, the default Linear abstention threshold, safe automatic duplicate handling, retryable purge cleanup, attributable session capture and verified ranked-recall snapshots. [Local recovery](../ARCHITECTURE.md#namespace-backup-and-recovery) is not W5b.3 hub replication or proof of physical erasure.
+
+The [offline evidence](2026-12-24-trustworthy-memory.md#retrieval-regression-and-release-limits) records 4/4 required recorded cases and 3/3 required deterministic cases passing. **Five diagnostic misses remain:** unanswered deployment region and two-hop retrieval (recorded); environment selection, unknown payroll policy and topic drift (deterministic). These are retrieval checks, not a live-agent outcome score or a release. Milestone 2 is discovery only.
 
 ## 1. Operating principles
 
