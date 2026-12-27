@@ -102,12 +102,19 @@ fn diagnostics(label: &str, run: &GateRun, requested: Strategy) -> serde_json::V
 fn semantic_gate_rejects_observation_and_unavailable_arms_before_replay() {
     for requested in [
         Strategy::InstrumentedLinear,
-        Strategy::Qualification(Qualification::Joint),
+        Strategy::Qualification,
         Strategy::Graph,
         Strategy::Combined,
     ] {
         assert!(semantic_mode(requested).is_err());
     }
+}
+
+#[test]
+fn unqualified_strategy_label_is_not_an_execution_receipt() {
+    let label = Strategy::Qualification;
+    assert_eq!(json!(label), "qualification");
+    assert!(label.verify(Some(label)).is_err());
 }
 
 #[tokio::test]

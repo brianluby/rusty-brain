@@ -2,7 +2,7 @@
 use super::{check_semantic_floors, load_semantic_gate, Corpus, EvalReport, QualityFloors};
 use crate::metrics::latency_percentile;
 use crate::runner::{build_engine_with, eval_now, run_dispatched};
-use crate::strategy::Strategy;
+use crate::strategy::{Strategy, TrialStrategy};
 use crate::ReplayProvider;
 use anyhow::{anyhow, ensure, Result};
 use rb_embed::{EmbedKind, EmbeddingProvider};
@@ -11,7 +11,7 @@ use rb_search::FusionMode;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const JOINT: Strategy = Strategy::Qualification(Qualification::Joint);
+const JOINT: TrialStrategy = TrialStrategy::Qualification(Qualification::Joint);
 const MAX_LOSS: f64 = 0.01;
 const MAX_LATENCY_INCREASE_PERCENT: u64 = 10;
 
@@ -49,7 +49,7 @@ async fn pair(
     replay: &ReplayProvider,
     floors: QualityFloors,
 ) -> Result<Comparison> {
-    let baseline = measure(corpus, replay, Strategy::Linear).await?;
+    let baseline = measure(corpus, replay, TrialStrategy::Base(Strategy::Linear)).await?;
     let candidate = measure(corpus, replay, JOINT).await?;
     Ok(compare(baseline, candidate, floors))
 }
@@ -83,8 +83,8 @@ impl EmbeddingProvider for AggregateReplay<'_> {
 
 #[derive(Serialize)]
 struct Arm {
-    requested_strategy: Strategy,
-    executed_strategy: Strategy,
+    requested_strategy: TrialStrategy,
+    executed_strategy: TrialStrategy,
     queries: usize,
     #[serde(flatten)]
     report: EvalReport,
@@ -95,7 +95,11 @@ struct Arm {
     backend_calls_including_ingest: usize,
 }
 
-async fn measure(corpus: &Corpus, replay: &ReplayProvider, requested: Strategy) -> Result<Arm> {
+async fn measure(
+    corpus: &Corpus,
+    replay: &ReplayProvider,
+    requested: TrialStrategy,
+) -> Result<Arm> {
     let prior_fallbacks = replay.query_fallbacks();
     let engine = build_engine_with(AggregateReplay {
         replay,
@@ -104,7 +108,7 @@ async fn measure(corpus: &Corpus, replay: &ReplayProvider, requested: Strategy) 
     })?
     .with_fusion_mode(FusionMode::Linear);
     let engine = match requested {
-        Strategy::Linear => engine,
+        TrialStrategy::Base(Strategy::Linear) => engine,
         JOINT => engine.with_qualification(Qualification::Joint),
         _ => anyhow::bail!("unsupported semantic qualification arm"),
     };
@@ -133,11 +137,12 @@ async fn measure(corpus: &Corpus, replay: &ReplayProvider, requested: Strategy) 
 }
 
 fn verify_dispatch(
-    requested: Strategy,
+    requested: TrialStrategy,
     dispatch: Option<(FusionMode, Option<Qualification>)>,
-) -> Result<Strategy> {
-    let executed = dispatch
-        .and_then(|(fusion, qualification)| Strategy::from_dispatch(fusion, qualification, false));
+) -> Result<TrialStrategy> {
+    let executed = dispatch.and_then(|(fusion, qualification)| {
+        TrialStrategy::from_dispatch(fusion, qualification, false)
+    });
     requested.verify(executed)?;
     executed.ok_or_else(|| anyhow!("missing semantic execution receipt"))
 }
@@ -211,7 +216,7 @@ mod tests {
     use super::*;
     use crate::runner::ChannelContribution;
 
-    fn sample(strategy: Strategy) -> Arm {
+    fn sample(strategy: TrialStrategy) -> Arm {
         Arm {
             requested_strategy: strategy,
             executed_strategy: strategy,
@@ -260,7 +265,11 @@ mod tests {
             candidate.p95_latency_us = 220;
             candidate.report.p99_latency_us = 330;
             change(&mut candidate);
-            compare(sample(Strategy::Linear), candidate, floors)
+            compare(
+                sample(TrialStrategy::Base(Strategy::Linear)),
+                candidate,
+                floors,
+            )
         };
         assert!(check(|_| {}).passed);
         assert!(!check(|c| c.report.mean_recall_at_k = 0.949).passed);
@@ -275,7 +284,7 @@ mod tests {
         assert!(!check(|c| c.embedding_errors = 1).passed);
         assert!(!check(|c| c.embedding_calls_including_ingest += 1).passed);
         assert!(!check(|c| c.backend_calls_including_ingest += 1).passed);
-        let mut baseline = sample(Strategy::Linear);
+        let mut baseline = sample(TrialStrategy::Base(Strategy::Linear));
         baseline.report.dedup_precision = 0.8;
         assert!(!compare(baseline, sample(JOINT), floors).passed);
     }
@@ -284,7 +293,7 @@ mod tests {
     fn qualification_rejects_missing_substituted_and_mixed_dispatch() {
         let joint = Some((FusionMode::Linear, Some(Qualification::Joint)));
         assert_eq!(verify_dispatch(JOINT, joint).unwrap(), JOINT);
-        assert!(verify_dispatch(Strategy::Linear, joint).is_err());
+        assert!(verify_dispatch(TrialStrategy::Base(Strategy::Linear), joint).is_err());
         for dispatch in [
             None,
             Some((FusionMode::Rrf, None)),
@@ -304,7 +313,9 @@ mod tests {
         corpus.memories.truncate(1);
         corpus.dedup_clusters.clear();
         corpus.golden_queries[0].query = "private probe".into();
-        let arm = measure(&corpus, &replay, Strategy::Linear).await.unwrap();
+        let arm = measure(&corpus, &replay, TrialStrategy::Base(Strategy::Linear))
+            .await
+            .unwrap();
         assert_eq!(arm.report.degraded_queries, 1);
         assert_eq!(arm.embedding_errors, 1);
         assert_eq!(arm.query_fallbacks, 0);
@@ -312,13 +323,17 @@ mod tests {
             .unwrap()
             .contains("private probe"));
         corpus.memories[0].content = "private document".into();
-        let error = measure(&corpus, &replay, Strategy::Linear)
+        let error = measure(&corpus, &replay, TrialStrategy::Base(Strategy::Linear))
             .await
             .err()
             .unwrap();
         assert!(!format!("{error:#}").contains("private document"));
         corpus.memories.clear();
         corpus.golden_queries.clear();
-        assert!(measure(&corpus, &replay, Strategy::Linear).await.is_err());
+        assert!(
+            measure(&corpus, &replay, TrialStrategy::Base(Strategy::Linear))
+                .await
+                .is_err()
+        );
     }
 }

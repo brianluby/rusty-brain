@@ -12,7 +12,9 @@ fn fixture_drift_is_rejected_without_disclosing_the_source() {
 
 #[tokio::test]
 async fn absent_duplicate_substituted_and_incomplete_phases_cannot_pass() {
-    let mut run = replay(Strategy::InstrumentedLinear).await.unwrap();
+    let mut run = replay(TrialStrategy::Base(Strategy::InstrumentedLinear))
+        .await
+        .unwrap();
     run.validate().unwrap();
     let last = run.phases.pop().unwrap();
     assert!(run.validate().is_err());
@@ -77,7 +79,7 @@ async fn absent_duplicate_substituted_and_incomplete_phases_cannot_pass() {
 
 #[tokio::test]
 async fn an_empty_set_alone_cannot_certify_an_executed_refusal() {
-    let mut run = replay(Strategy::Linear).await.unwrap();
+    let mut run = replay(TrialStrategy::Base(Strategy::Linear)).await.unwrap();
     let observed = &mut run.phases[0].observed;
     observed.assertion = assert_exact_ids(&[], &[]);
     observed.hits.clear();
@@ -91,17 +93,24 @@ async fn an_empty_set_alone_cannot_certify_an_executed_refusal() {
 
 #[tokio::test]
 async fn nonbaseline_policy_never_runs_as_linear() {
-    for unsupported in [Strategy::Graph, Strategy::Combined] {
+    for unsupported in [
+        TrialStrategy::Base(Strategy::Graph),
+        TrialStrategy::Base(Strategy::Combined),
+    ] {
         assert!(replay(unsupported).await.is_err());
     }
 }
 
 #[tokio::test]
 async fn joint_support_corrects_each_target_without_losing_required_evidence() {
-    let baseline = replay(Strategy::InstrumentedLinear).await.unwrap();
-    let trial = replay(Strategy::Qualification(rb_engine::Qualification::Joint))
+    let baseline = replay(TrialStrategy::Base(Strategy::InstrumentedLinear))
         .await
         .unwrap();
+    let trial = replay(TrialStrategy::Qualification(
+        rb_engine::Qualification::Joint,
+    ))
+    .await
+    .unwrap();
     for (name, ordinal, expected) in [
         ("unanswered-deployment-region", 0, None),
         ("hard-negative-environment", 0, Some(1)),

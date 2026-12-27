@@ -25,6 +25,35 @@ fn unapproved_sources_fail_before_output_without_echoing_arguments() {
 }
 
 #[test]
+fn completed_qualification_emits_a_verifiable_decision_even_on_rejection() {
+    let out = Command::new(env!("CARGO_BIN_EXE_query-qualification"))
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let passed = report["passed"].as_bool().unwrap();
+    assert_eq!(out.status.code(), Some(i32::from(!passed)));
+    assert_eq!(report["production"], "linear");
+    assert_eq!(report["selected"], "joint");
+    let joint = serde_json::json!({"qualification": "joint"});
+    for split in ["golden", "holdout"] {
+        let pair = &report["semantic"][split];
+        assert_eq!(pair["baseline"]["executed_strategy"], "linear");
+        assert_eq!(pair["candidate"]["requested_strategy"], joint);
+        assert_eq!(pair["candidate"]["executed_strategy"], joint);
+    }
+    let gates = [
+        &report["original_gate_passed"],
+        &report["development"]["passed"],
+        &report["confirmation"]["passed"],
+        &report["semantic"]["passed"],
+    ];
+    assert_eq!(
+        passed,
+        gates.map(|g| g.as_bool().unwrap()).into_iter().all(|g| g)
+    );
+}
+
+#[test]
 fn real_replay_separates_path_probes_history_and_preparation_without_body_data() {
     let out = Command::new(env!("CARGO_BIN_EXE_retrieval-evidence"))
         .output()

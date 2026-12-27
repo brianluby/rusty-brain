@@ -9,13 +9,22 @@ use serde::Serialize;
 pub enum Strategy {
     Linear,
     InstrumentedLinear,
-    Qualification(Qualification),
+    Qualification,
     Graph,
     Combined,
 }
 
+/// A public strategy label alone cannot identify which qualification rule ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrialStrategy {
+    Qualification(Qualification),
+    #[serde(untagged)]
+    Base(Strategy),
+}
+
 /// Independent axes first, then the frozen joint rule and its uncertainty counterfactual.
-pub const QUALIFICATION_ARMS: [Qualification; 5] = [
+pub(crate) const QUALIFICATION_ARMS: [Qualification; 5] = [
     Qualification::Qualifier,
     Qualification::Property,
     Qualification::Vector,
@@ -33,6 +42,21 @@ impl Strategy {
         }
     }
 
+    /// Unimplemented arms cannot be certified, even by a matching label.
+    pub fn verify(self, executed: Option<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(self, Self::Linear | Self::InstrumentedLinear),
+            "unavailable evaluation strategy: {self:?}"
+        );
+        anyhow::ensure!(
+            executed == Some(self),
+            "requested {self:?}, execution evidence: {executed:?}"
+        );
+        Ok(())
+    }
+}
+
+impl TrialStrategy {
     pub(crate) fn from_dispatch(
         fusion: FusionMode,
         executed: Option<Qualification>,
@@ -40,20 +64,18 @@ impl Strategy {
     ) -> Option<Self> {
         match (fusion, executed) {
             (FusionMode::Linear, Some(arm)) => Some(Self::Qualification(arm)),
-            (_, None) => Self::from_execution(fusion, instrumented),
+            (_, None) => Strategy::from_execution(fusion, instrumented).map(Self::Base),
             (FusionMode::Rrf, Some(_)) => None,
         }
     }
 
-    /// Unimplemented arms cannot be certified, even by a matching label.
-    pub fn verify(self, executed: Option<Self>) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(
-                self,
-                Self::Linear | Self::InstrumentedLinear | Self::Qualification(_)
-            ),
-            "unavailable evaluation strategy: {self:?}"
-        );
+    pub(crate) fn verify(self, executed: Option<Self>) -> anyhow::Result<()> {
+        if let Self::Base(requested) = self {
+            return requested.verify(match executed {
+                Some(Self::Base(actual)) => Some(actual),
+                _ => None,
+            });
+        }
         anyhow::ensure!(
             executed == Some(self),
             "requested {self:?}, execution evidence: {executed:?}"
@@ -65,33 +87,34 @@ impl Strategy {
 #[cfg(test)]
 mod tests {
     use super::Strategy::{self, Combined, Graph, InstrumentedLinear, Linear, Qualification};
+    use super::TrialStrategy;
     use rb_search::FusionMode;
 
     #[test]
     fn rejects_missing_substituted_and_unavailable_execution() {
-        for arm in [
-            Linear,
-            InstrumentedLinear,
-            Qualification(rb_engine::Qualification::Joint),
-        ] {
+        for arm in [Linear, InstrumentedLinear] {
             assert!(arm.verify(None).is_err());
             assert!(arm.verify(Some(arm)).is_ok());
         }
         assert!(InstrumentedLinear.verify(Some(Linear)).is_err());
         assert!(Linear.verify(Some(InstrumentedLinear)).is_err());
-        let joint = Qualification(rb_engine::Qualification::Joint);
-        assert!(joint.verify(Some(Linear)).is_err());
+        let joint = TrialStrategy::Qualification(rb_engine::Qualification::Joint);
+        assert!(joint.verify(None).is_err());
+        assert!(joint.verify(Some(joint)).is_ok());
+        assert!(joint.verify(Some(TrialStrategy::Base(Linear))).is_err());
         assert!(joint
-            .verify(Some(Qualification(rb_engine::Qualification::Property)))
+            .verify(Some(TrialStrategy::Qualification(
+                rb_engine::Qualification::Property
+            )))
             .is_err());
         assert!(joint
-            .verify(Strategy::from_dispatch(
+            .verify(TrialStrategy::from_dispatch(
                 FusionMode::Rrf,
                 Some(rb_engine::Qualification::Joint),
                 false,
             ))
             .is_err());
-        for arm in [Graph, Combined] {
+        for arm in [Qualification, Graph, Combined] {
             assert!(arm.verify(Some(Linear)).is_err());
             assert!(arm.verify(Some(arm)).is_err());
         }

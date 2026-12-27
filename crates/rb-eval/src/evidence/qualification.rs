@@ -165,7 +165,7 @@ fn compare(base: &Run, trial: &Run, recorded: usize, deterministic: usize) -> Re
 
 #[derive(Serialize)]
 struct Trial {
-    requested: Strategy,
+    requested: TrialStrategy,
     verdict: Verdict,
     phases: Vec<Phase>,
 }
@@ -173,8 +173,8 @@ struct Trial {
 /// Evaluate the preselected Joint arm only. Other arms are diagnostics, not
 /// candidates to select from after seeing confirmation or aggregate holdout.
 pub async fn qualification_report() -> Result<(bool, impl Serialize)> {
-    let base = replay(Strategy::InstrumentedLinear).await?;
-    let ordinary = replay(Strategy::Linear).await?;
+    let base = replay(TrialStrategy::Base(Strategy::InstrumentedLinear)).await?;
+    let ordinary = replay(TrialStrategy::Base(Strategy::Linear)).await?;
     ensure!(
         ordinary
             .phases
@@ -186,7 +186,7 @@ pub async fn qualification_report() -> Result<(bool, impl Serialize)> {
     let mut trials = Vec::new();
     let mut joint_passed = false;
     for arm in QUALIFICATION_ARMS {
-        let requested = Strategy::Qualification(arm);
+        let requested = TrialStrategy::Qualification(arm);
         let (mut run, recorded, deterministic) = replay_with_verdicts(requested).await?;
         let verdict = compare(&base, &run, recorded, deterministic)?;
         if arm == Qualification::Joint {
@@ -223,14 +223,17 @@ mod tests {
 
     #[tokio::test]
     async fn scoring_drift_or_missing_receipt_invalidates_a_comparison() {
-        let base = replay(Strategy::InstrumentedLinear).await.unwrap();
-        let (mut run, r, d) = replay_with_verdicts(Strategy::Qualification(Qualification::Joint))
+        let base = replay(TrialStrategy::Base(Strategy::InstrumentedLinear))
             .await
             .unwrap();
+        let (mut run, r, d) =
+            replay_with_verdicts(TrialStrategy::Qualification(Qualification::Joint))
+                .await
+                .unwrap();
         let verdict = compare(&base, &run, r, d).unwrap();
         assert!(verdict.passed());
         assert_eq!(verdict.missing_ids, 1); // Known distance-two miss.
-        run.phases[0].executed = Some(Strategy::InstrumentedLinear);
+        run.phases[0].executed = Some(TrialStrategy::Base(Strategy::InstrumentedLinear));
         assert!(run.validate().is_err());
         run.phases[0].trace.as_mut().unwrap().candidates[0].adjusted = Some(0.0);
         assert!(compare(&base, &run, r, d).is_err());

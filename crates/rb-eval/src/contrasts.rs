@@ -5,7 +5,7 @@ use crate::backend::{eval_namespace, SqliteBackend, EVAL_DIM};
 use crate::corpus::FixtureMemory;
 use crate::evidence::Counted;
 use crate::replay::{text_sha256, EmbeddingFixture, ReplayProvider};
-use crate::strategy::{Strategy, QUALIFICATION_ARMS};
+use crate::strategy::{Strategy, TrialStrategy, QUALIFICATION_ARMS};
 use anyhow::{ensure, Context, Result};
 use rb_embed::{DeterministicProvider, EmbeddingProvider};
 use rb_engine::{
@@ -169,7 +169,7 @@ struct Question {
     order: &'static str,
     swapped: bool,
     ordinal: usize,
-    executed: Strategy,
+    executed: TrialStrategy,
     provider: String,
     dimensions: usize,
     degraded: bool,
@@ -190,7 +190,7 @@ struct Question {
 
 #[derive(Serialize)]
 struct Arm {
-    requested: Strategy,
+    requested: TrialStrategy,
     totals: Totals,
     families: BTreeMap<&'static str, Totals>,
     facets: BTreeMap<&'static str, Facet>,
@@ -325,7 +325,7 @@ impl Case<'static> {
             namespace,
         )
         .with_fixed_now("2026-01-01T00:00:00Z".parse()?);
-        if let Strategy::Qualification(policy) = arm.requested {
+        if let TrialStrategy::Qualification(policy) = arm.requested {
             engine = engine.with_qualification(policy);
         }
         let mut allowed = Vec::with_capacity(self.memories.len());
@@ -391,7 +391,7 @@ impl Case<'static> {
             let substitutions = engine.embedder().substitution_count();
             let after = engine.backend().operation_counts();
             let credits = after.1 - before.1;
-            let executed = Strategy::from_dispatch(
+            let executed = TrialStrategy::from_dispatch(
                 out.executed_fusion,
                 out.executed_qualification,
                 trace.linear_executed,
@@ -517,9 +517,9 @@ pub async fn compare(confirmation: bool) -> Result<ContrastReport> {
         .context("missing paraphrase control")?;
     let recording = recording(recorded).context("blocked: unavailable golden recording")?;
     let mut arms: Vec<Arm> = Vec::new();
-    let joint = Strategy::Qualification(Qualification::Joint);
-    for requested in std::iter::once(Strategy::InstrumentedLinear)
-        .chain(QUALIFICATION_ARMS.map(Strategy::Qualification))
+    let joint = TrialStrategy::Qualification(Qualification::Joint);
+    for requested in std::iter::once(TrialStrategy::Base(Strategy::InstrumentedLinear))
+        .chain(QUALIFICATION_ARMS.map(TrialStrategy::Qualification))
     {
         let mut arm = Arm {
             requested,
@@ -620,7 +620,7 @@ mod tests {
         let reject = report
             .arms
             .iter()
-            .find(|a| a.requested == Strategy::Qualification(Qualification::RejectUncertain))
+            .find(|a| a.requested == TrialStrategy::Qualification(Qualification::RejectUncertain))
             .unwrap();
         assert!(reject.facets["vector"]
             .uncertain_lost_vs_joint
