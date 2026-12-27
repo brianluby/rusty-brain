@@ -1,5 +1,6 @@
 //! Evaluation arms shared by the development replays and semantic gate.
 
+use rb_engine::Qualification;
 use rb_search::FusionMode;
 use serde::Serialize;
 
@@ -12,6 +13,24 @@ pub enum Strategy {
     Graph,
     Combined,
 }
+
+/// A public strategy label alone cannot identify which qualification rule ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrialStrategy {
+    Qualification(Qualification),
+    #[serde(untagged)]
+    Base(Strategy),
+}
+
+/// Independent axes first, then the frozen joint rule and its uncertainty counterfactual.
+pub(crate) const QUALIFICATION_ARMS: [Qualification; 5] = [
+    Qualification::Qualifier,
+    Qualification::Property,
+    Qualification::Vector,
+    Qualification::Joint,
+    Qualification::RejectUncertain,
+];
 
 impl Strategy {
     /// Use the actual rank dispatch and completed observation, not the requested arm.
@@ -37,9 +56,38 @@ impl Strategy {
     }
 }
 
+impl TrialStrategy {
+    pub(crate) fn from_dispatch(
+        fusion: FusionMode,
+        executed: Option<Qualification>,
+        instrumented: bool,
+    ) -> Option<Self> {
+        match (fusion, executed) {
+            (FusionMode::Linear, Some(arm)) => Some(Self::Qualification(arm)),
+            (_, None) => Strategy::from_execution(fusion, instrumented).map(Self::Base),
+            (FusionMode::Rrf, Some(_)) => None,
+        }
+    }
+
+    pub(crate) fn verify(self, executed: Option<Self>) -> anyhow::Result<()> {
+        if let Self::Base(requested) = self {
+            return requested.verify(match executed {
+                Some(Self::Base(actual)) => Some(actual),
+                _ => None,
+            });
+        }
+        anyhow::ensure!(
+            executed == Some(self),
+            "requested {self:?}, execution evidence: {executed:?}"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Strategy::{self, Combined, Graph, InstrumentedLinear, Linear, Qualification};
+    use super::TrialStrategy;
     use rb_search::FusionMode;
 
     #[test]
@@ -50,6 +98,22 @@ mod tests {
         }
         assert!(InstrumentedLinear.verify(Some(Linear)).is_err());
         assert!(Linear.verify(Some(InstrumentedLinear)).is_err());
+        let joint = TrialStrategy::Qualification(rb_engine::Qualification::Joint);
+        assert!(joint.verify(None).is_err());
+        assert!(joint.verify(Some(joint)).is_ok());
+        assert!(joint.verify(Some(TrialStrategy::Base(Linear))).is_err());
+        assert!(joint
+            .verify(Some(TrialStrategy::Qualification(
+                rb_engine::Qualification::Property
+            )))
+            .is_err());
+        assert!(joint
+            .verify(TrialStrategy::from_dispatch(
+                FusionMode::Rrf,
+                Some(rb_engine::Qualification::Joint),
+                false,
+            ))
+            .is_err());
         for arm in [Qualification, Graph, Combined] {
             assert!(arm.verify(Some(Linear)).is_err());
             assert!(arm.verify(Some(arm)).is_err());

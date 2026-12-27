@@ -81,7 +81,7 @@ fn incomplete_previews_must_not_be_caused_by_missing_or_mistyped_labels() {
 }
 #[derive(Default, PartialEq, Serialize)]
 pub(super) struct Frame {
-    ids: Vec<MemoryId>,
+    pub(super) ids: Vec<MemoryId>,
     budget_excluded: Vec<MemoryId>,
     visible_facts: Vec<MemoryId>,
     incomplete_previews: Vec<MemoryId>,

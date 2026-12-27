@@ -30,6 +30,7 @@
 pub mod assertion_precision;
 pub mod backend;
 pub mod coding_memory;
+pub mod contrasts;
 pub mod controlled;
 pub mod corpus;
 pub mod evidence;

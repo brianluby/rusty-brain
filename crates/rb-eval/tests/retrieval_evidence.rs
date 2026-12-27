@@ -1,10 +1,17 @@
-//! The only supported input is the frozen pair of development suites.
+//! Offline evidence commands accept no external inputs.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::process::Command;
 
 #[test]
 fn unapproved_sources_fail_before_output_without_echoing_arguments() {
     for source in ["holdout", "private/store.db", "unknown-recording.json"] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_query-qualification"))
+            .args(["--source", source])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains(source));
         let out = Command::new(env!("CARGO_BIN_EXE_retrieval-evidence"))
             .args(["--source", source])
             .output()
@@ -15,6 +22,35 @@ fn unapproved_sources_fail_before_output_without_echoing_arguments() {
         assert!(error.contains("development fixtures only"));
         assert!(!error.contains(source));
     }
+}
+
+#[test]
+fn completed_qualification_emits_a_verifiable_decision_even_on_rejection() {
+    let out = Command::new(env!("CARGO_BIN_EXE_query-qualification"))
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let passed = report["passed"].as_bool().unwrap();
+    assert_eq!(out.status.code(), Some(i32::from(!passed)));
+    assert_eq!(report["production"], "linear");
+    assert_eq!(report["selected"], "joint");
+    let joint = serde_json::json!({"qualification": "joint"});
+    for split in ["golden", "holdout"] {
+        let pair = &report["semantic"][split];
+        assert_eq!(pair["baseline"]["executed_strategy"], "linear");
+        assert_eq!(pair["candidate"]["requested_strategy"], joint);
+        assert_eq!(pair["candidate"]["executed_strategy"], joint);
+    }
+    let gates = [
+        &report["original_gate_passed"],
+        &report["development"]["passed"],
+        &report["confirmation"]["passed"],
+        &report["semantic"]["passed"],
+    ];
+    assert_eq!(
+        passed,
+        gates.map(|g| g.as_bool().unwrap()).into_iter().all(|g| g)
+    );
 }
 
 #[test]

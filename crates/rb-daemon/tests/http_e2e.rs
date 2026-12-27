@@ -17,13 +17,15 @@ use rb_daemon::{Daemon, DaemonConfig, HttpListenerConfig, SharedEmbedder};
 use rb_embed::DeterministicProvider;
 use rb_proto::{Client, Request, Response};
 use rb_store::{SqliteStore, Store};
-use rb_types::{AbstainReason, MemoryId, MemoryType, Namespace};
+use rb_types::{AbstainReason, MemoryType, Namespace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-const DIM: usize = 8;
+#[path = "support/recall.rs"]
+pub mod recall_fixture;
+use recall_fixture::{seed_hit, CalibratedVectors, DIM};
 
 fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir()).unwrap()
@@ -393,65 +395,6 @@ async fn non_loopback_bind_fails_closed_at_daemon_bind() {
 // Op mirroring (parity with UDS)
 // ---------------------------------------------------------------------------
 
-// All documents are e0 except for an orthogonal control. Queries choose
-// their cosine with e0 directly, independent of lexical retrieval.
-struct CalibratedVectors;
-
-#[async_trait::async_trait]
-impl rb_embed::EmbeddingProvider for CalibratedVectors {
-    fn model_id(&self) -> &str {
-        "gate-fixture"
-    }
-
-    fn dim(&self) -> usize {
-        DIM
-    }
-
-    async fn embed(
-        &self,
-        texts: &[String],
-        kind: rb_embed::EmbedKind,
-    ) -> rb_types::Result<Vec<Vec<f32>>> {
-        texts
-            .iter()
-            .map(|text| {
-                let mut v = vec![0.0; DIM];
-                match kind {
-                    rb_embed::EmbedKind::Document => {
-                        v[if text.starts_with("orthogonal") { 2 } else { 0 }] = 1.0
-                    }
-                    rb_embed::EmbedKind::Query => match text.as_str() {
-                        "lantern" => return Err(rb_types::Error::Embedding("offline".into())),
-                        "strong" => v[0] = 1.0,
-                        "floor" => v[1] = 1.0,
-                        "weak" => {
-                            v[0] = 0.2;
-                            v[1] = 0.96_f32.sqrt();
-                        }
-                        other => panic!("unexpected query {other}"),
-                    },
-                }
-                Ok(v)
-            })
-            .collect()
-    }
-}
-
-async fn seed_hit(uds: &mut Client, text: &str, confidence: f32) -> MemoryId {
-    uds.remember(
-        text.into(),
-        None,
-        MemoryType::Insight,
-        5,
-        vec![],
-        vec![],
-        vec![],
-        Some(confidence),
-    )
-    .await
-    .unwrap()
-}
-
 async fn recall_routes(
     daemon: &RunningDaemon,
     uds: &mut Client,
@@ -459,11 +402,12 @@ async fn recall_routes(
     filter: rb_types::RecallFilter,
 ) -> Vec<(Vec<rb_types::SearchResult>, bool, Option<AbstainReason>)> {
     let start = std::time::Instant::now();
-    let (hits, degraded, reason, _) = uds
+    let (hits, degraded, reason, snapshot) = uds
         .recall_filtered_with_status(query.into(), filter.clone(), 10)
         .await
         .unwrap();
     eprintln!("latency_us uds {}", start.elapsed().as_micros());
+    assert!(snapshot.is_some(), "stable corpus must be auditable");
     let mut routes = vec![(hits, degraded, reason)];
     let mut req = recall_request(query);
     if let Request::Recall { filter: f, .. } = &mut req {
@@ -480,12 +424,13 @@ async fn recall_routes(
             results,
             degraded,
             abstained,
-            ..
+            snapshot: http_snapshot,
         } = serde_json::from_str(&body).unwrap()
         else {
             panic!("unexpected response: {body}");
         };
         eprintln!("latency_us {path} {}", start.elapsed().as_micros());
+        assert_eq!(http_snapshot, snapshot, "{path} {query}");
         routes.push((results, degraded, abstained));
     }
     routes
@@ -570,6 +515,76 @@ async fn abstain_threshold_transport_matrix() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abstain_threshold_transport_serves_equality_and_lower_runner_up() {
+    let mut daemon = RunningDaemon::configured(
+        Some(HttpListenerConfig::default()),
+        SharedEmbedder::new(CalibratedVectors),
+        rb_engine::FusionMode::Linear,
+        Some(0.5),
+    )
+    .await;
+    let mut uds = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    let top = seed_hit(&mut uds, "a cobalt lantern", 1.0).await;
+    let next = seed_hit(&mut uds, "a quiet stream", 0.8).await;
+    // Age both rows until recency contributes zero: perfect vector + importance = 0.50.
+    let db = daemon._dir.path().join("memory.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE memories SET created_at = 1", [])
+        .unwrap();
+    for (hits, degraded, reason) in
+        recall_routes(&daemon, &mut uds, "strong", Default::default()).await
+    {
+        assert!(!degraded && reason.is_none());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].memory.id, top);
+        assert_eq!(hits[1].memory.id, next);
+        let bar = 0.5 * hits[0].memory.trust_class.score_multiplier();
+        assert_eq!(hits[0].score, bar);
+        assert!(hits[1].score < bar);
+    }
+    drop(uds);
+    daemon.shutdown().await;
+    let store = SqliteStore::open(&db, DIM).unwrap();
+    for id in [top, next] {
+        assert_eq!(store.get_memory(&id).unwrap().unwrap().access_count, 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_delivery_agrees_across_uds_and_http() {
+    let mut daemon = RunningDaemon::configured(
+        Some(HttpListenerConfig::default()),
+        SharedEmbedder::new(CalibratedVectors),
+        rb_engine::FusionMode::Linear,
+        None,
+    )
+    .await;
+    let mut uds = Client::connect(&daemon.socket, Namespace::Global)
+        .await
+        .unwrap();
+    let dispute = recall_fixture::seed_dispute(&mut uds).await;
+    for (query, expected_reason, expected_degraded) in recall_fixture::CASES {
+        for (hits, degraded, reason) in
+            recall_routes(&daemon, &mut uds, query, Default::default()).await
+        {
+            assert_eq!(degraded, expected_degraded, "{query}");
+            assert_eq!(reason, expected_reason, "{query}");
+            if expected_reason.is_some() {
+                assert!(hits.is_empty(), "{query}: {hits:?}");
+            } else {
+                dispute.assert_hits(&hits, degraded);
+            }
+        }
+    }
+    drop(uds);
+    daemon.shutdown().await;
+    dispute.assert_credits(&daemon._dir, 6).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

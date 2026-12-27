@@ -1,6 +1,7 @@
 //! W4.1 production-embedding gate and scheduled fusion diagnostics.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use rb_engine::Qualification;
 use rb_eval::runner::run_corpus_with_receipt;
 use rb_eval::strategy::Strategy;
 use rb_eval::{
@@ -109,6 +110,13 @@ fn semantic_gate_rejects_observation_and_unavailable_arms_before_replay() {
     }
 }
 
+#[test]
+fn unqualified_strategy_label_is_not_an_execution_receipt() {
+    let label = Strategy::Qualification;
+    assert_eq!(json!(label), "qualification");
+    assert!(label.verify(Some(label)).is_err());
+}
+
 #[tokio::test]
 async fn receipt_requires_completed_queries_and_distinguishes_rrf() {
     let mut corpus = rb_eval::load_committed_corpus().unwrap();
@@ -129,6 +137,39 @@ async fn receipt_requires_completed_queries_and_distinguishes_rrf() {
     corpus.golden_queries.clear();
     let (_, receipt) = run_corpus_with_receipt(&engine(), &corpus).await.unwrap();
     assert_eq!(receipt, None);
+}
+
+#[tokio::test]
+async fn qualified_linear_cannot_supply_an_ordinary_linear_receipt() {
+    let mut corpus = rb_eval::load_committed_corpus().unwrap();
+    corpus.memories.clear();
+    corpus.golden_queries.truncate(1);
+    corpus.golden_queries[0].query = "synthetic empty store probe".into();
+    corpus.golden_queries[0].expected.clear();
+    corpus.golden_queries[0].grades.clear();
+    let engine = rb_eval::build_engine_with(rb_embed::DeterministicProvider::new(32))
+        .unwrap()
+        .with_qualification(Qualification::Joint);
+    let (run, receipt) = run_corpus_with_receipt(&engine, &corpus).await.unwrap();
+    assert_eq!(run.report.degraded_queries, 0);
+    assert_eq!(receipt, None);
+}
+
+#[tokio::test]
+#[ignore = "manual aggregate-only comparison after freezing the Joint policy"]
+async fn qualification_gate_diagnostic() -> anyhow::Result<()> {
+    let report = serde_json::to_value(rb_eval::semantic_gate::qualification_gate().await?)?;
+    assert!(report["passed"].is_boolean());
+    for (split, count) in [("golden", 72), ("holdout", 20)] {
+        for arm in ["baseline", "candidate"] {
+            let result = &report[split][arm];
+            assert_eq!(result["queries"], count);
+            assert!(result["p95_latency_us"].is_u64());
+            assert_eq!(result["executed_strategy"], result["requested_strategy"]);
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }
 
 /// A missing query vector can still produce lexical hits without a substitution.

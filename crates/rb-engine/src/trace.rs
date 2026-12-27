@@ -1,5 +1,6 @@
 //! Development replay only. Never retain notes, queries, vectors or unknown IDs.
 
+use crate::qualification::Assessment;
 use rb_types::MemoryId;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ pub enum Disposition {
     Quarantined,
     LowConfidence,
     ContestedFilter,
+    Unsupported,
     BelowFloor,
     SlotExhausted,
     Withheld,
@@ -51,6 +53,9 @@ pub struct CandidateTrace {
     pub trust_multiplier: Option<f32>,
     pub adjusted: Option<f32>,
     pub rank: Option<usize>,
+    /// Linear trials assess the entire eligible pool, even beyond the last slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Assessment>,
     pub floor: Option<f32>,
     pub bar: Option<f32>,
     pub slot: Option<usize>,
@@ -115,6 +120,7 @@ impl<'a> Recorder<'a> {
                 trust_multiplier: None,
                 adjusted: None,
                 rank: None,
+                assessment: None,
                 floor: None,
                 bar: None,
                 slot: None,
@@ -145,7 +151,7 @@ impl<'a> Recorder<'a> {
             if let Some(c) = self.candidate(id) {
                 c.adjusted = Some(*score);
                 c.rank = Some(rank);
-                // The selection loop stops as soon as the limit is reached.
+                // Only examined or unsupported rows override this terminal state.
                 c.disposition = Disposition::SlotExhausted;
             }
         }

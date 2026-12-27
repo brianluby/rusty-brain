@@ -3,6 +3,8 @@ use crate::enrich::{default_summary, derive_keywords};
 use crate::enricher::Enricher;
 use crate::linker::{Linker, SimilarityLinker};
 #[cfg(feature = "eval-trace")]
+use crate::qualification::{assess, Assessment, Qualification};
+#[cfg(feature = "eval-trace")]
 use crate::trace::{Disposition, RecallTrace, Recorder};
 use rb_embed::{EmbedKind, EmbeddingProvider};
 use rb_search::{FusionMode, RrfConfig, Weights};
@@ -68,12 +70,15 @@ pub struct RecallOutcome {
     /// Execution receipt from rank dispatch, even without a candidate trace.
     #[cfg(feature = "eval-trace")]
     pub executed_fusion: FusionMode,
+    /// The actual Linear trial, including dispatch on an empty eligible pool.
+    #[cfg(feature = "eval-trace")]
+    pub executed_qualification: Option<Qualification>,
     pub results: Vec<rb_types::SearchResult>,
     pub degraded: bool,
     /// `Some(reason)` when recall ABSTAINED (Vikunja #62): no results are
     /// returned and the machine-readable code says why — `no_candidates`,
-    /// `filter_excluded`, `degraded_backend`, or `below_threshold` (the
-    /// calibrated gate over the weighted blend). `None` on a served recall.
+    /// `filter_excluded`, `degraded_backend`, or `below_threshold` (rejected
+    /// by the floor, support trial or top gate). `None` on a served recall.
     pub abstained: Option<rb_types::AbstainReason>,
     /// Ranked store-wide revision plus namespace count and latest update.
     /// None means unverified, never a reason to repeat or reject retrieval.
@@ -110,6 +115,8 @@ pub struct MemoryEngine<B: MemoryBackend, P: EmbeddingProvider> {
     embedder: P,
     weights: Weights,
     fusion_mode: FusionMode,
+    #[cfg(feature = "eval-trace")]
+    qualification: Option<Qualification>,
     rrf_config: RrfConfig,
     namespace: Namespace,
     linker: Box<dyn Linker>,
@@ -157,6 +164,8 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             // Default `Linear` preserves current recall behavior byte-for-byte;
             // `Rrf` is opt-in via `with_fusion_mode` (spec §7, eval-gated flip).
             fusion_mode: FusionMode::default(),
+            #[cfg(feature = "eval-trace")]
+            qualification: None,
             rrf_config: RrfConfig::default(),
             namespace,
             linker: Box::new(SimilarityLinker::default()),
@@ -224,6 +233,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         self
     }
 
+    /// Opt into a development-only support trial. RRF never runs this policy.
+    #[cfg(feature = "eval-trace")]
+    pub fn with_qualification(mut self, arm: Qualification) -> Self {
+        self.qualification = Some(arm);
+        self
+    }
+
     /// Install the pre-insert write gate policy (Vikunja #69). The daemon
     /// passes the resolved `[write_gate]` config; direct engine callers keep
     /// the permissive default.
@@ -266,7 +282,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
     }
 
     /// Override the recall abstention threshold (Vikunja #62). `None`
-    /// disables the gate (recall never abstains with `below_threshold`);
+    /// disables only the best-survivor gate, not the floor or a support trial;
     /// a non-finite value is sanitized to `None` the same way. Production
     /// keeps the derived `rb_search::ABSTAIN_THRESHOLD` default unless the
     /// `[search] abstain_threshold` config knob overrides it.
@@ -863,7 +879,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                         && !note.below_recall_confidence_floor()
                 })
             {
-                graph_seed = Some(id.clone());
+                graph_seed = Some(id);
                 break;
             }
         }
@@ -874,10 +890,10 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 let depth = 1;
                 #[cfg(feature = "eval-trace")]
                 if let Some(t) = &mut trace {
-                    t.graph_request(&top, depth);
+                    t.graph_request(top, depth);
                 }
                 self.backend
-                    .graph(self.namespace.clone(), top, depth)
+                    .graph(self.namespace.clone(), top.clone(), depth)
                     .await?
             }
             None => Vec::new(),
@@ -1090,15 +1106,68 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             t.ranked(&ranked);
         }
 
-        // Assemble source-adjusted results in ranked order, truncating to
-        // `limit`. Under `Linear`, the default W1.3 floor drops weak
-        // candidates; durable FTS evidence uses the bounded source-aware floor
-        // below. `Rrf` scores live on a different scale and stay unfloored
-        // until calibrated (W2.2/W4.1).
         let floor = match executed_fusion {
             FusionMode::Linear => self.score_floor,
             FusionMode::Rrf => f32::NEG_INFINITY,
         };
+        let admission_floor = |note: &MemoryNote, has_keyword: bool| {
+            let source_floor = if note.session_id.is_some() {
+                // The source prior changes ordering, not retrieval relevance.
+                floor * SESSION_PROVENANCE_SCORE_MULTIPLIER
+            } else if has_keyword {
+                floor.min(DURABLE_KEYWORD_SCORE_FLOOR)
+            } else {
+                floor
+            };
+            source_floor * note.trust_class.score_multiplier()
+        };
+
+        // Assess the eligible pool in final score order, independently of trace
+        // redaction and slot count. Only graph-only rows depend on the seed.
+        #[cfg(feature = "eval-trace")]
+        let (executed_qualification, mut assessments) = match (executed_fusion, self.qualification)
+        {
+            (FusionMode::Linear, Some(arm)) => {
+                let inputs: Vec<_> = ranked
+                    .iter()
+                    .map(|(id, _)| {
+                        let (keyword, distance, _) = channel_map[id];
+                        (
+                            notes[id].content.as_str(),
+                            distance.map(|d| 1.0 - d),
+                            keyword.is_some(),
+                        )
+                    })
+                    .collect();
+                let mut decisions = assess(query, &inputs, arm);
+                if !filtered_graph.is_empty() {
+                    // The seed may no longer be eligible after batch hydration.
+                    let mut path = ranked
+                        .iter()
+                        .position(|(id, _)| Some(id) == graph_seed)
+                        .map_or_else(Assessment::denied_path, |i| {
+                            let (id, score) = &ranked[i];
+                            let mut seed = decisions[i];
+                            seed.accepted &= *score >= admission_floor(&notes[id], true);
+                            seed
+                        });
+                    path.inherited = true;
+                    for ((_, distance, keyword), decision) in inputs.iter().zip(&mut decisions) {
+                        if distance.is_none() && !keyword {
+                            *decision = path;
+                        }
+                    }
+                }
+                (Some(arm), decisions.into_iter())
+            }
+            _ => (None, Vec::new().into_iter()),
+        };
+
+        // Assemble source-adjusted results in ranked order, truncating to
+        // `limit`. Under `Linear`, the default W1.3 floor drops weak
+        // candidates; durable FTS evidence uses the bounded source-aware floor
+        // above. `Rrf` scores live on a different scale and stay unfloored
+        // until calibrated (W2.2/W4.1).
         let mut results: Vec<rb_types::SearchResult> = Vec::new();
         // One repo-state read per recall (Vikunja #63): implementations may
         // shell out to git; never per-result.
@@ -1115,24 +1184,32 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 Default::default()
             }
         };
+        let mut gated = false;
+        #[cfg(feature = "eval-trace")]
+        if !assessments.as_slice().is_empty() && assessments.as_slice().iter().all(|a| !a.accepted)
+        {
+            gated = true;
+        }
         for (id, score) in ranked {
             let Some(note) = notes.get(&id) else {
                 continue;
             };
-            let durable_keyword = note.session_id.is_none()
-                && channel_map
-                    .get(&id)
-                    .is_some_and(|channels| channels.0.is_some());
-            let candidate_floor = if note.session_id.is_some() {
-                // The source prior changes ordering, not retrieval relevance.
-                // Applying it only to scores would silently raise the admission
-                // bar 2.5x and hide ordinary keyword-matched hook summaries.
-                floor * SESSION_PROVENANCE_SCORE_MULTIPLIER
-            } else if durable_keyword {
-                floor.min(DURABLE_KEYWORD_SCORE_FLOOR)
-            } else {
-                floor
-            } * note.trust_class.score_multiplier();
+            let (keyword_rank, vector_distance, graph_hops) =
+                channel_map.get(&id).copied().unwrap_or_default();
+            let candidate_floor = admission_floor(note, keyword_rank.is_some());
+            #[cfg(feature = "eval-trace")]
+            if let Some(assessment) = assessments.next() {
+                if let Some(c) = trace.as_mut().and_then(|t| t.candidate(&id)) {
+                    c.assessment = Some(assessment);
+                    if !assessment.accepted {
+                        c.floor = Some(candidate_floor);
+                        c.disposition = Disposition::Unsupported;
+                    }
+                }
+                if !assessment.accepted || results.len() == limit {
+                    continue;
+                }
+            }
             let below_floor = score < candidate_floor;
             #[cfg(feature = "eval-trace")]
             if let Some(c) = trace.as_mut().and_then(|t| t.candidate(&id)) {
@@ -1159,8 +1236,6 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 repo_snapshot,
             );
             let stale = stale_reason.is_some();
-            let (keyword_rank, vector_distance, graph_hops) =
-                channel_map.get(&id).copied().unwrap_or_default();
             results.push(rb_types::SearchResult {
                 memory: note.clone(),
                 score,
@@ -1187,6 +1262,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 dependency_review: false,
             });
             if results.len() == limit {
+                #[cfg(feature = "eval-trace")]
+                if trace.is_some() && executed_qualification.is_some() {
+                    // The trial receipt includes candidates beyond the last slot.
+                    continue;
+                }
                 break;
             }
         }
@@ -1228,7 +1308,6 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // 0.2724 → 0.218 at 0.80, under the 0.22 bar; PR #89 review).
         // `Linear` only: `Rrf` scores live on a different, uncalibrated scale
         // (the SCORE_FLOOR precedent).
-        let mut gated = false;
         if self.fusion_mode == FusionMode::Linear {
             if let (Some(threshold), Some(top)) = (self.abstain_threshold, results.first()) {
                 let bar = if top.memory.session_id.is_some() {
@@ -1336,6 +1415,8 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         Ok(RecallOutcome {
             #[cfg(feature = "eval-trace")]
             executed_fusion,
+            #[cfg(feature = "eval-trace")]
+            executed_qualification,
             results,
             degraded,
             abstained,
@@ -3298,6 +3379,454 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[cfg(feature = "eval-trace")]
+    mod qualification_trials {
+        use super::*;
+        use rb_types::{AbstainReason, RecallFilter};
+
+        async fn fixture(
+            texts: &[&str],
+        ) -> (
+            MemoryEngine<MockBackend, DeterministicProvider>,
+            Vec<MemoryId>,
+        ) {
+            let now = chrono::Utc::now();
+            let eng = engine().with_fixed_now(now);
+            let ids = seed_notes(&eng, texts.len(), |i, n| {
+                n.created_at = now;
+                n.importance = 10;
+                n.content = texts[i].into();
+            })
+            .await;
+            eng.backend().set_keyword_results(ids.clone());
+            eng.backend().set_vector_results(vec![]);
+            (eng, ids)
+        }
+
+        fn assert_ids(out: &RecallOutcome, expected: &[MemoryId]) {
+            assert!(
+                out.results.iter().map(|r| &r.memory.id).eq(expected),
+                "{out:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn higher_incompatible_or_generic_hit_cannot_spend_the_first_slot() {
+            for (query, texts) in [
+                (
+                    "Blue ingress server port",
+                    [
+                        "Green ingress server port 443",
+                        "Blue ingress server port 8443",
+                    ],
+                ),
+                (
+                    "authentication policy",
+                    [
+                        "storage policy requires backups",
+                        "authentication policy requires passkeys",
+                    ],
+                ),
+            ] {
+                let (eng, ids) = fixture(&texts).await;
+                let eng = eng.with_qualification(Qualification::Joint);
+                eng.backend().set_dependency_reviews(vec![ids[1].clone()]);
+                for limit in [1, 5] {
+                    let (out, trace) = eng
+                        .recall_traced(query, limit, &Default::default(), &ids)
+                        .await
+                        .unwrap();
+                    assert_ids(&out, &ids[1..]);
+                    assert!(out.results[0].dependency_review);
+                    let (wrong, right) = (&trace.candidates[0], &trace.candidates[1]);
+                    assert!(wrong.adjusted.unwrap() > right.adjusted.unwrap());
+                    assert!(!wrong.credited && wrong.slot.is_none());
+                    assert_eq!(wrong.disposition, Disposition::Unsupported);
+                    assert!(!wrong.assessment.unwrap().accepted);
+                    assert!(right.assessment.unwrap().accepted);
+                    assert!(right.credited && right.slot == Some(0));
+                }
+                assert_eq!(eng.backend().note_of(&ids[0]).unwrap().access_count, 0);
+                assert_eq!(eng.backend().note_of(&ids[1]).unwrap().access_count, 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn incompatible_winner_cannot_clear_the_bar_for_a_weaker_survivor() {
+            let (eng, ids) = fixture(&[
+                "Green ingress server port 443",
+                "Blue ingress server port 8443",
+            ])
+            .await;
+            // Before trust, the two keyword scores are 0.45 and 0.30 respectively.
+            let eng = eng
+                .with_qualification(Qualification::Qualifier)
+                .with_abstain_threshold(Some(0.4));
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced("Blue ingress server port", limit, &Default::default(), &ids)
+                    .await
+                    .unwrap();
+                assert!(out.results.is_empty() && trace.withheld);
+                assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                assert_eq!(trace.candidates[0].disposition, Disposition::Unsupported);
+                assert!(trace.candidates[0].bar.is_none());
+                assert_eq!(trace.candidates[1].disposition, Disposition::Withheld);
+                assert!(trace.candidates[1].bar.is_some());
+            }
+            assert_eq!(eng.backend().record_access_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn complementary_requirements_survive_in_rank_order() {
+            let (eng, ids) = fixture(&[
+                "deployment chatter from lunch",
+                "deployment requirements include signed artifacts",
+                "deployment requirements include a rollback plan",
+                "deployment requirements include staging approval",
+                "deployment requirements include a health probe",
+                "deployment requirements include a release tag",
+            ])
+            .await;
+            let eng = eng.with_qualification(Qualification::Joint);
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced("deployment requirements", limit, &Default::default(), &ids)
+                    .await
+                    .unwrap();
+                assert_ids(&out, &ids[1..=limit]);
+                assert!(!trace.candidates[0].credited);
+                assert!(trace.candidates[1..]
+                    .iter()
+                    .all(|c| c.assessment.unwrap().accepted));
+                if limit == 1 {
+                    assert_eq!(trace.candidates[2].disposition, Disposition::SlotExhausted);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn active_opponents_keep_warnings_without_the_predecessor() {
+            let (eng, ids) = fixture(&[
+                "cache policy obsolete",
+                "cache policy allow writes",
+                "cache policy forbid writes",
+            ])
+            .await;
+            let eng = eng.with_qualification(Qualification::Joint);
+            let backend = eng.backend();
+            let mut old = backend.note_of(&ids[0]).unwrap();
+            old.archived_at = Some(eng.now());
+            old.superseded_by = Some(ids[1].clone());
+            backend.insert_note(old);
+            backend.link_contradicts(&ids[1], &ids[2]);
+            backend.set_graph_neighbors(ids[1].clone(), vec![(ids[0].clone(), 1)]);
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced("cache policy", limit, &Default::default(), &ids)
+                    .await
+                    .unwrap();
+                assert_ids(&out, &ids[1..=limit.min(2)]);
+                assert!(out.results.iter().all(|r| r.memory.contested));
+                let stale = trace.candidates.iter().find(|c| c.id == ids[0]).unwrap();
+                assert_eq!(stale.disposition, Disposition::Filtered);
+                assert!(stale.assessment.is_none());
+            }
+            assert_eq!(backend.note_of(&ids[0]).unwrap().access_count, 0);
+        }
+
+        #[tokio::test]
+        async fn unsupported_evidence_beats_partial_filter_drops_even_without_the_top_bar() {
+            let (eng, ids) =
+                fixture(&["Deployment endpoint is /ready", "Deployment region east"]).await;
+            eng.backend().set_keyword_results(vec![ids[0].clone()]);
+            eng.backend()
+                .set_graph_neighbors(ids[0].clone(), vec![(ids[1].clone(), 1)]);
+            let mut hidden = eng.backend().note_of(&ids[1]).unwrap();
+            hidden.importance = 1;
+            eng.backend().insert_note(hidden);
+            let filter = RecallFilter {
+                min_importance: Some(5),
+                ..Default::default()
+            };
+            let mut eng = eng.with_qualification(Qualification::Property);
+            for threshold in [None, Some(0.0), Some(0.1)] {
+                eng = eng.with_abstain_threshold(threshold);
+                for limit in [1, 5] {
+                    let out = eng
+                        .recall_with_status("Which region hosts deployment?", limit, &filter)
+                        .await
+                        .unwrap();
+                    assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                    assert!(out.results.is_empty() && out.snapshot.is_some());
+                }
+            }
+            assert_eq!(eng.backend().record_access_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn graph_only_cannot_bypass_a_below_floor_seed() {
+            let (eng, ids) =
+                fixture(&["Deployment endpoint is /ready", "Port owner is Edda"]).await;
+            let eng = eng.with_qualification(Qualification::Joint);
+            let backend = eng.backend();
+            let mut seed = backend.note_of(&ids[0]).unwrap();
+            // Eligible but below the session floor after recency decay and confidence damping.
+            seed.session_id = Some("capture".into());
+            seed.created_at = eng.now() - chrono::Duration::days(1000);
+            seed.importance = 1;
+            seed.confidence = 0.11;
+            backend.insert_note(seed);
+            backend.set_keyword_results(vec![ids[0].clone()]);
+            backend.set_graph_neighbors(ids[0].clone(), vec![(ids[1].clone(), 1)]);
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced("deployment endpoint", limit, &Default::default(), &ids)
+                    .await
+                    .unwrap();
+                assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                assert_eq!(trace.candidates[0].disposition, Disposition::BelowFloor);
+                let bridge = &trace.candidates[1];
+                assert_eq!(bridge.disposition, Disposition::Unsupported);
+                assert!(bridge.assessment.unwrap().inherited);
+            }
+            assert_eq!(backend.record_access_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn graph_only_support_follows_the_actual_seed_not_the_top_score() {
+            let (eng, ids) = fixture(&[
+                "Deployment endpoint is /ready",
+                "Port owner is Edda",
+                "Deployment region east",
+            ])
+            .await;
+            let eng = eng.with_qualification(Qualification::Joint);
+            eng.backend().set_keyword_results(vec![ids[0].clone()]);
+            eng.backend().set_graph_neighbors(
+                ids[0].clone(),
+                vec![(ids[1].clone(), 1), (ids[2].clone(), 1)],
+            );
+            eng.backend()
+                .set_vector_results(vec![(ids[2].clone(), 0.0)]);
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced(
+                        "Which region hosts deployment?",
+                        limit,
+                        &Default::default(),
+                        &ids,
+                    )
+                    .await
+                    .unwrap();
+                assert_ids(&out, &ids[2..]);
+                let [seed, direct, bridge] = &trace.candidates[..] else {
+                    unreachable!()
+                };
+                assert!(!seed.assessment.unwrap().accepted);
+                assert!(!direct.assessment.unwrap().inherited);
+                let inherited = bridge.assessment.unwrap();
+                assert!(inherited.inherited && !inherited.accepted);
+                assert_eq!(bridge.disposition, Disposition::Unsupported);
+                assert!(!bridge.credited && bridge.slot.is_none());
+            }
+            eng.backend().set_vector_results(vec![]);
+            eng.backend()
+                .set_graph_neighbors(ids[0].clone(), vec![(ids[1].clone(), 1)]);
+            let (out, trace) = eng
+                .recall_traced("deployment endpoint", 5, &Default::default(), &ids)
+                .await
+                .unwrap();
+            assert_ids(&out, &ids[..2]);
+            assert!(trace.candidates[1].assessment.unwrap().inherited);
+        }
+
+        #[tokio::test]
+        async fn vector_evidence_precedes_priors_and_only_best_survivor_meets_bar() {
+            let (eng, ids) = fixture(&["Quiet brook", "Silent creek", "Office lunch"]).await;
+            eng.backend().set_keyword_results(vec![]);
+            eng.backend().set_vector_results(vec![
+                (ids[0].clone(), 0.0),
+                (ids[1].clone(), 0.1),
+                (ids[2].clone(), 0.8),
+            ]);
+            let mut eng = eng.with_qualification(Qualification::Vector);
+            for limit in [1, 5] {
+                // Perfect vector 0.45 + fresh 0.05 + importance 0.10, before trust.
+                eng = eng.with_abstain_threshold(Some(0.60));
+                let (out, trace) = eng
+                    .recall_traced("tranquil river", limit, &Default::default(), &ids)
+                    .await
+                    .unwrap();
+                assert_ids(&out, &ids[..limit.min(2)]);
+                assert_eq!(trace.candidates[0].bar, Some(out.results[0].score));
+                assert_eq!(trace.candidates[2].disposition, Disposition::Unsupported);
+                assert!(!trace.candidates[2].credited);
+                eng = eng.with_abstain_threshold(Some(0.61));
+                let before = eng.backend().record_access_count();
+                let out = eng
+                    .recall_with_status("tranquil river", limit, &Default::default())
+                    .await
+                    .unwrap();
+                assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                assert_eq!(eng.backend().record_access_count(), before);
+            }
+        }
+
+        #[tokio::test]
+        async fn uncertain_vector_is_only_withheld_in_counterfactual_trial() {
+            let (eng, ids) = fixture(&["Quiet brook"]).await;
+            eng.backend().set_keyword_results(vec![]);
+            eng.backend()
+                .set_vector_results(vec![(ids[0].clone(), 0.7)]);
+            let mut eng = eng;
+            for arm in [Qualification::Joint, Qualification::RejectUncertain] {
+                eng = eng.with_qualification(arm);
+                for limit in [1, 5] {
+                    let (out, trace) = eng
+                        .recall_traced("tranquil river", limit, &Default::default(), &ids)
+                        .await
+                        .unwrap();
+                    assert_eq!(out.executed_qualification, Some(arm));
+                    assert_eq!(
+                        trace.candidates[0].assessment.unwrap().vector,
+                        crate::qualification::Support::Uncertain
+                    );
+                    if arm == Qualification::Joint {
+                        assert_ids(&out, &ids);
+                    } else {
+                        assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                        assert!(!trace.candidates[0].credited);
+                    }
+                }
+            }
+            assert_eq!(eng.backend().note_of(&ids[0]).unwrap().access_count, 2);
+        }
+
+        #[tokio::test]
+        async fn empty_dispatch_receipts_distinguish_filters_and_stable_generation() {
+            let (eng, ids) = fixture(&["Deployment endpoint is /ready"]).await;
+            let filter = RecallFilter {
+                tags: vec!["missing".into()],
+                ..Default::default()
+            };
+            for arm in [
+                Qualification::Qualifier,
+                Qualification::Property,
+                Qualification::Vector,
+                Qualification::Joint,
+                Qualification::RejectUncertain,
+            ] {
+                let eng = engine().with_qualification(arm);
+                for limit in [1, 5] {
+                    let out = eng
+                        .recall_with_status("deployment", limit, &Default::default())
+                        .await
+                        .unwrap();
+                    assert_eq!(out.abstained, Some(AbstainReason::NoCandidates));
+                    assert_eq!(out.executed_qualification, Some(arm));
+                }
+            }
+            let eng = eng.with_qualification(Qualification::Joint);
+            for limit in [1, 5] {
+                let out = eng
+                    .recall_with_status("deployment", limit, &filter)
+                    .await
+                    .unwrap();
+                assert_eq!(out.abstained, Some(AbstainReason::FilterExcluded));
+                assert_eq!(out.executed_qualification, Some(Qualification::Joint));
+                for changing in [false, true] {
+                    *eng.backend().audit_fault.lock().unwrap() = changing.then_some("changing");
+                    let out = eng
+                        .recall_with_status(
+                            "Which region hosts deployment?",
+                            limit,
+                            &Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(out.abstained, Some(AbstainReason::BelowThreshold));
+                    assert_eq!(out.snapshot.is_some(), !changing);
+                }
+            }
+            assert_eq!(eng.backend().note_of(&ids[0]).unwrap().access_count, 0);
+        }
+
+        #[tokio::test]
+        async fn degraded_keyword_fallback_still_needs_support() {
+            let eng = MemoryEngine::new(
+                MockBackend::default(),
+                QueryFailingProvider,
+                Namespace::Global,
+            )
+            .with_qualification(Qualification::Joint);
+            let id = eng
+                .remember(input("Deployment endpoint is /ready", 5))
+                .await
+                .unwrap();
+            for limit in [1, 5] {
+                let out = eng
+                    .recall_with_status(
+                        "Which region hosts deployment?",
+                        limit,
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(out.degraded && out.results.is_empty());
+                assert_eq!(out.abstained, Some(AbstainReason::DegradedBackend));
+                let out = eng
+                    .recall_with_status("deployment endpoint", limit, &Default::default())
+                    .await
+                    .unwrap();
+                assert!(out.degraded && out.abstained.is_none());
+                assert_ids(&out, std::slice::from_ref(&id));
+            }
+            assert_eq!(eng.backend().note_of(&id).unwrap().access_count, 2);
+        }
+
+        #[tokio::test]
+        async fn no_trial_receipt_or_rank_change_for_rrf() {
+            let (eng, ids) = fixture(&[
+                "Green ingress server port 443",
+                "Blue ingress server port 8443",
+            ])
+            .await;
+            let query = "Blue ingress server port";
+            let filter = RecallFilter::default();
+            let ordinary = eng.recall_with_status(query, 5, &filter).await.unwrap();
+            assert_eq!(ordinary.executed_qualification, None);
+            assert_ids(&ordinary, &ids);
+            let eng = eng.with_fusion_mode(FusionMode::Rrf);
+            let baseline = eng.recall_with_status(query, 5, &filter).await.unwrap();
+            let eng = eng
+                .with_fusion_mode(FusionMode::Linear)
+                .with_qualification(Qualification::Joint);
+            let (qualified, trace) = eng.recall_traced(query, 5, &filter, &ids).await.unwrap();
+            assert_ids(&qualified, &ids[1..]);
+            assert_eq!(qualified.results[0].score, ordinary.results[1].score);
+            for (candidate, result) in trace.candidates.iter().zip(&ordinary.results) {
+                assert_eq!(candidate.adjusted, Some(result.score));
+            }
+            let eng = eng.with_fusion_mode(FusionMode::Rrf);
+            for limit in [1, 5] {
+                let (out, trace) = eng
+                    .recall_traced(query, limit, &filter, &ids)
+                    .await
+                    .unwrap();
+                assert_eq!(out.executed_fusion, FusionMode::Rrf);
+                assert_eq!(out.executed_qualification, None);
+                assert!(trace.candidates.iter().all(|c| c.assessment.is_none()));
+                let shape = |r: &rb_types::SearchResult| (r.memory.id.clone(), r.score);
+                assert!(out.results.iter().map(shape).eq(baseline
+                    .results
+                    .iter()
+                    .take(limit)
+                    .map(shape)));
+            }
+        }
     }
 
     #[cfg(feature = "eval-trace")]
