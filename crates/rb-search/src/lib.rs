@@ -13,4 +13,6 @@ mod weights;
 pub use fusion::{rank_rrf, FusionMode, RrfConfig};
 pub use merge::build_signals;
 pub use rank::{rank, Signals, ABSTAIN_THRESHOLD, CONFIDENCE_FLOOR, HALF_LIFE, SCORE_FLOOR};
+#[cfg(feature = "eval-trace")]
+pub use rank::{rank_observed, LinearScore};
 pub use weights::Weights;

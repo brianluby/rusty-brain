@@ -349,6 +349,15 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
     engine: &MemoryEngine<SqliteBackend, P>,
     corpus: &Corpus,
 ) -> rb_types::Result<DetailedRun> {
+    Ok(run_corpus_with_receipt(engine, corpus).await?.0)
+}
+
+/// Return the actual rank dispatch only for a nonempty, complete replay with
+/// one consistent fusion mode and no degraded queries. No tracing is enabled.
+pub async fn run_corpus_with_receipt<P: EmbeddingProvider>(
+    engine: &MemoryEngine<SqliteBackend, P>,
+    corpus: &Corpus,
+) -> rb_types::Result<(DetailedRun, Option<FusionMode>)> {
     let key_to_id = ingest(engine, corpus).await?;
     // Reverse map so recall ids can be reported as authored keys.
     let id_to_key: HashMap<String, String> = key_to_id
@@ -373,6 +382,8 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
     let mut rr_inputs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     let mut latencies_us: Vec<u64> = Vec::new();
     let mut degraded_queries = 0;
+    let mut executed_fusion = None;
+    let mut completed = 0;
 
     for q in &corpus.golden_queries {
         let started = Instant::now();
@@ -382,6 +393,10 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
         let recall_latency_us = started.elapsed().as_micros() as u64;
         latencies_us.push(recall_latency_us);
         degraded_queries += usize::from(outcome.degraded);
+        let dispatched = outcome.executed_fusion;
+        if !outcome.degraded && *executed_fusion.get_or_insert(dispatched) == dispatched {
+            completed += 1;
+        }
         let results = outcome.results;
         let abstained = outcome.abstained;
 
@@ -457,7 +472,8 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
         p50_latency_us: metrics::p50(&latencies_us),
         p99_latency_us: metrics::p99(&latencies_us),
     };
-    Ok(DetailedRun { report, per_query })
+    let receipt = executed_fusion.filter(|_| completed == corpus.golden_queries.len());
+    Ok((DetailedRun { report, per_query }, receipt))
 }
 
 fn mean(xs: &[f64]) -> f64 {

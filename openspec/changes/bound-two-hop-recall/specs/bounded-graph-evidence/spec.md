@@ -11,7 +11,7 @@ For default active Linear recall, indirect expansion SHALL use at most two direc
 
 #### Scenario: A graph-only incident
 - **WHEN** an eligible keyword seed points to a bridge which points to a resolution, and neither neighbor appears in a direct channel in the controlled incident case
-- **THEN** the five-slot result contains exactly the seed, bridge and resolution, with the resolution attributed only to the graph at distance two in the evaluation trace
+- **THEN** discovery traces the graph-only resolution at distance two without serving it; only a later independently qualified trial may return exactly the seed, bridge and resolution
 - **AND** removing either edge eliminates this route, and an independent one-hop probe cannot reach the resolution
 
 #### Scenario: A disallowed bridge or edge
@@ -21,6 +21,11 @@ For default active Linear recall, indirect expansion SHALL use at most two direc
 
 ### Requirement: Bound work before expansion
 The additional search SHALL use a deterministic bounded edge budget, deduplicate candidates and retain minimum distance. It SHALL stop after two hops and respect the caller's result limit. It MUST NOT displace a qualifying direct or one-hop result, return the seed twice, or create access credit for merely traversed rows.
+
+#### Scenario: Non-ranking edge invariance
+- **WHEN** arbitrary `derived_from` links are inserted before, among or after eligible references
+- **THEN** they consume no ranked-edge slots and leave ranked IDs, scores, order, attribution and truncation unchanged
+- **AND** storage work is bounded independently of admitted edge count
 
 #### Scenario: Cycles, diamonds and hubs
 - **WHEN** paths overlap, cycle to the seed, include a shorter path, or exceed the declared per-bridge and total budgets
@@ -32,6 +37,11 @@ The additional search SHALL use a deterministic bounded edge budget, deduplicate
 
 ### Requirement: Admit path evidence without relaxing unrelated gates
 Only a complete, supported path with a selected seed and bridge SHALL qualify for separate second-hop admission. The extension MUST NOT rescue a refused query, relax direct or first-hop floors, manufacture a direct hit, change other fusion modes or bypass pending warnings. Added reads SHALL fall inside the existing ranked audit interval.
+
+#### Scenario: Identical topology, different relevance
+- **WHEN** a unique continuation leads to a relevant incident in one fixture and an unrelated scheduling note in another
+- **THEN** initial discovery returns neither extra row and grants neither access credit
+- **AND** a later admission trial MUST demonstrate independent query support and zero unrelated admissions; uniqueness and spare capacity cannot waive a floor
 
 #### Scenario: Path support versus unrelated weak evidence
 - **WHEN** the controlled resolution misses the ordinary floor but its path qualifies, and an unrelated weak candidate also misses its floor

@@ -14,11 +14,14 @@
 use rb_engine::MemoryBackend;
 use rb_store::{SqliteStore, Store};
 use rb_types::{MemoryId, MemoryLink, MemoryNote, MemoryUpdates, Namespace};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// In-memory store wrapped for the engine. Single-threaded by construction.
 pub struct SqliteBackend {
     store: Mutex<SqliteStore>,
+    calls: AtomicUsize,
+    credits: AtomicUsize,
 }
 
 impl SqliteBackend {
@@ -26,6 +29,8 @@ impl SqliteBackend {
     pub fn on_disk(path: &std::path::Path, dim: usize, model: &str) -> rb_types::Result<Self> {
         Ok(Self {
             store: Mutex::new(SqliteStore::open_with_model(path, dim, model)?),
+            calls: AtomicUsize::new(0),
+            credits: AtomicUsize::new(0),
         })
     }
 
@@ -39,6 +44,8 @@ impl SqliteBackend {
         let store = SqliteStore::open_in_memory(dim)?;
         Ok(Self {
             store: Mutex::new(store),
+            calls: AtomicUsize::new(0),
+            credits: AtomicUsize::new(0),
         })
     }
 
@@ -47,7 +54,17 @@ impl SqliteBackend {
         self.lock()?.logical_size_bytes()
     }
 
+    // Each bridge operation acquires the store once. Count attempted operations
+    // (including optional audit probes), not SQL statements inside an operation.
+    pub(crate) fn operation_counts(&self) -> (usize, usize) {
+        (
+            self.calls.load(Ordering::Relaxed),
+            self.credits.load(Ordering::Relaxed),
+        )
+    }
+
     fn lock(&self) -> rb_types::Result<std::sync::MutexGuard<'_, SqliteStore>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.store
             .lock()
             .map_err(|_| rb_types::Error::Storage("rb-eval store mutex poisoned".into()))
@@ -94,6 +111,7 @@ impl SqliteBackend {
 #[async_trait::async_trait]
 impl MemoryBackend for SqliteBackend {
     async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let Ok(store) = self.store.try_lock() else {
             return Ok(None);
         };
@@ -104,6 +122,7 @@ impl MemoryBackend for SqliteBackend {
         &self,
         ns: Namespace,
     ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let Ok(store) = self.store.try_lock() else {
             return Ok(None);
         };
@@ -250,7 +269,9 @@ impl MemoryBackend for SqliteBackend {
 
     async fn record_access(&self, id: MemoryId) -> rb_types::Result<()> {
         let store = self.lock()?;
-        store.record_access(&id)
+        store.record_access(&id)?;
+        self.credits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn record_feedback(
@@ -272,7 +293,9 @@ impl MemoryBackend for SqliteBackend {
 
     async fn record_accesses(&self, ids: Vec<MemoryId>) -> rb_types::Result<()> {
         let store = self.lock()?;
-        store.record_accesses(&ids)
+        store.record_accesses(&ids)?;
+        self.credits.fetch_add(ids.len(), Ordering::Relaxed);
+        Ok(())
     }
 
     async fn get_many(

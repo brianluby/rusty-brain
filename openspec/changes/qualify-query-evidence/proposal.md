@@ -6,7 +6,7 @@ An endpoint note answers a region question it cannot support, and the wrong envi
 
 ## What Changes
 
-- Evaluate query-specific support before filling ranked Linear recall slots. Distinguish a missing requested attribute, incompatible evidence, and a useful partial contribution to a multi-memory answer.
+- Evaluate qualifier compatibility, requested-property support and vector-only admission independently before filling ranked Linear recall slots. Treat uncertain evidence separately and measure the cost of withholding it. No production promotion is authorized here.
 - Require explicit healthy refusals when all eligible evidence is unsupported. Preserve existing reason precedence, dispute disclosure, access accounting and threshold semantics.
 - Compare against the current strategy on development fixtures and independent contrasts. No production switch until all acceptance conditions pass.
 

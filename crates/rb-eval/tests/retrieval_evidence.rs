@@ -1,0 +1,99 @@
+//! The only supported input is the frozen pair of development suites.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::process::Command;
+
+#[test]
+fn unapproved_sources_fail_before_output_without_echoing_arguments() {
+    for source in ["holdout", "private/store.db", "unknown-recording.json"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_retrieval-evidence"))
+            .args(["--source", source])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("development fixtures only"));
+        assert!(!error.contains(source));
+    }
+}
+
+#[test]
+fn real_replay_separates_path_probes_history_and_preparation_without_body_data() {
+    let out = Command::new(env!("CARGO_BIN_EXE_retrieval-evidence"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8(out.stdout).unwrap();
+    for forbidden in [
+        "port 8443",
+        "payroll retention policy",
+        "Admissionlock",
+        "embedding_hex",
+        "text_preview",
+        "project:other",
+        "12180000-0000-4000-8000-000000000020",
+        "12180000-0000-4000-8000-000000000021",
+        "12180000-0000-4000-8000-000000000022",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "leaked fixture field: {forbidden}"
+        );
+    }
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let phases = report["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 14);
+    let case = |name: &str, ordinal: usize| {
+        phases
+            .iter()
+            .find(|p| p["case"] == name && p["ordinal"] == ordinal)
+            .unwrap()
+    };
+    let two = case("controlled-two-hop-incident", 0);
+    assert_eq!(two["probe"]["authored_hops"], 2);
+    assert_eq!(two["trace"]["requested_depth"], 1);
+    assert_eq!(
+        two["not_retrieved"][0],
+        "12470000-0000-4000-8000-000000000008"
+    );
+    assert_eq!(two["trace"]["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(two["operations"]["embeddings"], 1);
+    assert_eq!(two["operations"]["credits"], 2);
+    assert_eq!(two["executed"], "instrumented_linear");
+    assert_eq!(two["baseline_executed"], "linear");
+    let history = case("current-and-prior-decision", 1);
+    assert_eq!(history["surface"], "history");
+    assert!(history["trace"].is_null() && history["hook"].is_null());
+    assert_eq!(history["operations"]["embeddings"], 0);
+    assert_eq!(history["operations"]["credits"], 0);
+    let five = case("five-slot-budget", 0);
+    for frame in ["renderer", "hook"] {
+        assert_eq!(five[frame]["ids"], five["assertion"]["returned_ids"]);
+        assert!(five[frame]["tokens"].as_u64().unwrap() <= 600);
+        assert_eq!(five[frame]["visible_facts"], five[frame]["ids"]);
+    }
+    let contested = case("near-identical-conflicting-instructions", 0);
+    for (phase, truncated_id) in [
+        (
+            case("indexed-decision-and-incident", 0),
+            "12470000-0000-4000-8000-000000000003",
+        ),
+        (contested, "12470000-0000-4000-8000-000000000012"),
+    ] {
+        for frame in ["renderer", "hook"] {
+            assert_eq!(
+                phase[frame]["incomplete_previews"],
+                serde_json::json!([truncated_id])
+            );
+            assert_eq!(phase[frame]["visible_facts"].as_array().unwrap().len(), 1);
+        }
+    }
+    assert_eq!(
+        contested["hook"]["contested_ids"],
+        contested["assertion"]["returned_ids"]
+    );
+}

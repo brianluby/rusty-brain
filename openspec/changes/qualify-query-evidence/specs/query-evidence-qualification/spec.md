@@ -6,6 +6,14 @@ Keep adjacent but unsupported facts out of ranked Linear recall while retaining 
 
 ## ADDED Requirements
 
+### Requirement: Separate hypotheses and measure uncertainty
+The development experiment SHALL assess qualifier compatibility, requested-property support and vector-only admission independently before combination. It MUST report supported, unsupported and uncertain classifications and quantify lost positives if uncertain evidence is rejected. The following acceptance scenarios govern the trial, not an automatic production switch.
+
+#### Scenario: A missing qualifier is not an explicit contradiction
+- **WHEN** evaluating comparison, reverse lookup, history, explanation and partial multi-fact evidence with incomplete qualifiers
+- **THEN** the trial separates uncertainty from conflict and counts losses per facet under both retain and reject treatments
+- **AND** unsupported hash-only generalizations cannot promote a semantic policy
+
 ### Requirement: Reject unsupported answers before selection
 When the requested attribute is missing or an apparent match is unsupported, Linear recall SHALL withhold the unsupported candidate before assigning result slots. A healthy rejection of all otherwise eligible candidates SHALL return no IDs, no access credit, and `below_threshold`. The system MUST NOT infer a missing fact from a related topic.
 

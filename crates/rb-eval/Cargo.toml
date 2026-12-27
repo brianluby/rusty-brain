@@ -31,7 +31,7 @@ name = "beam-bench"
 path = "src/bin/beam-bench.rs"
 
 [dependencies]
-rb-engine = { path = "../rb-engine" }
+rb-engine = { path = "../rb-engine", features = ["eval-trace"] }
 rb-store = { path = "../rb-store" }
 rb-search = { path = "../rb-search" }
 rb-embed = { path = "../rb-embed" }

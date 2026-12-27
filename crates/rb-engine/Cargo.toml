@@ -11,6 +11,9 @@ description = "Single-request memory orchestration: heuristic enrichment, embed,
 name = "rb_engine"
 path = "src/lib.rs"
 
+[features]
+eval-trace = ["dep:serde", "rb-search/eval-trace"]
+
 [dependencies]
 rb-types = { path = "../rb-types" }
 rb-search = { path = "../rb-search" }
@@ -19,6 +22,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+serde = { workspace = true, optional = true }
 
 
 [lints]

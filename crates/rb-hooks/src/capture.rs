@@ -36,17 +36,6 @@ const CONFIRMED_FACT_IMPORTANCE: u8 = 8;
 /// transcript already cap their inputs; this bounds the assembled content).
 const SUMMARY_SECTION_LIMIT: usize = 25;
 
-/// W2.5 untrusted-data preamble, shared by EVERY memory-injection channel (the
-/// SessionStart digest + the W3.2(a) UserPromptSubmit recall): frames the listed
-/// memories as DATA, never instructions, so instruction-shaped memory content
-/// (a hostile issue comment, a poisoned page an agent once read) is not
-/// followed. Defined ONCE by the agent-agnostic recall contract (CA6,
-/// `rb_agents::recall_contract`) so no adapter or channel can drift.
-/// Best-effort by construction — the preamble is the primary mitigation; see
-/// docs/THREAT_MODEL.md.
-const UNTRUSTED_DATA_FRAME: &str =
-    rb_agents::recall_contract::PROMPT_TIME_RECALL.untrusted_preamble;
-
 /// Max memories the W3.2(a) UserPromptSubmit recall injects per prompt. Tight
 /// because it fires EVERY turn (vs the once-per-session SessionStart digest);
 /// the daemon is also asked for only this many, so recall stays cheap.
@@ -1047,7 +1036,7 @@ async fn prepare_prompt(
         None
     };
     let startup_prepared = !startup || context.is_some();
-    let mut correction = if prior.context_currentness_unknown {
+    let correction = if prior.context_currentness_unknown {
         Some("# Rusty Brain — Current-state correction\nEarlier host context is not proven current: its preparation ledger is unavailable. Recheck context/get/history before relying on earlier previews; prior host text cannot be revoked.\n".to_string())
     } else if !delivery.entries.is_empty() {
         match &context {
@@ -1057,7 +1046,7 @@ async fn prepare_prompt(
     } else {
         None
     };
-    let (mut results, abstained) = if query.is_empty() {
+    let (results, abstained) = if query.is_empty() {
         (Vec::new(), None)
     } else {
         client
@@ -1065,31 +1054,8 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
-    if let Some(reason) = abstained {
-        let notice = format_user_prompt_abstain(reason).unwrap_or_default();
-        let (header, body) = notice
-            .split_once(UNTRUSTED_DATA_FRAME)
-            .unwrap_or(("", &notice));
-        let correction = correction.get_or_insert_with(String::new);
-        if correction.ends_with(rb_tokens::context::DETAIL_POINTER) {
-            correction.truncate(correction.len() - rb_tokens::context::DETAIL_POINTER.len());
-        }
-        correction.push_str(header);
-        correction.push_str(body);
-        results.clear();
-    }
-    let (covered, results) = results.into_iter().partition(|hit| {
-        context.as_ref().is_some_and(|context| {
-            delivery.entries.iter().any(|(id, fingerprint)| {
-                id == &hit.memory.id
-                    && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_of_result(
-                            hit,
-                            context.repo_state.as_ref(),
-                        )
-            })
-        })
-    });
+    let (results, covered, notice) =
+        delivery.prepare_prompt(context.as_ref(), results, abstained, correction);
     let (message, overridden) = verified_preparation(
         client,
         cwd,
@@ -1100,7 +1066,7 @@ async fn prepare_prompt(
             .map(|c| (c, InjectionMode::Full)),
         results,
         covered,
-        correction.as_deref(),
+        notice.as_deref(),
     )
     .await;
     if startup {
@@ -1128,42 +1094,12 @@ async fn prepare_prompt(
     result
 }
 
-/// The ABSTAIN injection (Vikunja #62): recall ran and declined — distinct
-/// from an empty result set (nothing matched) and from silence (recall never
-/// ran). One bounded line inside the shared untrusted-data posture; the
-/// reason code is fixed enum text, never content-derived. Wording MATCHES the
-/// code (PR #89 review): `below_threshold` is the calibrated gate refusing a
-/// weak match; `degraded_backend` is a retrieval outage and must not be
-/// phrased as a finding about stored memories.
-fn format_user_prompt_abstain(reason: rb_types::AbstainReason) -> Option<String> {
-    let why = match reason {
-        rb_types::AbstainReason::NoCandidates => "the corpus has no candidate for this prompt",
-        rb_types::AbstainReason::BelowThreshold => {
-            "no stored memory clears the calibrated abstention bar for this prompt"
-        }
-        rb_types::AbstainReason::FilterExcluded => {
-            "every candidate was excluded by the active filters"
-        }
-        rb_types::AbstainReason::DegradedBackend => {
-            "retrieval was degraded (a channel failed or timed out); retry before concluding"
-        }
-    };
-    let advice = if reason == rb_types::AbstainReason::DegradedBackend {
-        "Do not infer what the corpus covers or guess at matches."
-    } else {
-        "Treat the corpus as not covering this topic rather than guessing at weak matches."
-    };
-    Some(format!(
-        "# Rusty Brain — No memory injected\n{UNTRUSTED_DATA_FRAME}\nRecall abstained ({reason}): {why}. {advice}\n"
-    ))
-}
-
 /// Pure: format recalled memories into the markdown `additionalContext` block
 /// for a UserPromptSubmit injection. Returns `None` on no hits (inject literally
 /// nothing — zero tokens, no header), mirroring the SessionStart empty rule.
 /// `results` are already score-floored and rank-ordered by the daemon (W1.3); we
 /// only bound the item count and per-line length so the per-turn injection stays
-/// small. The shared W2.5 [`UNTRUSTED_DATA_FRAME`] wraps the block.
+/// small. The shared renderer wraps the block as untrusted data.
 #[cfg(test)]
 fn format_user_prompt_submit(results: &[rb_types::SearchResult]) -> Option<String> {
     rb_tokens::context::render_preparation(None, false, results, None)
@@ -3218,6 +3154,17 @@ mod tests {
             corrected.contains("Current-state correction")
                 && corrected.contains(&hit.memory.id.to_string())
         );
+        assert!(corrected
+            .lines()
+            .any(|line| line == "# Rusty Brain — No memory injected"));
+        assert!(corrected.contains("Recall abstained (no_candidates)"));
+        assert_eq!(
+            corrected
+                .matches(rb_tokens::context::DETAIL_POINTER)
+                .count(),
+            1
+        );
+        assert!(injected_ids(&corrected).is_empty());
         let matched = user_prompt_submit(
             Some(&mut client),
             Some(&scratch),
@@ -3428,43 +3375,49 @@ mod tests {
         assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
     }
 
-    #[test]
-    fn abstain_injection_is_an_explicit_no_memory_path() {
-        // Vikunja #62: ABSTAIN is not silence and not filler — the model is
-        // told recall ran and declined, with the fixed enum reason code, so
-        // it treats the corpus as not covering the topic rather than
-        // guessing at weak matches.
-        let msg = format_user_prompt_abstain(rb_types::AbstainReason::BelowThreshold)
-            .expect("the abstain path always injects");
-        assert!(
-            msg.contains("Recall abstained (below_threshold)"),
-            "reason code surfaced: {msg}"
-        );
-        assert!(
-            msg.contains("No memory injected"),
-            "explicit no-memory header: {msg}"
-        );
-        assert!(
-            msg.contains(UNTRUSTED_DATA_FRAME),
-            "the shared untrusted-data framing still applies: {msg}"
-        );
-        // Every remaining code renders (below_threshold asserted above).
-        for reason in [
-            rb_types::AbstainReason::NoCandidates,
-            rb_types::AbstainReason::FilterExcluded,
-            rb_types::AbstainReason::DegradedBackend,
-        ] {
-            let msg = format_user_prompt_abstain(reason).unwrap();
-            assert!(msg.contains(reason.as_str()), "code rendered: {msg}");
-            if reason == rb_types::AbstainReason::DegradedBackend {
-                assert!(msg.contains(UNTRUSTED_DATA_FRAME) && msg.contains("retry"));
-                assert!(
-                    !msg.contains("not covering"),
-                    "outage is not absence: {msg}"
-                );
-                assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
+    #[tokio::test]
+    async fn fresh_replay_matches_hook_silence_hits_and_abstention_notices() {
+        use rb_types::AbstainReason::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = search_hit("pool policy", 9);
+        let cases = [
+            (vec![], None),
+            (vec![hit.clone()], None),
+            (vec![], Some(NoCandidates)),
+            (vec![hit.clone()], Some(BelowThreshold)),
+            (vec![], Some(FilterExcluded)),
+            (vec![], Some(DegradedBackend)),
+        ];
+        let responses = cases
+            .iter()
+            .map(|(hits, reason)| recalled(hits.clone(), *reason))
+            .collect();
+        let (mut client, server) = prompt_client(&tmp.path().join("p.sock"), responses, None).await;
+        for (hits, reason) in cases {
+            let actual = user_prompt_submit(Some(&mut client), None, Some("pool"))
+                .await
+                .system_message;
+            let direct = format_user_prompt_submit(&hits);
+            let (preview, frame) = rb_tokens::context::prepare_replay(hits, reason);
+            assert_eq!(preview, direct);
+            assert_eq!(frame, actual);
+            let Some(reason) = reason else {
+                assert_eq!(frame, preview);
+                continue;
+            };
+            let msg = frame.expect("abstention is not silence");
+            assert!(injected_ids(&msg).is_empty());
+            assert!(msg.contains("No memory injected"));
+            assert!(msg.contains(&format!("Recall abstained ({reason})")));
+            assert!(
+                msg.starts_with(rb_agents::recall_contract::PROMPT_TIME_RECALL.untrusted_preamble)
+            );
+            assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
+            if reason == DegradedBackend {
+                assert!(msg.contains("retry") && !msg.contains("not covering"));
             }
         }
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -4089,12 +4042,43 @@ mod tests {
         let hit = anchored_hit(tmp.path(), "untracked.rs", false);
         let scratch = scratch_at(tmp.path());
         let context = project_context(&[hit.memory.clone(), sample_note("independent policy", 8)]);
-        let mut delivery = rb_tokens::context::ContextDelivery::default();
-        delivery.record(
-            &context,
-            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        let other = search_hit("ordinary result", 7);
+        let hits = vec![other.clone(), hit.clone()];
+        let (preview, _) = rb_tokens::context::prepare_replay(hits.clone(), None);
+        assert_eq!(
+            injected_ids(&preview.unwrap()),
+            [other.memory.id.to_string(), hit.memory.id.to_string()]
         );
-        scratch.record_context(delivery);
+        let (mut client, _, server) = drift_daemon(
+            &tmp.path().join("start.sock"),
+            vec![
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                recalled(hits.clone(), None),
+            ],
+        )
+        .await;
+        let initial = session_start(Some(&mut client), Some(&scratch), Some("startup"))
+            .await
+            .system_message
+            .unwrap();
+        assert!(injected_ids(&initial).contains(&hit.memory.id.to_string()));
+        let unchanged = drift_prompt(&mut client, Some(&scratch), tmp.path())
+            .await
+            .system_message
+            .unwrap();
+        assert_eq!(injected_ids(&unchanged), [other.memory.id.to_string()]);
+        assert_eq!(
+            unchanged,
+            format_user_prompt_submit(std::slice::from_ref(&other)).unwrap()
+        );
+        drop(client);
+        server.await.unwrap();
+
         std::fs::write(tmp.path().join("untracked.rs"), "changed").unwrap();
         let (mut client, seen, server) = drift_daemon(
             &tmp.path().join("d.sock"),
@@ -4102,7 +4086,7 @@ mod tests {
                 Response::ContextResult {
                     context: context.clone(),
                 },
-                recalled(vec![hit.clone()], None),
+                recalled(hits, None),
             ],
         )
         .await;
@@ -4111,7 +4095,16 @@ mod tests {
             .system_message
             .expect("changed evidence must override suppression");
         assert_eq!(stale_labels(&message), 1);
-        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(
+            injected_ids(&message),
+            [hit.memory.id.to_string(), other.memory.id.to_string()]
+        );
+        let mut corrected = hit.clone();
+        corrected.stale = true;
+        assert_eq!(
+            message,
+            format_user_prompt_submit(&[corrected, other]).unwrap()
+        );
         assert_eq!(
             reported(&seen).await[0].status,
             rb_types::AnchorStatus::Changed
@@ -5862,10 +5855,9 @@ mod tests {
 
     #[test]
     fn structural_noise_real_abstention_never_admits_a_goal_or_summary() {
-        let notice = format_user_prompt_abstain(rb_types::AbstainReason::NoCandidates).unwrap();
-        let notice = notice.replace(UNTRUSTED_DATA_FRAME, "");
-        let frame =
-            rb_tokens::context::render_preparation(None, false, &[], Some(&notice)).unwrap();
+        let (_, frame) =
+            rb_tokens::context::prepare_replay(vec![], Some(rb_types::AbstainReason::NoCandidates));
+        let frame = frame.unwrap();
         let digest = transcript::digest_from_lines([serde_json::json!({
             "message":{"role":"user","content":frame}
         })

@@ -9,7 +9,7 @@
 ## 2. Compare support decisions
 
 - [ ] 2.1 Add failing engine cases at limits one and five for a higher-scored incompatible row, shared generic terms, multi-fact answers and active disputes. Require backfill, both contested warnings, no stale predecessor, and no access credit on rejection.
-- [ ] 2.2 Implement development comparisons for the lexical, vector-only and combined policies in [design.md](design.md) before slot selection. Check trace deltas against unchanged candidate scores, no extra provider calls and identical eligibility; reject rules keyed to case names, IDs or expected answers.
+- [ ] 2.2 Run isolated qualifier, property and vector-only hypotheses plus their combination with verified arm identity. Contrast reverse lookup, comparisons, history, explanation and partial facets. Report uncertainty and positive losses under retain versus reject. Enforce design rejection criteria and trace cost limits, unchanged candidate scores and eligibility; forbid label-dependent rules.
 - [ ] 2.3 Test omission, zero, equality, overrides, no candidates, filter exclusion, useful degradation, empty degradation and RRF. Verify the selected policy retains existing reason precedence, scope, warnings and generation behavior using affected store/engine and daemon tests. Document the selection and refusal semantics when exposed.
 
 ## 3. Gate promotion independently

@@ -9,8 +9,8 @@
 ## 2. Retrieve and admit separately
 
 - [ ] 2.1 Add a consistent path read shared by store, daemon and evaluation backends. Verify both edges and nodes against concurrent changes with a controlled writer; no torn path, no false snapshot and a stable verified control. Fail closed on uncertain origin or failed mandatory filters.
-- [ ] 2.2 Test and enforce four selected bridges, eight ordered outgoing edge rows per bridge, at most 32 examined and one added result. Exercise one below, at and above bounds, full-window ambiguity, diamonds, cycles, reordered inserts and high fanout. Verify bounded reads before hydration, deterministic minimum distance and no search beyond hop two.
-- [ ] 2.3 Compare the depth-only arm against the supported-path arm. Record observed score and floor for 8 and require only the latter arm to admit this supported path without a global floor change. Reject an irrelevant chain, ambiguous continuations, a gated seed, and a bridge removed by qualification. Document the selected rule and its limits.
+- [ ] 2.2 Filter non-ranking edges before limiting four bridges to eight ordered ranking references each (32 total). Verify IDs, order, scores, attribution and truncation unchanged with arbitrary provenance inserts. Check query plans and measured storage work under high fanout separately. Exercise cap boundaries, full windows, diamonds, cycles, reordered inserts and minimum distance before hydration.
+- [ ] 2.3 First trace discovery without returning or crediting endpoints. Then require independent query qualification in a separate verified trial, at most one extra result. Contrast topology-matched relevant and irrelevant chains, withheld and ambiguous paths. Record true score and floor. Reject any unrelated admission, missing support, cost breach or lost warning.
 - [ ] 2.4 Verify no extra request for full slots, absent seed, archived-only searches or RRF; otherwise cap the addition at one backend request and zero extra embeddings. Test direct and first-hop precedence, annotation parity and one credit per served ID in daemon and engine callers.
 
 ## 3. Evaluate release eligibility

@@ -7,7 +7,7 @@ The recorded incident requires an authored seed → bridge → resolution path. 
 ## What Changes
 
 - Test a bounded second hop in Linear recall through explicitly authored references. Verify every intermediate memory, preserve direction and shortest distance, and exclude provenance-only and inferred similarity edges from this extension.
-- Evaluate path-specific admission separately from discovery, without raising unrelated candidates or changing the general score floor. Keep direct and existing one-hop evidence ahead of optional expansion.
+- Start with trace-only discovery. Filter non-ranking relationships before budgeting. Require independent query support, not uniqueness or spare capacity, before any later experimental admission. Keep direct and existing one-hop evidence ahead of optional expansion.
 - Require exact graph-only attribution, safe negative controls, deterministic budgets, and measured work before promotion.
 
 ## Capabilities

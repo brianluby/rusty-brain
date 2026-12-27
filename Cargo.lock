@@ -2700,6 +2700,7 @@ dependencies = [
  "rb-embed",
  "rb-search",
  "rb-types",
+ "serde",
  "tokio",
  "tracing",
 ]
@@ -2844,6 +2845,7 @@ version = "0.0.1"
 dependencies = [
  "chrono",
  "rb-types",
+ "serde",
 ]
 
 [[package]]

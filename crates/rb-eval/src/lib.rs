@@ -32,12 +32,14 @@ pub mod backend;
 pub mod coding_memory;
 pub mod controlled;
 pub mod corpus;
+pub mod evidence;
 pub mod external;
 pub mod metrics;
 pub mod replay;
 pub mod runner;
 pub mod semantic_gate;
 pub mod session_replay;
+pub mod strategy;
 
 pub use controlled::{
     budget_ranking, contradiction_pairs, detailed_rankings, evaluate_admission_arm,
