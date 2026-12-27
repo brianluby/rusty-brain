@@ -91,7 +91,49 @@ async fn an_empty_set_alone_cannot_certify_an_executed_refusal() {
 
 #[tokio::test]
 async fn nonbaseline_policy_never_runs_as_linear() {
-    for unsupported in [Strategy::Qualification, Strategy::Graph, Strategy::Combined] {
+    for unsupported in [Strategy::Graph, Strategy::Combined] {
         assert!(replay(unsupported).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn joint_support_corrects_each_target_without_losing_required_evidence() {
+    let baseline = replay(Strategy::InstrumentedLinear).await.unwrap();
+    let trial = replay(Strategy::Qualification(rb_engine::Qualification::Joint))
+        .await
+        .unwrap();
+    for (name, ordinal, expected) in [
+        ("unanswered-deployment-region", 0, None),
+        ("hard-negative-environment", 0, Some(1)),
+        ("hard-negative-unknown", 0, None),
+        ("session-topic-drift", 0, Some(23)),
+        ("session-topic-drift", 1, Some(24)),
+    ] {
+        let matches = |p: &&Phase| p.observed.case == name && p.observed.ordinal == ordinal;
+        let before = &baseline.phases.iter().find(matches).unwrap().observed;
+        let after = &trial.phases.iter().find(matches).unwrap().observed;
+        assert!(
+            !before.assertion.passed && before.abstained.is_none(),
+            "{name}/{ordinal}"
+        );
+        let ids: Vec<_> = expected
+            .into_iter()
+            .map(|n| format!("12180000-0000-4000-8000-{n:012}"))
+            .collect();
+        assert_eq!(after.assertion.returned_ids, ids, "{name}/{ordinal}");
+        assert_eq!(
+            after.abstained,
+            expected.is_none().then_some(AbstainReason::BelowThreshold)
+        );
+        assert_eq!(after.operations.credits, ids.len());
+    }
+    for (base, candidate) in baseline.phases.iter().zip(&trial.phases) {
+        if base.observed.assertion.passed || base.observed.case == "controlled-two-hop-incident" {
+            assert!(
+                base.observed == candidate.observed,
+                "{}",
+                base.observed.case
+            );
+        }
     }
 }

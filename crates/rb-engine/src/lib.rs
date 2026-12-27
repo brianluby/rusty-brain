@@ -12,6 +12,8 @@ mod engine;
 mod enrich;
 mod enricher;
 mod linker;
+#[cfg(feature = "eval-trace")]
+mod qualification;
 mod repo_state;
 #[cfg(test)]
 mod test_support;
@@ -25,6 +27,8 @@ pub use engine::RecallOutcome;
 pub use engine::{MemoryEngine, Provenance, RememberInput};
 pub use enricher::{Enricher, Enrichment};
 pub use linker::{Linker, SimilarityLinker};
+#[cfg(feature = "eval-trace")]
+pub use qualification::{Assessment, Qualification, Support};
 pub use repo_state::{FixedRepoState, RepoStateProvider};
 #[cfg(feature = "eval-trace")]
 pub use trace::{CandidateTrace, Disposition, RecallTrace};

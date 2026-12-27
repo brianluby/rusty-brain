@@ -237,6 +237,111 @@ fn mcp_remember_then_recall_round_trips() {
     drop(stdin);
 }
 
+#[path = "../../rb-daemon/tests/support/recall.rs"]
+pub mod recall_fixture;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_delivery_agrees_across_cli_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = recall_fixture::bind(&dir).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client =
+        rb_proto::Client::connect(&socket, rb_types::Namespace::Project("delivery".into()))
+            .await
+            .unwrap();
+    let dispute = recall_fixture::seed_dispute(&mut client).await;
+    drop(client);
+    let command = || {
+        let mut cmd = Command::new(cargo_bin("rusty-brain"));
+        cmd.env_clear()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("RUSTY_BRAIN_NAMESPACE", "delivery")
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_DB", dir.path().join("memory.db"));
+        cmd
+    };
+    let mut mcp = Reap(
+        command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = mcp.0.stdin.take().unwrap();
+    let rx = spawn_line_reader(mcp.0.stdout.take().unwrap());
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2024-11-05"}}),
+    );
+    assert!(read_until_id(&rx, 1, RESPONSE_TIMEOUT)["result"].is_object());
+    send(
+        &mut stdin,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
+    for (i, (query, reason, degraded)) in recall_fixture::CASES.into_iter().enumerate() {
+        let id = i as i64 + 2;
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"recall","arguments":{"query":query}}}),
+        );
+        let frame = read_until_id(&rx, id, RESPONSE_TIMEOUT);
+        let result = &frame["result"];
+        assert_eq!(result["isError"], false, "{frame}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        dispute.assert_text(text, reason, "dependency retired or disputed");
+        let data = &result["structuredContent"];
+        assert_eq!(data.get("warning").is_some(), degraded, "{frame}");
+        assert!(data["snapshot"]["generation"].is_u64(), "{frame}");
+        assert_eq!(data["abstained"], json!(reason));
+
+        let human = command().args(["recall", query]).output().unwrap();
+        assert!(human.status.success(), "{human:?}");
+        dispute.assert_text(
+            &String::from_utf8_lossy(&human.stdout),
+            reason,
+            "[dependency-review]",
+        );
+        let cli = command()
+            .args(["--json", "recall", query])
+            .output()
+            .unwrap();
+        assert!(cli.status.success(), "{cli:?}");
+        for output in [&human, &cli] {
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).contains("vector search unavailable"),
+                degraded && reason.is_none(),
+                "{output:?}"
+            );
+        }
+        if let Some(reason) = reason {
+            let body: Value = serde_json::from_slice(&cli.stdout).unwrap();
+            assert_eq!(body, json!({"abstained":reason,"results":[]}));
+            assert_eq!(data["results"], json!([]));
+        } else {
+            assert_eq!(text.contains("vector search unavailable"), degraded);
+            let cli_hits: Vec<rb_types::SearchResult> =
+                serde_json::from_slice(&cli.stdout).unwrap();
+            let mcp_hits: Vec<rb_types::SearchResult> =
+                serde::Deserialize::deserialize(&data["results"]).unwrap();
+            dispute.assert_hits(&cli_hits, degraded);
+            dispute.assert_hits(&mcp_hits, degraded);
+        }
+    }
+    drop(stdin);
+    drop(mcp);
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    dispute.assert_credits(&dir, 6).await;
+}
+
 // W0.1 (F01/F11/F48): the daemon closes idle connections; with the timeout
 // injected down to 1s, a call after a 2s gap proves the proxy reconnects
 // instead of failing every subsequent tool call.

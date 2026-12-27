@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod preparation;
+mod qualification;
 use preparation::Frame;
+pub(crate) use qualification::compare_pool;
+pub use qualification::qualification_report;
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +44,14 @@ pub(crate) struct Counted<P> {
     substitutions: fn(&P) -> usize,
 }
 impl<P> Counted<P> {
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn substitution_count(&self) -> usize {
+        (self.substitutions)(&self.inner)
+    }
+
     pub(crate) fn new(inner: P, substitutions: fn(&P) -> usize) -> Self {
         Self {
             inner,
@@ -181,6 +192,13 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(crate) fn configure<P: EmbeddingProvider>(&self, engine: Engine<P>) -> Engine<P> {
+        match self.strategy {
+            Some(Strategy::Qualification(arm)) => engine.with_qualification(arm),
+            _ => engine,
+        }
+    }
+
     pub(crate) fn scope<'a>(&self, ids: impl Iterator<Item = &'a MemoryId>) -> Vec<MemoryId> {
         if self.strategy.is_some() {
             ids.cloned().collect()
@@ -198,8 +216,8 @@ impl Run {
         Operations {
             backend,
             credits,
-            embeddings: provider.calls.load(Ordering::Relaxed),
-            substitutions: (provider.substitutions)(&provider.inner),
+            embeddings: provider.calls(),
+            substitutions: provider.substitution_count(),
         }
     }
 
@@ -213,7 +231,7 @@ impl Run {
         let start = self.start(engine);
         let filter = rb_types::RecallFilter::default();
         let (outcome, trace) = match self.strategy {
-            Some(Strategy::InstrumentedLinear) => {
+            Some(Strategy::InstrumentedLinear | Strategy::Qualification(_)) => {
                 let (outcome, trace) = engine
                     .recall_traced(req.query, req.limit, &filter, req.allowed)
                     .await?;
@@ -249,8 +267,9 @@ impl Run {
         let Some(strategy) = self.strategy else {
             return Ok(returned);
         };
-        let executed = Strategy::from_execution(
+        let executed = Strategy::from_dispatch(
             outcome.executed_fusion,
+            outcome.executed_qualification,
             trace.as_ref().is_some_and(|t| t.linear_executed),
         );
         strategy.verify(executed)?;
@@ -483,7 +502,7 @@ impl Run {
                         "wrong query verdict"
                     );
                     ensure!(
-                        (strategy == Strategy::InstrumentedLinear) == phase.trace.is_some(),
+                        (strategy != Strategy::Linear) == phase.trace.is_some(),
                         "missing or unexpected trace"
                     );
                     if let Some(trace) = &phase.trace {
@@ -507,9 +526,18 @@ impl Run {
                                 c.credited == (c.disposition == Disposition::Served),
                                 "invalid credit"
                             );
+                            ensure!(
+                                c.assessment.is_some()
+                                    == (c.rank.is_some()
+                                        && matches!(strategy, Strategy::Qualification(_)))
+                                    && c.assessment.is_some_and(|a| !a.accepted)
+                                        == (c.disposition == Disposition::Unsupported),
+                                "missing or inconsistent support assessment"
+                            );
                             if matches!(
                                 c.disposition,
-                                Disposition::BelowFloor
+                                Disposition::Unsupported
+                                    | Disposition::BelowFloor
                                     | Disposition::Served
                                     | Disposition::Withheld
                                     | Disposition::SlotExhausted
@@ -551,15 +579,26 @@ impl Run {
 }
 
 async fn replay(strategy: Strategy) -> Result<Run> {
+    Ok(replay_with_verdicts(strategy).await?.0)
+}
+
+async fn replay_with_verdicts(strategy: Strategy) -> Result<(Run, usize, usize)> {
     check_inputs(CODING, PRECISION, VECTORS)?;
     let mut run = Run {
         strategy: Some(strategy),
         phases: Vec::new(),
     };
-    crate::coding_memory::replay_into(VECTORS, &mut run).await?;
-    crate::assertion_precision::replay_into(&mut run).await?;
+    let recorded = crate::coding_memory::replay_into(VECTORS, &mut run).await?;
+    let deterministic = crate::assertion_precision::replay_into(&mut run).await?;
     run.validate()?;
-    Ok(run)
+    let supported = recorded
+        .cases
+        .iter()
+        .filter(|case| {
+            !matches!(case.category.as_str(), "abstention" | "unsupported_two_hop") && case.passed
+        })
+        .count();
+    Ok((run, supported, deterministic.passed_required_cases))
 }
 
 /// The side report is emitted only after every phase agrees with a fresh baseline.

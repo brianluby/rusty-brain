@@ -1,10 +1,17 @@
-//! The only supported input is the frozen pair of development suites.
+//! Offline evidence commands accept no external inputs.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::process::Command;
 
 #[test]
 fn unapproved_sources_fail_before_output_without_echoing_arguments() {
     for source in ["holdout", "private/store.db", "unknown-recording.json"] {
+        let rejected = Command::new(env!("CARGO_BIN_EXE_query-qualification"))
+            .args(["--source", source])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains(source));
         let out = Command::new(env!("CARGO_BIN_EXE_retrieval-evidence"))
             .args(["--source", source])
             .output()

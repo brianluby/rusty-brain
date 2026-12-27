@@ -167,6 +167,7 @@ pub(crate) async fn replay_into(run: &mut Run) -> anyhow::Result<PrecisionReport
             Namespace::parse_db_string(&case.namespace)?,
         )
         .with_fixed_now(fixture.clock);
+        let engine = run.configure(engine);
         let allowed = run.scope(
             case.memories
                 .iter()

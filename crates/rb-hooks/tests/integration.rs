@@ -1488,6 +1488,44 @@ async fn abstain_withholds_the_hit_but_keeps_the_session_correction() {
     task.await.unwrap().unwrap();
 }
 
+#[path = "../../rb-daemon/tests/support/recall.rs"]
+pub mod recall_fixture;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_delivery_injects_only_served_ids_and_their_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = recall_fixture::bind(&dir).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client =
+        rb_proto::Client::connect(&socket, rb_types::Namespace::Project("context96".into()))
+            .await
+            .unwrap();
+    let dispute = recall_fixture::seed_dispute(&mut client).await;
+    drop(client);
+    for (query, reason, _) in recall_fixture::CASES {
+        let input = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit", "cwd": dir.path(),
+            "session_id": "delivery", "prompt": query,
+        });
+        let context = run_hook(&socket, dir.path(), input.to_string())
+            .await
+            .unwrap();
+        assert!(rb_tokens::count_tokens(&context) <= rb_tokens::INJECTION_BUDGET);
+        dispute.assert_text(&context, reason, "[dependency-review]");
+        let lines = context
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .count();
+        assert_eq!(lines, if reason.is_some() { 0 } else { 2 }, "{context}");
+    }
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    dispute.assert_credits(&dir, 2).await;
+}
+
 /// Exercise actual hook processes against a disposable store, not canned context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stable_handles_recover_late_detail_and_refresh_independent_native_sessions() {

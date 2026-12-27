@@ -1938,8 +1938,15 @@ mod tests {
 
     #[test]
     fn abstained_recall_warns_only_on_backend_failure() {
-        use rb_types::AbstainReason::{BelowThreshold, DegradedBackend};
-        for (reason, degraded) in [(BelowThreshold, false), (DegradedBackend, true)] {
+        use rb_types::AbstainReason::{
+            BelowThreshold, DegradedBackend, FilterExcluded, NoCandidates,
+        };
+        for (reason, degraded) in [
+            (NoCandidates, false),
+            (FilterExcluded, false),
+            (BelowThreshold, false),
+            (DegradedBackend, true),
+        ] {
             let recall = response_to_content(
                 rb_proto::Response::Recalled {
                     results: Vec::new(),

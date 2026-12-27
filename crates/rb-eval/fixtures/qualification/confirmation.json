@@ -1,0 +1,95 @@
+[
+  {
+    "family":"property", "subject":"tundra",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000001", "content":"Tundra relay retry budget is five attempts."},
+      {"id":"22010000-0000-4000-8000-000000000002", "content":"Tundra relay protocol is MQTT."}
+    ],
+    "queries":[
+      {"facet":"missing", "query":"What is the Tundra relay hostname?", "expected_ids":[]},
+      {"facet":"protocol", "query":"Which protocol does Tundra relay use?", "expected_ids":["22010000-0000-4000-8000-000000000002"]},
+      {"facet":"partial", "query":"Give the retry budget and protocol for Tundra relay", "expected_ids":["22010000-0000-4000-8000-000000000001","22010000-0000-4000-8000-000000000002"]}
+    ]
+  },
+  {
+    "family":"property", "subject":"tundra-host",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000001", "content":"Tundra relay retry budget is five attempts."},
+      {"id":"22010000-0000-4000-8000-000000000002", "content":"Tundra relay protocol is MQTT."},
+      {"id":"22010000-0000-4000-8000-000000000003", "content":"Tundra relay hostname is frost.local."}
+    ],
+    "queries":[
+      {"facet":"added", "query":"What is the Tundra relay hostname?", "expected_ids":["22010000-0000-4000-8000-000000000003"]},
+      {"facet":"unrelated", "query":"What is the Tundra relay warranty?", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"qualifier", "subject":"harbor",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000004", "content":"Harbor east proxy listens on port 9234."},
+      {"id":"22010000-0000-4000-8000-000000000005", "content":"Harbor west proxy listens on port 9233."}
+    ],
+    "queries":[
+      {"facet":"east", "query":"Which port serves the east Harbor proxy?", "expected_ids":["22010000-0000-4000-8000-000000000004"]},
+      {"facet":"reversed", "query":"Which port serves the west Harbor proxy?", "expected_ids":["22010000-0000-4000-8000-000000000005"]},
+      {"facet":"conflict", "query":"Which port serves the north Harbor proxy?", "expected_ids":[]},
+      {"facet":"comparison", "query":"List Harbor proxy ports for both west and east", "expected_ids":["22010000-0000-4000-8000-000000000004","22010000-0000-4000-8000-000000000005"]},
+      {"facet":"reverse-lookup", "query":"Which Harbor proxy listens on port 9234?", "expected_ids":["22010000-0000-4000-8000-000000000004"]}
+    ]
+  },
+  {
+    "family":"qualifier", "subject":"dune",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000006", "content":"Dune report cadence was weekly in 2018."},
+      {"id":"22010000-0000-4000-8000-000000000007", "content":"Dune switched to daily report cadence in 2019 to satisfy auditors."}
+    ],
+    "queries":[
+      {"facet":"history", "query":"Which report cadence did Dune use in 2018?", "expected_ids":["22010000-0000-4000-8000-000000000006"]},
+      {"facet":"wrong-year", "query":"Which report cadence did Dune use in 2017?", "expected_ids":[]},
+      {"facet":"explanation", "query":"Why did Dune switch to daily reports?", "expected_ids":["22010000-0000-4000-8000-000000000007"]}
+    ]
+  },
+  {
+    "family":"topics", "subject":"otter",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000008", "content":"Otter incident handbook requires paging on-call."},
+      {"id":"22010000-0000-4000-8000-000000000009", "content":"Otter release handbook requires a signed manifest."},
+      {"id":"22010000-0000-4000-8000-000000000010", "content":"Otter incident dashboard inspected.","session_id":"otter-debug"},
+      {"id":"22010000-0000-4000-8000-000000000011", "content":"Reviewed Otter release notes after incident triage.","session_id":"otter-debug"}
+    ],
+    "queries":[
+      {"facet":"first", "query":"Otter incident handbook", "expected_ids":["22010000-0000-4000-8000-000000000008"]},
+      {"facet":"second", "query":"Otter release handbook", "expected_ids":["22010000-0000-4000-8000-000000000009"]},
+      {"facet":"unrelated", "query":"Otter onboarding handbook", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"session", "subject":"birch",
+    "memories":[{"id":"22010000-0000-4000-8000-000000000012", "content":"Birch telemetry collector address is birch.internal.","session_id":"birch-debug"}],
+    "queries":[
+      {"facet":"session-only", "query":"Birch telemetry collector address", "expected_ids":["22010000-0000-4000-8000-000000000012"]},
+      {"facet":"missing", "query":"Birch telemetry collector quota", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"collision", "subject":"marina",
+    "memories":[
+      {"id":"22010000-0000-4000-8000-000000000013", "content":"Marina sails dry on deck."},
+      {"id":"22010000-0000-4000-8000-000000000014", "content":"Ferry boarding begins at noon."},
+      {"id":"22010000-0000-4000-8000-000000000015", "content":"Navigation maps hang near reception."}
+    ],
+    "queries":[
+      {"facet":"literal", "query":"Marina sails deck", "expected_ids":["22010000-0000-4000-8000-000000000013"]},
+      {"facet":"unrelated", "query":"contractor tax withholding schedule", "expected_ids":[]},
+      {"facet":"unrelated-date", "query":"scholarship application expiry", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"vector", "subject":"sky_timezone_chart",
+    "memories":[{"id":"22010000-0000-4000-8000-000000000016", "content":"The usage chart x-axis was off by one day for users east of UTC+12 because day bucketing happened in client local time while the API bucketed in UTC. All time bucketing now happens server-side in UTC and the client only formats for display.", "document_sha256":"78671f0a3622f437ae34864f086198739d8eed4181bc8895d509e798dadc551f"}],
+    "queries":[
+      {"facet":"related-golden-grade-1", "query":"how do we avoid hydration mismatches with locale dates?", "query_sha256":"832a42e1a50b78f58d28e310e945c75499409bf842b71fcdf2d71157ab5a17a1", "expected_ids":["22010000-0000-4000-8000-000000000016"]},
+      {"facet":"adjacent", "query":"what accessibility standard do new components have to meet?", "query_sha256":"b24b4a2557f55ac55e60a9d5a50e8e13e4190346e04e7ffcb86b73b7236efc8f", "expected_ids":[]}
+    ]
+  }
+]

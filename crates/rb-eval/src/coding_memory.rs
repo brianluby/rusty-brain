@@ -355,6 +355,7 @@ async fn run_cases<P: EmbeddingProvider>(
             ns.clone(),
         )
         .with_fixed_now(fixture.clock);
+        let engine = run.configure(engine);
         for belief in &case.memories {
             let (mut note, vector) = engine.compose_note(input(belief)).await?;
             anyhow::ensure!(vector.is_some(), "provider omitted coding document vector");

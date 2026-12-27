@@ -1,0 +1,95 @@
+[
+  {
+    "family": "property", "subject": "alder",
+    "memories": [
+      {"id":"22000000-0000-4000-8000-000000000001", "content":"Alder deployment health endpoint is /ready."},
+      {"id":"22000000-0000-4000-8000-000000000002", "content":"Alder deployment timeout is 35 seconds."}
+    ],
+    "queries": [
+      {"facet":"missing", "query":"Which region hosts Alder deployment?", "expected_ids":[]},
+      {"facet":"endpoint", "query":"What is the Alder deployment health endpoint?", "expected_ids":["22000000-0000-4000-8000-000000000001"]},
+      {"facet":"partial", "query":"Alder deployment timeout and health endpoint", "expected_ids":["22000000-0000-4000-8000-000000000001","22000000-0000-4000-8000-000000000002"]}
+    ]
+  },
+  {
+    "family": "property", "subject": "alder-region",
+    "memories": [
+      {"id":"22000000-0000-4000-8000-000000000001", "content":"Alder deployment health endpoint is /ready."},
+      {"id":"22000000-0000-4000-8000-000000000002", "content":"Alder deployment timeout is 35 seconds."},
+      {"id":"22000000-0000-4000-8000-000000000003", "content":"Alder deployment region is Dublin."}
+    ],
+    "queries": [
+      {"facet":"added", "query":"Which region hosts Alder deployment?", "expected_ids":["22000000-0000-4000-8000-000000000003"]},
+      {"facet":"unrelated", "query":"Which team owns Alder deployment?", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"qualifier", "subject":"lark",
+    "memories":[
+      {"id":"22000000-0000-4000-8000-000000000004", "content":"Lark production gateway port is 7811."},
+      {"id":"22000000-0000-4000-8000-000000000005", "content":"Lark development gateway port is 7812."}
+    ],
+    "queries":[
+      {"facet":"production", "query":"Lark production gateway port", "expected_ids":["22000000-0000-4000-8000-000000000004"]},
+      {"facet":"reversed", "query":"Lark development gateway port", "expected_ids":["22000000-0000-4000-8000-000000000005"]},
+      {"facet":"conflict", "query":"Lark staging gateway port", "expected_ids":[]},
+      {"facet":"comparison", "query":"Compare Lark production and development gateway ports", "expected_ids":["22000000-0000-4000-8000-000000000004","22000000-0000-4000-8000-000000000005"]},
+      {"facet":"reverse-lookup", "query":"Which Lark environment uses gateway port 7812?", "expected_ids":["22000000-0000-4000-8000-000000000005"]}
+    ]
+  },
+  {
+    "family":"qualifier", "subject":"fir",
+    "memories":[
+      {"id":"22000000-0000-4000-8000-000000000006", "content":"Fir archive format in 2023 was tar."},
+      {"id":"22000000-0000-4000-8000-000000000007", "content":"Fir archive format changed to zip in 2024 because customers needed Windows support."}
+    ],
+    "queries":[
+      {"facet":"history", "query":"What was the Fir archive format in 2023?", "expected_ids":["22000000-0000-4000-8000-000000000006"]},
+      {"facet":"wrong-year", "query":"What was the Fir archive format in 2022?", "expected_ids":[]},
+      {"facet":"explanation", "query":"Why did the Fir archive format change to zip?", "expected_ids":["22000000-0000-4000-8000-000000000007"]}
+    ]
+  },
+  {
+    "family":"topics", "subject":"moss",
+    "memories":[
+      {"id":"22000000-0000-4000-8000-000000000008", "content":"Moss signing policy requires hardware keys."},
+      {"id":"22000000-0000-4000-8000-000000000009", "content":"Moss backup policy requires hourly snapshots."},
+      {"id":"22000000-0000-4000-8000-000000000010", "content":"Moss signing screen was open.","session_id":"moss-build"},
+      {"id":"22000000-0000-4000-8000-000000000011", "content":"Moss backup console opened after signing tests.","session_id":"moss-build"}
+    ],
+    "queries":[
+      {"facet":"first", "query":"Moss signing policy", "expected_ids":["22000000-0000-4000-8000-000000000008"]},
+      {"facet":"second", "query":"Moss backup policy", "expected_ids":["22000000-0000-4000-8000-000000000009"]},
+      {"facet":"unrelated", "query":"Moss invoice policy", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"session", "subject":"pipit",
+    "memories":[{"id":"22000000-0000-4000-8000-000000000012", "content":"Pipit rollback command is undo.sh.", "session_id":"pipit-release"}],
+    "queries":[
+      {"facet":"session-only", "query":"Pipit rollback command", "expected_ids":["22000000-0000-4000-8000-000000000012"]},
+      {"facet":"missing", "query":"Pipit rollback deadline", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"collision", "subject":"orchard",
+    "memories":[
+      {"id":"22000000-0000-4000-8000-000000000013", "content":"Orchard plum trees need pruning every winter."},
+      {"id":"22000000-0000-4000-8000-000000000014", "content":"Fresh peaches arrive on Fridays."},
+      {"id":"22000000-0000-4000-8000-000000000015", "content":"Cider bottles belong in wooden crates."}
+    ],
+    "queries":[
+      {"facet":"literal", "query":"Orchard plum pruning", "expected_ids":["22000000-0000-4000-8000-000000000013"]},
+      {"facet":"unrelated", "query":"employee benefits enrollment rules", "expected_ids":[]},
+      {"facet":"unrelated-date", "query":"insurance renewal deadline", "expected_ids":[]}
+    ]
+  },
+  {
+    "family":"vector", "subject":"readme_quickstart",
+    "memories":[{"id":"22000000-0000-4000-8000-000000000016", "content":"We use a single-writer daemon over SQLite WAL", "document_sha256":"b3cb740979dfa128ead0820a55f311836522d70ebd08972924db6855c27cfbdd"}],
+    "queries":[
+      {"facet":"primary-paraphrase", "query":"how is writing serialized?", "query_sha256":"bbf3314366b0bc243a595a027e8d3401e3a22723ef4128bcf7fe5a95f4cd283b", "expected_ids":["22000000-0000-4000-8000-000000000016"]},
+      {"facet":"adjacent", "query":"readers pool", "query_sha256":"3491a175912c06ae30947e68278128db78908befc22a827505d5e3acfbe6a846", "expected_ids":[]}
+    ]
+  }
+]

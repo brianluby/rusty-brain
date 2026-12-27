@@ -140,7 +140,7 @@ pub struct Signals {
 
 /// Actual weighted terms. Absent channels are distinct from zero-weight hits.
 #[cfg(feature = "eval-trace")]
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct LinearScore {
     /// Zero-based rank after eligibility, as supplied to the scorer.
     pub keyword_rank: Option<usize>,
