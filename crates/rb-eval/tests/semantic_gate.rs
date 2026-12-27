@@ -1,16 +1,30 @@
 //! W4.1 production-embedding gate and scheduled fusion diagnostics.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use rb_eval::runner::run_corpus_with_receipt;
+use rb_eval::strategy::Strategy;
 use rb_eval::{
-    build_engine_with_at, check_semantic_floors, load_semantic_gate, run_corpus_with, Corpus,
-    DetailedRun, FusionMode, QualityFloors,
+    build_engine_with_at, check_semantic_floors, load_semantic_gate, EvalReport, FusionMode,
+    QualityFloors,
 };
 use serde_json::json;
 
 struct GateRun {
-    run: DetailedRun,
+    report: EvalReport,
+    executed_fusion: FusionMode,
+    queries: usize,
+    returned_rows: usize,
+    content_bytes: usize,
     query_fallbacks: usize,
     fixture_bytes: usize,
+}
+
+fn semantic_mode(requested: Strategy) -> anyhow::Result<FusionMode> {
+    anyhow::ensure!(
+        requested == Strategy::Linear,
+        "strategy unavailable for aggregate semantic replay: {requested:?}"
+    );
+    Ok(FusionMode::Linear)
 }
 
 async fn run_locked(
@@ -18,7 +32,9 @@ async fn run_locked(
     now: chrono::DateTime<chrono::Utc>,
     holdout: bool,
 ) -> (GateRun, QualityFloors) {
-    let inputs = load_semantic_gate().expect("all frozen semantic-gate inputs validate");
+    let inputs = load_semantic_gate()
+        .map_err(|_| "invalid frozen inputs")
+        .expect("all frozen semantic-gate inputs validate");
     let mut corpus = inputs.corpus;
     if holdout {
         corpus.golden_queries = inputs.holdout_queries;
@@ -28,15 +44,33 @@ async fn run_locked(
     let engine = build_engine_with_at(inputs.replay, now)
         .expect("semantic-gate engine builds")
         .with_fusion_mode(mode);
-    let run = run_corpus_with(&engine, &corpus)
+    // Replay errors may contain a query preview. Only aggregates leave this scope.
+    let (run, receipt) = run_corpus_with_receipt(&engine, &corpus)
         .await
+        .map_err(|_| "frozen replay failed")
         .expect("strict replay covers every frozen document and query input");
     let query_fallbacks = engine.embedder().query_fallbacks();
-    assert_eq!(run.per_query.len(), corpus.golden_queries.len());
+    let queries = run.per_query.len();
+    assert_eq!(queries, corpus.golden_queries.len());
     assert_eq!(run.report.degraded_queries, 0, "degraded frozen replay");
+    assert_eq!(query_fallbacks, 0, "substituted frozen replay");
+    let executed_fusion = receipt.expect("missing or incomplete fusion execution");
+    assert_eq!(executed_fusion, mode, "unexpected fusion dispatch");
+    let returned_rows = run.per_query.iter().map(|d| d.channels.returned).sum();
+    let content_bytes = run
+        .per_query
+        .iter()
+        .flat_map(|detail| &detail.ranked_keys)
+        .filter_map(|key| corpus.memories.iter().find(|memory| &memory.key == key))
+        .map(|memory| memory.content.len())
+        .sum();
     (
         GateRun {
-            run,
+            report: run.report,
+            executed_fusion,
+            queries,
+            returned_rows,
+            content_bytes,
             query_fallbacks,
             fixture_bytes,
         },
@@ -44,33 +78,57 @@ async fn run_locked(
     )
 }
 
-fn diagnostics(label: &str, run: &GateRun, corpus: &Corpus) -> serde_json::Value {
-    let returned_rows: usize = run
-        .run
-        .per_query
-        .iter()
-        .map(|detail| detail.channels.returned)
-        .sum();
-    let content_bytes: usize = run
-        .run
-        .per_query
-        .iter()
-        .flat_map(|detail| &detail.ranked_keys)
-        .filter_map(|key| corpus.memories.iter().find(|memory| &memory.key == key))
-        .map(|memory| memory.content.len())
-        .sum();
+fn diagnostics(label: &str, run: &GateRun, requested: Strategy) -> serde_json::Value {
+    let executed = Strategy::from_execution(run.executed_fusion, false);
+    requested.verify(executed).expect("verified semantic arm");
     json!({
         "label": label,
-        "report": run.run.report,
-        "queries": run.run.per_query.len(),
-        "returned_rows": returned_rows,
-        "returned_content_bytes": content_bytes,
-        "approx_returned_content_tokens": content_bytes.div_ceil(4),
+        "requested_strategy": requested,
+        "executed_strategy": executed,
+        "report": run.report,
+        "queries": run.queries,
+        "returned_rows": run.returned_rows,
+        "returned_content_bytes": run.content_bytes,
+        "approx_returned_content_tokens": run.content_bytes.div_ceil(4),
         "fixture_bytes": run.fixture_bytes,
         "query_fallbacks": run.query_fallbacks,
         "offline_provider_requests": 0,
         "provider_cost_usd": 0.0,
     })
+}
+
+#[test]
+fn semantic_gate_rejects_observation_and_unavailable_arms_before_replay() {
+    for requested in [
+        Strategy::InstrumentedLinear,
+        Strategy::Qualification,
+        Strategy::Graph,
+        Strategy::Combined,
+    ] {
+        assert!(semantic_mode(requested).is_err());
+    }
+}
+
+#[tokio::test]
+async fn receipt_requires_completed_queries_and_distinguishes_rrf() {
+    let mut corpus = rb_eval::load_committed_corpus().unwrap();
+    corpus.memories.truncate(1);
+    corpus.golden_queries.truncate(1);
+    corpus.dedup_clusters.clear();
+    let engine = || {
+        rb_eval::build_engine_with(rb_embed::DeterministicProvider::new(32))
+            .unwrap()
+            .with_fusion_mode(FusionMode::Rrf)
+    };
+    let (_, receipt) = run_corpus_with_receipt(&engine(), &corpus).await.unwrap();
+    assert_eq!(receipt, Some(FusionMode::Rrf));
+    assert!(Strategy::Linear
+        .verify(receipt.and_then(|mode| Strategy::from_execution(mode, false)))
+        .is_err());
+
+    corpus.golden_queries.clear();
+    let (_, receipt) = run_corpus_with_receipt(&engine(), &corpus).await.unwrap();
+    assert_eq!(receipt, None);
 }
 
 /// A missing query vector can still produce lexical hits without a substitution.
@@ -87,7 +145,8 @@ async fn missing_development_query_counts_degradation_without_fallback() {
     query.grades.clear();
     let engine =
         rb_eval::build_engine_with(rb_eval::ReplayProvider::committed_strict().unwrap()).unwrap();
-    let run = run_corpus_with(&engine, &corpus).await.unwrap();
+    let (run, receipt) = run_corpus_with_receipt(&engine, &corpus).await.unwrap();
+    assert_eq!(receipt, None);
     assert_eq!(run.per_query[0].channels.fts, 1);
     assert_eq!(engine.embedder().query_fallbacks(), 0);
     assert_eq!(json!(run.report)["degraded_queries"], 1);
@@ -98,27 +157,23 @@ async fn production_embedding_linear_gate_passes_goldens_and_untouched_holdout()
     let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
         .unwrap()
         .to_utc();
-    let frozen = load_semantic_gate().expect("gate inputs validate");
-    let golden_corpus = frozen.corpus.clone();
-    let mut holdout_corpus = frozen.corpus;
-    holdout_corpus.golden_queries = frozen.holdout_queries;
+    let requested = Strategy::Linear;
+    let mode = semantic_mode(requested).expect("supported semantic strategy");
+    let (golden, floors) = run_locked(mode, now, false).await;
+    let (holdout, _) = run_locked(mode, now, true).await;
 
-    let (golden, floors) = run_locked(FusionMode::Linear, now, false).await;
-    let (holdout, _) = run_locked(FusionMode::Linear, now, true).await;
-
-    check_semantic_floors("golden", &golden.run.report, floors)
+    check_semantic_floors("golden", &golden.report, floors)
         .expect("golden aggregate meets every preregistered floor");
-    check_semantic_floors("holdout", &holdout.run.report, floors)
+    check_semantic_floors("holdout", &holdout.report, floors)
         .expect("untouched holdout aggregate meets every preregistered floor");
-    assert_eq!(golden.query_fallbacks + holdout.query_fallbacks, 0);
 
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "gate": "W4.1-production-embedding",
-            "fusion_mode": "Linear",
-            "golden": diagnostics("golden", &golden, &golden_corpus),
-            "holdout": diagnostics("holdout-aggregate-only", &holdout, &holdout_corpus),
+            "fusion_mode": format!("{mode:?}"),
+            "golden": diagnostics("golden", &golden, requested),
+            "holdout": diagnostics("holdout-aggregate-only", &holdout, requested),
             "decision": "keep_linear",
         }))
         .unwrap()
@@ -129,7 +184,10 @@ async fn production_embedding_linear_gate_passes_goldens_and_untouched_holdout()
 #[ignore = "scheduled/manual aggregate-only diagnostic: runs Linear and RRF at five \
             preregistered chronological instants; it does not change the default"]
 async fn five_seed_linear_rrf_diagnostic() {
-    let manifest = load_semantic_gate().expect("gate inputs validate").manifest;
+    let manifest = load_semantic_gate()
+        .map_err(|_| "invalid frozen inputs")
+        .expect("gate inputs validate")
+        .manifest;
     let mut rows = Vec::new();
 
     for seed in &manifest.chronological_seeds {
@@ -137,12 +195,13 @@ async fn five_seed_linear_rrf_diagnostic() {
         for mode in [FusionMode::Linear, FusionMode::Rrf] {
             let (golden, _) = run_locked(mode, now, false).await;
             let (holdout, _) = run_locked(mode, now, true).await;
-            assert_eq!(golden.query_fallbacks + holdout.query_fallbacks, 0);
             rows.push(json!({
                 "seed": seed,
                 "mode": format!("{mode:?}"),
-                "golden": golden.run.report,
-                "holdout": holdout.run.report,
+                "golden_executed_fusion": format!("{:?}", golden.executed_fusion),
+                "holdout_executed_fusion": format!("{:?}", holdout.executed_fusion),
+                "golden": golden.report,
+                "holdout": holdout.report,
             }));
         }
     }

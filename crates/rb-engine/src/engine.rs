@@ -2,6 +2,8 @@ use crate::backend::MemoryBackend;
 use crate::enrich::{default_summary, derive_keywords};
 use crate::enricher::Enricher;
 use crate::linker::{Linker, SimilarityLinker};
+#[cfg(feature = "eval-trace")]
+use crate::trace::{Disposition, RecallTrace, Recorder};
 use rb_embed::{EmbedKind, EmbeddingProvider};
 use rb_search::{FusionMode, RrfConfig, Weights};
 use rb_types::{MemoryId, MemoryNote, MemoryType, Namespace};
@@ -63,6 +65,9 @@ pub struct RememberInput {
 /// evidence that persisted inputs stayed stable throughout this read.
 #[derive(Debug, Clone)]
 pub struct RecallOutcome {
+    /// Execution receipt from rank dispatch, even without a candidate trace.
+    #[cfg(feature = "eval-trace")]
+    pub executed_fusion: FusionMode,
     pub results: Vec<rb_types::SearchResult>,
     pub degraded: bool,
     /// `Some(reason)` when recall ABSTAINED (Vikunja #62): no results are
@@ -700,6 +705,40 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         limit: usize,
         filter: &rb_types::RecallFilter,
     ) -> rb_types::Result<RecallOutcome> {
+        self.recall_inner(
+            query,
+            limit,
+            filter,
+            #[cfg(feature = "eval-trace")]
+            None,
+        )
+        .await
+    }
+
+    /// Development fixtures only. The caller verifies the input source and
+    /// supplies its scoped fixture IDs; other candidates are counted only.
+    #[cfg(feature = "eval-trace")]
+    pub async fn recall_traced(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &rb_types::RecallFilter,
+        allowed: &[MemoryId],
+    ) -> rb_types::Result<(RecallOutcome, RecallTrace)> {
+        let mut trace = Recorder::new(allowed, limit);
+        let outcome = self
+            .recall_inner(query, limit, filter, Some(&mut trace))
+            .await?;
+        Ok((outcome, trace.report))
+    }
+
+    async fn recall_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &rb_types::RecallFilter,
+        #[cfg(feature = "eval-trace")] mut trace: Option<&mut Recorder<'_>>,
+    ) -> rb_types::Result<RecallOutcome> {
         use std::collections::HashMap;
 
         Self::ensure_filter_supported(filter)?;
@@ -831,7 +870,16 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // `(id, hops)` pairs with REAL minimum hop distances (W1.5); hops feed
         // the graph ranking signal through `build_signals`.
         let graph = match graph_seed {
-            Some(top) => self.backend.graph(self.namespace.clone(), top, 1).await?,
+            Some(top) => {
+                let depth = 1;
+                #[cfg(feature = "eval-trace")]
+                if let Some(t) = &mut trace {
+                    t.graph_request(&top, depth);
+                }
+                self.backend
+                    .graph(self.namespace.clone(), top, depth)
+                    .await?
+            }
             None => Vec::new(),
         };
 
@@ -846,6 +894,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             if seen.insert(id.clone()) {
                 order.push(id.clone());
             }
+        }
+
+        #[cfg(feature = "eval-trace")]
+        if let Some(t) = &mut trace {
+            t.report.candidate_limit = candidate_limit;
+            t.report.filter_excluded_direct = filter_excluded_direct;
+            t.discover(&order, &keyword, &vector, &graph);
         }
 
         // ONE batch fetch (fixes the N+1). get_many is ns-scoped and order-preserving.
@@ -869,11 +924,22 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             // Recall feeds every injection channel, so a poisoned row must
             // never ride into a prompt; visibility stays on list/get.
             let filter_dropped = !filter.matches(&note);
-            if !self.in_namespace(&note)
-                || filter_dropped
-                || note.is_quarantined()
-                || note.below_recall_confidence_floor()
+            let out_of_scope = !self.in_namespace(&note);
+            let quarantined = !out_of_scope && !filter_dropped && note.is_quarantined();
+            if out_of_scope || filter_dropped || quarantined || note.below_recall_confidence_floor()
             {
+                #[cfg(feature = "eval-trace")]
+                if let Some(c) = trace.as_mut().and_then(|t| t.candidate(&note.id)) {
+                    c.disposition = if out_of_scope {
+                        Disposition::OutOfScope
+                    } else if filter_dropped {
+                        Disposition::Filtered
+                    } else if quarantined {
+                        Disposition::Quarantined
+                    } else {
+                        Disposition::LowConfidence
+                    };
+                }
                 filter_dropped_any |= filter_dropped;
                 continue;
             }
@@ -901,7 +967,16 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 .active_contradicts(self.namespace.clone(), ids)
                 .await?;
             let before = notes.len();
-            notes.retain(|id, _| contested.contains(id) == want_contested);
+            notes.retain(|id, _| {
+                let keep = contested.contains(id) == want_contested;
+                #[cfg(feature = "eval-trace")]
+                if !keep {
+                    if let Some(c) = trace.as_mut().and_then(|t| t.candidate(id)) {
+                        c.disposition = Disposition::ContestedFilter;
+                    }
+                }
+                keep
+            });
             // The contested tri-state IS a filter decision: drops here count
             // toward `FilterExcluded` too (PR #89 review).
             filter_dropped_any |= notes.len() < before;
@@ -947,13 +1022,50 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // Retrieval limits apply per channel, not to their merged candidate set.
         // Keep every candidate until the source prior has adjusted its score.
         let merged_limit = signals.len();
-        let mut ranked = match self.fusion_mode {
-            FusionMode::Linear => rb_search::rank(signals, self.weights, now, merged_limit),
-            FusionMode::Rrf => rb_search::rank_rrf(signals, self.rrf_config, now, merged_limit),
+        let (mut ranked, executed_fusion) = match self.fusion_mode {
+            FusionMode::Linear => {
+                #[cfg(feature = "eval-trace")]
+                let ranked = if let Some(t) = &mut trace {
+                    rb_search::rank_observed(
+                        signals,
+                        self.weights,
+                        now,
+                        merged_limit,
+                        |id, score| {
+                            if let Some(c) = t.candidate(id) {
+                                c.score = Some(score);
+                            }
+                        },
+                    )
+                } else {
+                    rb_search::rank(signals, self.weights, now, merged_limit)
+                };
+                #[cfg(not(feature = "eval-trace"))]
+                let ranked = rb_search::rank(signals, self.weights, now, merged_limit);
+                (ranked, FusionMode::Linear)
+            }
+            FusionMode::Rrf => (
+                rb_search::rank_rrf(signals, self.rrf_config, now, merged_limit),
+                FusionMode::Rrf,
+            ),
         };
+        #[cfg(feature = "eval-trace")]
+        if let Some(t) = &mut trace {
+            t.report.linear_executed = executed_fusion == FusionMode::Linear;
+            for (rank, (id, _)) in ranked.iter().enumerate() {
+                if let Some(c) = t.candidate(id) {
+                    c.raw_rank = Some(rank);
+                    c.session_multiplier = Some(1.0);
+                }
+            }
+        }
         for (id, score) in &mut ranked {
             if notes.get(id).is_some_and(|note| note.session_id.is_some()) {
                 *score *= SESSION_PROVENANCE_SCORE_MULTIPLIER;
+                #[cfg(feature = "eval-trace")]
+                if let Some(c) = trace.as_mut().and_then(|t| t.candidate(id)) {
+                    c.session_multiplier = Some(SESSION_PROVENANCE_SCORE_MULTIPLIER);
+                }
             }
         }
         // Trust-class ladder (Vikunja #63): the class is a multiplicative
@@ -964,17 +1076,26 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         // precedent; see `TrustClass::score_multiplier`).
         for (id, score) in &mut ranked {
             if let Some(note) = notes.get(id) {
-                *score *= note.trust_class.score_multiplier();
+                let trust = note.trust_class.score_multiplier();
+                *score *= trust;
+                #[cfg(feature = "eval-trace")]
+                if let Some(c) = trace.as_mut().and_then(|t| t.candidate(id)) {
+                    c.trust_multiplier = Some(trust);
+                }
             }
         }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        #[cfg(feature = "eval-trace")]
+        if let Some(t) = &mut trace {
+            t.ranked(&ranked);
+        }
 
         // Assemble source-adjusted results in ranked order, truncating to
         // `limit`. Under `Linear`, the default W1.3 floor drops weak
         // candidates; durable FTS evidence uses the bounded source-aware floor
         // below. `Rrf` scores live on a different scale and stay unfloored
         // until calibrated (W2.2/W4.1).
-        let floor = match self.fusion_mode {
+        let floor = match executed_fusion {
             FusionMode::Linear => self.score_floor,
             FusionMode::Rrf => f32::NEG_INFINITY,
         };
@@ -1012,7 +1133,18 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             } else {
                 floor
             } * note.trust_class.score_multiplier();
-            if score < candidate_floor {
+            let below_floor = score < candidate_floor;
+            #[cfg(feature = "eval-trace")]
+            if let Some(c) = trace.as_mut().and_then(|t| t.candidate(&id)) {
+                c.floor = candidate_floor.is_finite().then_some(candidate_floor);
+                if below_floor {
+                    c.disposition = Disposition::BelowFloor;
+                } else {
+                    c.slot = Some(results.len());
+                    c.disposition = Disposition::Served;
+                }
+            }
+            if below_floor {
                 // Source-aware candidate floors mean a lower-ranked durable
                 // keyword hit may still qualify; do not stop at this row.
                 continue;
@@ -1104,6 +1236,10 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 } else {
                     threshold
                 } * top.memory.trust_class.score_multiplier();
+                #[cfg(feature = "eval-trace")]
+                if let Some(c) = trace.as_mut().and_then(|t| t.candidate(&top.memory.id)) {
+                    c.bar = Some(bar);
+                }
                 if top.score < bar {
                     tracing::debug!(
                         top_score = top.score,
@@ -1111,6 +1247,15 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                         "recall abstains: best candidate below the calibrated threshold"
                     );
                     gated = true;
+                    #[cfg(feature = "eval-trace")]
+                    if let Some(t) = &mut trace {
+                        t.report.withheld = true;
+                        for result in &results {
+                            if let Some(c) = t.candidate(&result.memory.id) {
+                                c.disposition = Disposition::Withheld;
+                            }
+                        }
+                    }
                     // Withhold everything: partial results below an
                     // under-bar top would still be unsupported-memory
                     // injection.
@@ -1177,9 +1322,20 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         if !returned_ids.is_empty() {
             if let Err(e) = self.backend.record_accesses(returned_ids).await {
                 tracing::debug!(error = %e, "record_accesses failed; ignoring");
+            } else {
+                #[cfg(feature = "eval-trace")]
+                if let Some(t) = &mut trace {
+                    for result in &results {
+                        if let Some(c) = t.candidate(&result.memory.id) {
+                            c.credited = true;
+                        }
+                    }
+                }
             }
         }
         Ok(RecallOutcome {
+            #[cfg(feature = "eval-trace")]
+            executed_fusion,
             results,
             degraded,
             abstained,
@@ -3142,6 +3298,135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[cfg(feature = "eval-trace")]
+    #[tokio::test]
+    async fn trace_distinguishes_absent_filtered_floor_and_unexamined_candidates() {
+        use crate::Disposition;
+        let now = chrono::Utc::now();
+        let eng = engine().with_fixed_now(now);
+        let ids = seed_notes(&eng, 6, |i, n| {
+            n.created_at = now;
+            n.importance = if i == 2 { 1 } else { 7 };
+            n.trust_class = rb_types::TrustClass::AgentAttested;
+            if i == 1 {
+                n.session_id = Some("session".into());
+            }
+        })
+        .await;
+        eng.backend().set_keyword_results(vec![ids[0].clone()]);
+        eng.backend()
+            .set_vector_results(vec![(ids[1].clone(), 1.2)]);
+        eng.backend().set_graph_neighbors(
+            ids[0].clone(),
+            vec![
+                (ids[2].clone(), 1),
+                (ids[3].clone(), 1),
+                (ids[5].clone(), 1),
+            ],
+        );
+        let filter = rb_types::RecallFilter {
+            min_importance: Some(5),
+            ..Default::default()
+        };
+        let (outcome, trace) = eng.recall_traced("q", 5, &filter, &ids[..5]).await.unwrap();
+        assert!(trace.linear_executed);
+        assert_eq!(outcome.executed_fusion, FusionMode::Linear);
+        assert_eq!(trace.graph_seed.as_ref(), Some(&ids[0]));
+        assert_eq!(trace.requested_depth, Some(1));
+        assert_eq!(trace.excluded_count, 1);
+        assert!(trace.candidates.iter().all(|c| ids[..4].contains(&c.id)));
+        let [top, weak, filtered, bridge] = &trace.candidates[..] else {
+            unreachable!()
+        };
+        assert_eq!(top.id, outcome.results[0].memory.id);
+        assert_eq!(top.adjusted, Some(outcome.results[0].score));
+        assert_eq!(top.disposition, Disposition::Served);
+        assert!(top.credited && bridge.credited);
+        assert_eq!(top.bar, Some(0.22 * 0.8));
+        assert_eq!(top.floor, Some(0.15 * 0.8));
+        assert_eq!(bridge.bar, None);
+        assert_eq!(bridge.graph_hops, Some(1));
+        assert_eq!(filtered.disposition, Disposition::Filtered);
+        assert!(filtered.score.is_none() && filtered.rank.is_none());
+        assert_eq!(weak.vector_distance, Some(1.2));
+        assert_eq!(weak.score.as_ref().unwrap().vector, Some(0.0));
+        assert_eq!(weak.floor, Some(0.18 * 0.4 * 0.8));
+        assert_eq!(weak.disposition, Disposition::BelowFloor);
+        assert!(!weak.credited && !trace.withheld);
+
+        let (_, limited) = eng.recall_traced("q", 1, &filter, &ids[..5]).await.unwrap();
+        assert!(!limited.withheld);
+        let tail = &limited.candidates[3];
+        assert_eq!(tail.disposition, Disposition::SlotExhausted);
+        assert!(tail.rank.is_some() && tail.floor.is_none() && !tail.credited);
+    }
+
+    #[cfg(feature = "eval-trace")]
+    #[tokio::test]
+    async fn trace_withholds_only_selected_slots_and_records_bar_only_on_top() {
+        use crate::Disposition;
+        let now = chrono::Utc::now();
+        let eng = engine().with_fixed_now(now);
+        let ids = seed_notes(&eng, 3, |_, n| {
+            n.created_at = now;
+            n.session_id = Some("session".into());
+            n.trust_class = rb_types::TrustClass::AgentAttested;
+        })
+        .await;
+        eng.backend().set_keyword_results(vec![]);
+        eng.backend()
+            .set_vector_results(ids.iter().cloned().map(|id| (id, 0.8)).collect());
+        let (outcome, trace) = eng
+            .recall_traced("q", 2, &Default::default(), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.abstained,
+            Some(rb_types::AbstainReason::BelowThreshold)
+        );
+        assert!(trace.withheld && outcome.results.is_empty());
+        assert!(trace.candidates.iter().all(|c| !c.credited));
+        assert_eq!(trace.candidates[0].bar, Some(0.22 * 0.4 * 0.8));
+        assert_eq!(trace.candidates[1].bar, None);
+        assert_eq!(trace.candidates[1].slot, Some(1));
+        assert_eq!(trace.candidates[0].disposition, Disposition::Withheld);
+        assert_eq!(trace.candidates[1].disposition, Disposition::Withheld);
+        assert_eq!(trace.candidates[2].disposition, Disposition::SlotExhausted);
+        assert_eq!(trace.requested_depth, None);
+
+        eng.backend()
+            .set_vector_results(vec![(ids[0].clone(), 1.0)]);
+        let (outcome, trace) = eng
+            .recall_traced("q", 2, &Default::default(), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.abstained,
+            Some(rb_types::AbstainReason::BelowThreshold)
+        );
+        assert!(!trace.withheld);
+        assert_eq!(trace.candidates[0].disposition, Disposition::BelowFloor);
+        assert_eq!(trace.candidates[0].bar, None);
+    }
+
+    #[cfg(feature = "eval-trace")]
+    #[tokio::test]
+    async fn trace_does_not_claim_linear_execution_for_rrf_or_credit_on_failure() {
+        let eng = engine().with_fusion_mode(FusionMode::Rrf);
+        let ids = seed_notes(&eng, 1, |_, _| {}).await;
+        eng.backend().set_fail_record_access(true);
+        let (outcome, trace) = eng
+            .recall_traced("q", 1, &Default::default(), &ids)
+            .await
+            .unwrap();
+        assert_eq!(outcome.executed_fusion, FusionMode::Rrf);
+        assert!(!trace.linear_executed);
+        let hit = &trace.candidates[0];
+        assert_eq!(hit.disposition, crate::Disposition::Served);
+        assert!(!hit.credited);
+        assert!(hit.score.is_none() && hit.floor.is_none());
     }
 
     #[tokio::test]
