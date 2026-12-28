@@ -1,17 +1,21 @@
-//! Matched, offline Linear versus Joint. No traces or per-query output.
-use super::{check_semantic_floors, load_semantic_gate, Corpus, EvalReport, QualityFloors};
+//! Matched, offline Linear versus frozen trials. No traces or per-query output.
+use super::{
+    check_semantic_floors, load_semantic_gate, Corpus, EvalReport, QualityFloors,
+    SemanticGateInputs,
+};
 use crate::metrics::latency_percentile;
-use crate::runner::{build_engine_with, eval_now, run_dispatched};
+use crate::runner::{build_engine_with, eval_now, run_dispatched, Dispatch};
 use crate::strategy::{Strategy, TrialStrategy};
 use crate::ReplayProvider;
 use anyhow::{anyhow, ensure, Result};
 use rb_embed::{EmbedKind, EmbeddingProvider};
-use rb_engine::Qualification;
+use rb_engine::{GraphTrial, Qualification};
 use rb_search::FusionMode;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const JOINT: TrialStrategy = TrialStrategy::Qualification(Qualification::Joint);
+const GRAPH: TrialStrategy = TrialStrategy::Graph(GraphTrial::Admit);
 const MAX_LOSS: f64 = 0.01;
 const MAX_LATENCY_INCREASE_PERCENT: u64 = 10;
 
@@ -19,12 +23,36 @@ const MAX_LATENCY_INCREASE_PERCENT: u64 = 10;
 /// pinned clock and query order. Gate failures are evidence; incomplete replays
 /// and unverifiable execution return an error instead of a partial report.
 pub async fn qualification_gate() -> Result<impl Serialize> {
-    let inputs = load_semantic_gate().map_err(|_| anyhow!("invalid frozen semantic inputs"))?;
-    let manifest = inputs.manifest;
-    let mut corpus = inputs.corpus;
-    let golden = pair(&corpus, &inputs.replay, manifest.floors).await?;
-    corpus.golden_queries = inputs.holdout_queries;
-    let holdout = pair(&corpus, &inputs.replay, manifest.floors).await?;
+    trial_gate(&mut frozen_inputs()?, JOINT).await
+}
+
+/// Test each admission policy against its own fresh stock Linear replay.
+/// Keep the independent verdicts even if the combined policy regresses.
+pub async fn graph_gate() -> Result<serde_json::Value> {
+    let mut inputs = frozen_inputs()?;
+    let graph = trial_gate(&mut inputs, GRAPH).await?;
+    let combined = trial_gate(&mut inputs, TrialStrategy::Combined).await?;
+    Ok(serde_json::json!({
+        "passed": graph["passed"] == true && combined["passed"] == true,
+        "graph": graph,
+        "combined": combined,
+    }))
+}
+
+fn frozen_inputs() -> Result<SemanticGateInputs> {
+    load_semantic_gate().map_err(|_| anyhow!("invalid frozen semantic inputs"))
+}
+
+async fn trial_gate(
+    inputs: &mut SemanticGateInputs,
+    trial: TrialStrategy,
+) -> Result<serde_json::Value> {
+    let manifest = &inputs.manifest;
+    let corpus = &mut inputs.corpus;
+    let golden = pair(corpus, &inputs.replay, manifest.floors, trial).await?;
+    std::mem::swap(&mut corpus.golden_queries, &mut inputs.holdout_queries);
+    let holdout = pair(corpus, &inputs.replay, manifest.floors, trial).await?;
+    std::mem::swap(&mut corpus.golden_queries, &mut inputs.holdout_queries);
     Ok(serde_json::json!({
         "passed": golden.passed && holdout.passed,
         "inputs": {
@@ -48,9 +76,10 @@ async fn pair(
     corpus: &Corpus,
     replay: &ReplayProvider,
     floors: QualityFloors,
+    trial: TrialStrategy,
 ) -> Result<Comparison> {
     let baseline = measure(corpus, replay, TrialStrategy::Base(Strategy::Linear)).await?;
-    let candidate = measure(corpus, replay, JOINT).await?;
+    let candidate = measure(corpus, replay, trial).await?;
     Ok(compare(baseline, candidate, floors))
 }
 
@@ -93,6 +122,11 @@ struct Arm {
     embedding_errors: usize,
     embedding_calls_including_ingest: usize,
     backend_calls_including_ingest: usize,
+    #[serde(skip)]
+    unverified_queries: usize,
+    // Cumulative (backend, embedding) calls in frozen query order.
+    #[serde(skip)]
+    samples: Vec<(usize, usize)>,
 }
 
 async fn measure(
@@ -107,19 +141,29 @@ async fn measure(
         errors: AtomicUsize::new(0),
     })?
     .with_fusion_mode(FusionMode::Linear);
-    let engine = match requested {
-        TrialStrategy::Base(Strategy::Linear) => engine,
-        JOINT => engine.with_qualification(Qualification::Joint),
-        _ => anyhow::bail!("unsupported semantic qualification arm"),
-    };
-    let measured = run_dispatched(&engine, corpus)
-        .await
-        .map_err(|_| anyhow!("incomplete frozen semantic replay for {requested:?}"))?;
+    ensure!(
+        matches!(
+            requested,
+            TrialStrategy::Base(Strategy::Linear) | JOINT | GRAPH | TrialStrategy::Combined
+        ),
+        "unsupported semantic arm"
+    );
+    let engine = requested.configure(engine);
+    let mut samples = Vec::with_capacity(corpus.golden_queries.len() + 1);
+    let measured = run_dispatched(&engine, corpus, || {
+        samples.push((
+            engine.backend().operation_counts().0,
+            engine.embedder().calls.load(Ordering::Relaxed),
+        ));
+    })
+    .await
+    .map_err(|_| anyhow!("incomplete frozen semantic replay for {requested:?}"))?;
     let queries = measured.run.per_query.len();
     ensure!(
         queries > 0
             && queries == corpus.golden_queries.len()
-            && queries == measured.latencies_us.len(),
+            && queries == measured.latencies_us.len()
+            && samples.len() == queries + 1,
         "incomplete frozen query count"
     );
     let executed_strategy = verify_dispatch(requested, measured.dispatch)?;
@@ -133,15 +177,14 @@ async fn measure(
         embedding_errors: engine.embedder().errors.load(Ordering::Relaxed),
         embedding_calls_including_ingest: engine.embedder().calls.load(Ordering::Relaxed),
         backend_calls_including_ingest: engine.backend().operation_counts().0,
+        unverified_queries: measured.unverified_queries,
+        samples,
     })
 }
 
-fn verify_dispatch(
-    requested: TrialStrategy,
-    dispatch: Option<(FusionMode, Option<Qualification>)>,
-) -> Result<TrialStrategy> {
-    let executed = dispatch.and_then(|(fusion, qualification)| {
-        TrialStrategy::from_dispatch(fusion, qualification, false)
+fn verify_dispatch(requested: TrialStrategy, dispatch: Option<Dispatch>) -> Result<TrialStrategy> {
+    let executed = dispatch.and_then(|(fusion, qualification, graph)| {
+        TrialStrategy::from_graph_dispatch(fusion, qualification, graph, false)
     });
     requested.verify(executed)?;
     executed.ok_or_else(|| anyhow!("missing semantic execution receipt"))
@@ -163,6 +206,8 @@ struct Comparison {
     quality_passed: bool,
     latency_passed: bool,
     replay_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshots_passed: Option<bool>,
     calls_passed: bool,
 }
 
@@ -189,11 +234,28 @@ fn compare(baseline: Arm, candidate: Arm, floors: QualityFloors) -> Comparison {
     let replay_passed = [&baseline, &candidate].iter().all(|arm| {
         arm.query_fallbacks == 0 && arm.embedding_errors == 0 && arm.report.degraded_queries == 0
     });
+    let graph = matches!(candidate.executed_strategy, GRAPH | TrialStrategy::Combined);
+    let snapshots_passed =
+        graph.then_some(baseline.unverified_queries == 0 && candidate.unverified_queries == 0);
+    // A cheaper query must not subsidize a second expansion or another embed.
     let calls_passed = candidate.embedding_calls_including_ingest
         <= baseline.embedding_calls_including_ingest
-        && candidate.backend_calls_including_ingest <= baseline.backend_calls_including_ingest;
+        && candidate.backend_calls_including_ingest
+            <= baseline.backend_calls_including_ingest + usize::from(graph) * baseline.queries
+        && (!graph
+            || baseline
+                .samples
+                .windows(2)
+                .zip(candidate.samples.windows(2))
+                .all(|(a, b)| {
+                    b[1].0 - b[0].0 <= a[1].0 - a[0].0 + 1 && b[1].1 - b[0].1 <= a[1].1 - a[0].1
+                }));
     Comparison {
-        passed: quality_passed && latency_passed && replay_passed && calls_passed,
+        passed: quality_passed
+            && latency_passed
+            && replay_passed
+            && snapshots_passed != Some(false)
+            && calls_passed,
         baseline,
         candidate,
         baseline_floor_error,
@@ -207,6 +269,7 @@ fn compare(baseline: Arm, candidate: Arm, floors: QualityFloors) -> Comparison {
         quality_passed,
         latency_passed,
         replay_passed,
+        snapshots_passed,
         calls_passed,
     }
 }
@@ -220,7 +283,9 @@ mod tests {
         Arm {
             requested_strategy: strategy,
             executed_strategy: strategy,
-            queries: 20,
+            queries: 2,
+            samples: vec![(100, 23), (110, 24), (120, 25)],
+            unverified_queries: 0,
             report: EvalReport {
                 mean_recall_at_k: 0.96,
                 mrr: 0.96,
@@ -245,9 +310,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn qualification_keeps_equality_but_rejects_each_regression_independently() {
-        let floors = QualityFloors {
+    fn floors() -> QualityFloors {
+        QualityFloors {
             mean_recall_at_k: 0.8,
             mrr: 0.7,
             ndcg: 0.75,
@@ -255,7 +319,35 @@ mod tests {
             fts_query_rate: 0.8,
             vector_query_rate: 0.95,
             graph_query_rate: 0.0,
-        };
+        }
+    }
+
+    #[test]
+    fn graph_budget_is_per_query_and_requires_verified_snapshots_on_both_sides() {
+        for arm in [GRAPH, TrialStrategy::Combined] {
+            let check = |change: fn(&mut Arm, &mut Arm)| {
+                let mut stock = sample(TrialStrategy::Base(Strategy::Linear));
+                let mut trial = sample(arm);
+                trial.samples = vec![(100, 23), (111, 24), (122, 25)];
+                trial.backend_calls_including_ingest = 122;
+                change(&mut stock, &mut trial);
+                compare(stock, trial, floors())
+            };
+            assert!(check(|_, _| {}).passed);
+            // Identical totals must not mask a breach on a single query.
+            assert!(!check(|_, c| c.samples[1].0 += 1).passed);
+            assert!(!check(|_, c| c.samples[1].1 += 1).passed);
+            assert!(!check(|b, _| b.unverified_queries = 1).passed);
+            assert!(!check(|_, c| c.unverified_queries = 1).passed);
+            assert!(!check(|_, c| c.report.degraded_queries = 1).passed);
+            assert!(!check(|_, c| c.report.mrr = 0.94).passed);
+            assert!(!check(|_, c| c.p95_latency_us = 221).passed);
+        }
+    }
+
+    #[test]
+    fn qualification_keeps_equality_but_rejects_each_regression_independently() {
+        let floors = floors();
         let check = |change: fn(&mut Arm)| {
             let mut candidate = sample(JOINT);
             candidate.report.mean_recall_at_k = 0.95;
@@ -291,17 +383,52 @@ mod tests {
 
     #[test]
     fn qualification_rejects_missing_substituted_and_mixed_dispatch() {
-        let joint = Some((FusionMode::Linear, Some(Qualification::Joint)));
-        assert_eq!(verify_dispatch(JOINT, joint).unwrap(), JOINT);
-        assert!(verify_dispatch(TrialStrategy::Base(Strategy::Linear), joint).is_err());
-        for dispatch in [
-            None,
-            Some((FusionMode::Rrf, None)),
-            Some((FusionMode::Linear, None)),
-            Some((FusionMode::Linear, Some(Qualification::Property))),
-            Some((FusionMode::Rrf, Some(Qualification::Joint))),
+        let stock = TrialStrategy::Base(Strategy::Linear);
+        let joint = Some(Qualification::Joint);
+        let admit = Some(GraphTrial::Admit);
+        for (qualification, graph, expected) in [
+            (None, None, stock),
+            (joint, None, JOINT),
+            (None, admit, GRAPH),
+            (joint, admit, TrialStrategy::Combined),
         ] {
-            assert!(verify_dispatch(JOINT, dispatch).is_err());
+            let dispatch = Some((FusionMode::Linear, qualification, graph));
+            for requested in [stock, JOINT, GRAPH, TrialStrategy::Combined] {
+                assert_eq!(
+                    verify_dispatch(requested, dispatch).is_ok(),
+                    requested == expected
+                );
+                assert!(verify_dispatch(requested, None).is_err());
+                let rrf = Some((FusionMode::Rrf, qualification, graph));
+                assert!(verify_dispatch(requested, rrf).is_err());
+            }
+        }
+        for dispatch in [
+            (FusionMode::Linear, Some(Qualification::Property), None),
+            (FusionMode::Linear, None, Some(GraphTrial::Discover)),
+            (FusionMode::Linear, joint, Some(GraphTrial::Discover)),
+        ] {
+            for requested in [JOINT, GRAPH, TrialStrategy::Combined] {
+                assert!(verify_dispatch(requested, Some(dispatch)).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_arms_verify_skipped_queries_without_reporting_query_details() {
+        let mut corpus = crate::load_committed_corpus().unwrap();
+        let replay = ReplayProvider::committed_strict().unwrap();
+        corpus.golden_queries.truncate(2);
+        corpus.memories.clear();
+        corpus.dedup_clusters.clear();
+        for requested in [GRAPH, TrialStrategy::Combined] {
+            let arm = measure(&corpus, &replay, requested).await.unwrap();
+            assert_eq!(arm.executed_strategy, requested);
+            assert_eq!(arm.unverified_queries, 0);
+            assert_eq!(arm.report.degraded_queries, 0);
+            let report = serde_json::to_string(&arm).unwrap();
+            assert!(!report.contains(&corpus.golden_queries[0].query));
+            assert!(!report.contains("samples"));
         }
     }
 

@@ -31,6 +31,9 @@ contract_version = 5
 "crates/rb-types/src/change.rs::MemoryChanged" = "3647593fa6f3e2fa56fc6acc5ee24b079f638564598be97a4dd6ca9b5c314773"
 "crates/rb-types/src/embedding.rs::EmbeddingInputFingerprint" = "073401e15c3580d9a4ed7ebd4471a2ae3966bf9cccf9554f1122d187a64425e2"
 "crates/rb-types/src/feedback_kind.rs::FeedbackKind" = "8ca2edbd8aca8e2b087ea630e10209a51a307efdf1a84b0bbccc74a06f2da7b6"
+"crates/rb-types/src/graph.rs::GraphBatch" = "7b2d01abaebe185b0d5cea52ac10f0f1d09788590d1ecc985c832b9fa87a27e3"
+"crates/rb-types/src/graph.rs::GraphRequest" = "bb8e93fe707fd52c7d882012ec6f6420be8cbcb179e901fe80a35971eaf5e82e"
+"crates/rb-types/src/graph.rs::GraphTarget" = "e170d21f67c1b5d0ae5db011311c06bb6672debd29262dc8893fd97ea64df25f"
 "crates/rb-types/src/history.rs::HistoryEdge" = "2eeaea0b396c0c0e1b4fc9d88088f34c3d701115e0d3af739b335f057c656195"
 "crates/rb-types/src/history.rs::HistoryEntry" = "8ce49694bd44414c8df2c8d6d305ce0850198947b4c87a9368c13b25949ffd66"
 "crates/rb-types/src/history.rs::HistoryEvidence" = "5b095f24e0e71f32d8d492d2b22677ca67f3616363f9febd64ed7ab61a026ef4"
@@ -283,3 +286,8 @@ note = "Milestone 1: migrations 020–022 preserve generated link provenance, pu
 contract_version = 5
 intent = "additive"
 note = "Optional MemoryStats.db_file_identity reports the daemon admission device and inode so live snapshot readers can reject file replacement."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "M2.3: GraphRequest, GraphBatch and GraphTarget are in-process backend types tracked by the whole rb-types guard. No serialized messages, protocol versions or SQLite migrations change."

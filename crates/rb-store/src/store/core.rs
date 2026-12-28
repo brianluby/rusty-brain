@@ -1252,7 +1252,7 @@ fn load_links_batch(
 /// from the kind-split columns: `path` carries a file anchor's value, `ref` a
 /// commit/symbol's. Ordered by insertion (rowid) so round-trips preserve the
 /// caller's anchor order.
-fn load_anchors_batch(
+pub(super) fn load_anchors_batch(
     conn: &rusqlite::Connection,
     ids: &[&MemoryId],
 ) -> Result<HashMap<MemoryId, Vec<rb_types::MemoryAnchor>>> {
@@ -1879,7 +1879,7 @@ pub(super) const RECALL_NOT_QUARANTINED_SQL: &str =
      (m.origin_channel IS NOT NULL OR m.origin_source IS NOT 'http')";
 
 #[allow(clippy::vec_box)]
-fn build_recall_predicate(
+pub(super) fn build_recall_predicate(
     ns: &Namespace,
     filter: &rb_types::RecallFilter,
 ) -> Result<(String, Vec<Box<dyn rusqlite::ToSql>>)> {

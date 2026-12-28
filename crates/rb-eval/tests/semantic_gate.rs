@@ -1,7 +1,7 @@
 //! W4.1 production-embedding gate and scheduled fusion diagnostics.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rb_engine::Qualification;
+use rb_engine::{GraphTrial, Qualification};
 use rb_eval::runner::run_corpus_with_receipt;
 use rb_eval::strategy::Strategy;
 use rb_eval::{
@@ -147,12 +147,19 @@ async fn qualified_linear_cannot_supply_an_ordinary_linear_receipt() {
     corpus.golden_queries[0].query = "synthetic empty store probe".into();
     corpus.golden_queries[0].expected.clear();
     corpus.golden_queries[0].grades.clear();
-    let engine = rb_eval::build_engine_with(rb_embed::DeterministicProvider::new(32))
-        .unwrap()
-        .with_qualification(Qualification::Joint);
-    let (run, receipt) = run_corpus_with_receipt(&engine, &corpus).await.unwrap();
-    assert_eq!(run.report.degraded_queries, 0);
-    assert_eq!(receipt, None);
+    let engine = || rb_eval::build_engine_with(rb_embed::DeterministicProvider::new(32)).unwrap();
+    for trial in [
+        engine().with_qualification(Qualification::Joint),
+        engine().with_graph_trial(GraphTrial::Discover),
+        engine().with_graph_trial(GraphTrial::Admit),
+        engine()
+            .with_qualification(Qualification::Joint)
+            .with_graph_trial(GraphTrial::Admit),
+    ] {
+        let (run, receipt) = run_corpus_with_receipt(&trial, &corpus).await.unwrap();
+        assert_eq!(run.report.degraded_queries, 0);
+        assert_eq!(receipt, None);
+    }
 }
 
 #[tokio::test]
@@ -168,6 +175,41 @@ async fn qualification_gate_diagnostic() -> anyhow::Result<()> {
             assert_eq!(result["executed_strategy"], result["requested_strategy"]);
         }
     }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "manual aggregate-only comparison after freezing the graph admission policy"]
+async fn graph_gate_diagnostic() -> anyhow::Result<()> {
+    let report = rb_eval::semantic_gate::graph_gate().await?;
+    let stock = json!("linear");
+    for (arm, strategy) in [
+        ("graph", json!({"graph": "admit"})),
+        ("combined", json!("combined")),
+    ] {
+        let pair = &report[arm];
+        for (split, count) in [("golden", 72), ("holdout", 20)] {
+            let comparison = &pair[split];
+            assert!(comparison["snapshots_passed"].is_boolean());
+            for (side, expected) in [("baseline", &stock), ("candidate", &strategy)] {
+                let result = &comparison[side];
+                assert_eq!(result["queries"], count);
+                assert_eq!(&result["requested_strategy"], expected);
+                assert_eq!(&result["executed_strategy"], expected);
+                assert!(result.get("per_query").is_none());
+                assert!(result.get("samples").is_none());
+            }
+        }
+        assert_eq!(
+            pair["passed"],
+            pair["golden"]["passed"] == true && pair["holdout"]["passed"] == true
+        );
+    }
+    assert_eq!(
+        report["passed"],
+        report["graph"]["passed"] == true && report["combined"]["passed"] == true
+    );
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

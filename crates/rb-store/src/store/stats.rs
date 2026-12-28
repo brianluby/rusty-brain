@@ -298,6 +298,10 @@ impl SqliteStore {
     /// Opening ranked audit: a keyed read of the store-wide revision.
     pub fn recall_revision(&self) -> Result<u64> {
         let _audit = self.audit_read()?;
+        self.revision_in_view()
+    }
+
+    pub(super) fn revision_in_view(&self) -> Result<u64> {
         self.conn
             .prepare_cached(OPEN_RECALL)
             .map_err(storage_err)?

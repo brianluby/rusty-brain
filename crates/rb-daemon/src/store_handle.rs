@@ -3047,6 +3047,11 @@ impl MemoryBackend for StoreHandle {
         .await
     }
 
+    async fn graph_paths(&self, request: rb_types::GraphRequest) -> Result<rb_types::GraphBatch> {
+        self.with_read(move |store| store.graph_paths(&request))
+            .await
+    }
+
     async fn list(
         &self,
         ns: Namespace,
@@ -3227,6 +3232,8 @@ mod tests {
     use super::*;
     use rb_engine::MemoryBackend;
     use rb_types::MemoryType;
+
+    mod graph_paths;
 
     const DIM: usize = 8;
 

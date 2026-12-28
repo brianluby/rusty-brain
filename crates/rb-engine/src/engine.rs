@@ -10,6 +10,12 @@ use rb_embed::{EmbedKind, EmbeddingProvider};
 use rb_search::{FusionMode, RrfConfig, Weights};
 use rb_types::{MemoryId, MemoryNote, MemoryType, Namespace};
 use std::sync::Arc;
+
+#[cfg(feature = "eval-trace")]
+mod graph;
+#[cfg(feature = "eval-trace")]
+pub use graph::GraphTrial;
+
 /// Transcript/session provenance is weaker evidence than a durable memory.
 ///
 /// This is a source-quality ranking prior, not an admission filter: relevant
@@ -73,6 +79,9 @@ pub struct RecallOutcome {
     /// The actual Linear trial, including dispatch on an empty eligible pool.
     #[cfg(feature = "eval-trace")]
     pub executed_qualification: Option<Qualification>,
+    /// Linear trial dispatch, independent of whether a path prefix qualified.
+    #[cfg(feature = "eval-trace")]
+    pub executed_graph: Option<GraphTrial>,
     pub results: Vec<rb_types::SearchResult>,
     pub degraded: bool,
     /// `Some(reason)` when recall ABSTAINED (Vikunja #62): no results are
@@ -117,6 +126,8 @@ pub struct MemoryEngine<B: MemoryBackend, P: EmbeddingProvider> {
     fusion_mode: FusionMode,
     #[cfg(feature = "eval-trace")]
     qualification: Option<Qualification>,
+    #[cfg(feature = "eval-trace")]
+    graph_trial: Option<GraphTrial>,
     rrf_config: RrfConfig,
     namespace: Namespace,
     linker: Box<dyn Linker>,
@@ -166,6 +177,8 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             fusion_mode: FusionMode::default(),
             #[cfg(feature = "eval-trace")]
             qualification: None,
+            #[cfg(feature = "eval-trace")]
+            graph_trial: None,
             rrf_config: RrfConfig::default(),
             namespace,
             linker: Box::new(SimilarityLinker::default()),
@@ -237,6 +250,13 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
     #[cfg(feature = "eval-trace")]
     pub fn with_qualification(mut self, arm: Qualification) -> Self {
         self.qualification = Some(arm);
+        self
+    }
+
+    /// Opt into bounded graph discovery or admission for offline Linear evaluation.
+    #[cfg(feature = "eval-trace")]
+    pub fn with_graph_trial(mut self, trial: GraphTrial) -> Self {
+        self.graph_trial = Some(trial);
         self
     }
 
@@ -1122,6 +1142,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             source_floor * note.trust_class.score_multiplier()
         };
 
+        #[cfg(feature = "eval-trace")]
+        let executed_graph = self
+            .graph_trial
+            .filter(|_| executed_fusion == FusionMode::Linear);
+
         // Assess the eligible pool in final score order, independently of trace
         // redaction and slot count. Only graph-only rows depend on the seed.
         #[cfg(feature = "eval-trace")]
@@ -1191,7 +1216,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             gated = true;
         }
         for (id, score) in ranked {
-            let Some(note) = notes.get(&id) else {
+            let Some(note) = notes.get_mut(&id) else {
                 continue;
             };
             let (keyword_rank, vector_distance, graph_hops) =
@@ -1236,6 +1261,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 repo_snapshot,
             );
             let stale = stale_reason.is_some();
+            // A hydrated prefix can link to excluded or unverified endpoints.
+            #[cfg(feature = "eval-trace")]
+            if executed_graph.is_some() {
+                note.links.clear();
+            }
             results.push(rb_types::SearchResult {
                 memory: note.clone(),
                 score,
@@ -1382,6 +1412,61 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 .is_some_and(|set| set.contains(&r.memory.id));
         }
 
+        #[cfg(feature = "eval-trace")]
+        let pending = if let (Some(trial), Some(generation), Some(seed)) = (
+            executed_graph,
+            opening.filter(|_| {
+                contested.is_some()
+                    && !degraded
+                    && filter.state.is_active()
+                    && results.len() < limit
+            }),
+            graph_seed,
+        ) {
+            let path = graph::Prefix::selected(seed, &results, |id| channel_map[id].2 == Some(1));
+            if let Some(prefix) = path {
+                let request = rb_types::GraphRequest {
+                    namespace: self.namespace.clone(),
+                    generation,
+                    seed: seed.clone(),
+                    bridges: prefix.bridges.iter().map(|n| n.id.clone()).collect(),
+                    seen: order,
+                    filter: filter.clone(),
+                };
+                match self.backend.graph_paths(request).await {
+                    Ok(batch) => prefix.evaluate(
+                        batch,
+                        graph::Evaluation {
+                            trial,
+                            query,
+                            seen: &seen,
+                            filter,
+                            weights: self.weights,
+                            now,
+                            repo_snapshot,
+                        },
+                        |note| admission_floor(note, false),
+                        trace.as_deref_mut(),
+                    ),
+                    Err(_) => {
+                        opening = None;
+                        if let Some(t) = &mut trace {
+                            t.report.expansion = Some(crate::ExpansionTrace {
+                                failed: true,
+                                ..Default::default()
+                            });
+                        }
+                        tracing::warn!("bounded graph evidence unavailable");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Close after the last disclosure, including an honestly empty result.
         let snapshot = if let Some(before) = opening.filter(|_| contested.is_some()) {
             self.backend
@@ -1392,6 +1477,23 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                 .filter(|after| after.generation == before)
         } else {
             None
+        };
+
+        #[cfg(feature = "eval-trace")]
+        let returned_ids = {
+            let mut ids = returned_ids;
+            if snapshot.is_none() {
+                if let Some(e) = trace.as_mut().and_then(|t| t.report.expansion.as_mut()) {
+                    e.failed = true;
+                    e.ambiguous = false;
+                    e.candidates.clear();
+                    e.excluded_count = 0;
+                }
+            } else if let Some(extra) = pending {
+                ids.push(extra.memory.id.clone());
+                results.push(extra);
+            }
+            ids
         };
 
         // Best-effort batch access tracking. W1.8: the daemon backend BUFFERS
@@ -1409,6 +1511,11 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
                             c.credited = true;
                         }
                     }
+                    if let Some(e) = &mut t.report.expansion {
+                        for candidate in &mut e.candidates {
+                            candidate.credited = candidate.served;
+                        }
+                    }
                 }
             }
         }
@@ -1417,6 +1524,8 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
             executed_fusion,
             #[cfg(feature = "eval-trace")]
             executed_qualification,
+            #[cfg(feature = "eval-trace")]
+            executed_graph,
             results,
             degraded,
             abstained,
@@ -3380,6 +3489,9 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 2);
     }
+
+    #[cfg(feature = "eval-trace")]
+    mod graph_trials;
 
     #[cfg(feature = "eval-trace")]
     mod qualification_trials {

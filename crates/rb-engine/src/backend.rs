@@ -71,6 +71,16 @@ pub trait MemoryBackend: Send + Sync {
         id: MemoryId,
         depth: u8,
     ) -> rb_types::Result<Vec<(MemoryId, u8)>>;
+    /// Optional bounded extension. Both edges, eligibility and annotations must
+    /// be read together at the opening generation, never via two graph calls.
+    async fn graph_paths(
+        &self,
+        _request: rb_types::GraphRequest,
+    ) -> rb_types::Result<rb_types::GraphBatch> {
+        Err(rb_types::Error::Storage(
+            "bounded graph read unavailable".into(),
+        ))
+    }
     /// List up to `limit` memories matching `filter`, newest first: the
     /// metadata dimensions (the [`RecallFilter::matches`] semantics: types,
     /// tags, importance/confidence ranges, created-at window, sources,

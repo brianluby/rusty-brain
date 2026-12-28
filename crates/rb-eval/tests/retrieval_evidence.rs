@@ -5,6 +5,13 @@ use std::process::Command;
 #[test]
 fn unapproved_sources_fail_before_output_without_echoing_arguments() {
     for source in ["holdout", "private/store.db", "unknown-recording.json"] {
+        let graph = Command::new(env!("CARGO_BIN_EXE_bounded-graph"))
+            .args(["--source", source])
+            .output()
+            .unwrap();
+        assert_eq!(graph.status.code(), Some(2));
+        assert!(graph.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&graph.stderr).contains(source));
         let rejected = Command::new(env!("CARGO_BIN_EXE_query-qualification"))
             .args(["--source", source])
             .output()
@@ -22,6 +29,84 @@ fn unapproved_sources_fail_before_output_without_echoing_arguments() {
         assert!(error.contains("development fixtures only"));
         assert!(!error.contains(source));
     }
+}
+
+#[test]
+fn graph_report_separates_discovery_from_admission_and_preserves_the_oracle() {
+    let output = Command::new(env!("CARGO_BIN_EXE_bounded-graph"))
+        .output()
+        .unwrap();
+    let raw = String::from_utf8(output.stdout).unwrap();
+    assert!(!raw.contains("Admissionlock") && !raw.contains("heap exhaustion"));
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let passed = report["passed"].as_bool().unwrap();
+    assert_eq!(output.status.code(), Some(i32::from(!passed)));
+    assert_eq!(report["production"], "linear");
+    let trials = report["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 3);
+    for (trial, strategy) in trials.iter().zip([
+        serde_json::json!({"graph":"discover"}),
+        serde_json::json!({"graph":"admit"}),
+        serde_json::json!("combined"),
+    ]) {
+        assert_eq!(trial["requested"], strategy);
+        let phases = trial["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 14);
+        let incident = phases
+            .iter()
+            .find(|p| p["case"] == "controlled-two-hop-incident")
+            .unwrap();
+        assert_eq!(incident["executed"], strategy);
+        assert_eq!(
+            incident["assertion"]["expected_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(trial["verdict"]["recorded_required"], 4);
+        assert_eq!(trial["verdict"]["deterministic_required"], 3);
+        assert_eq!(trial["verdict"]["direct_and_one_hop"], true);
+        if trial["verdict"]["incident_exact"] == true {
+            assert_eq!(incident["assertion"]["passed"], true);
+            assert_eq!(incident["hits"][2]["signals"]["graph"], 0.5);
+        }
+    }
+    assert_eq!(trials[0]["verdict"]["incident_exact"], false);
+    assert_eq!(trials[0]["verdict"]["discovered"], true);
+    // Only development includes the 12 original topic-order probes. Neither
+    // partition has graph edges, so the combined arm must retain Joint's positives.
+    for (partition, turns, positives) in [
+        ("combined_development", 46, 38),
+        ("combined_confirmation", 34, 26),
+    ] {
+        let split = &report[partition];
+        let totals = &split["totals"];
+        for strategy in ["linear", "combined"] {
+            assert_eq!(totals[strategy]["questions"], turns);
+            assert_eq!(totals[strategy]["positives"], positives);
+        }
+        let combined = &totals["combined"];
+        assert_eq!(combined["retained"], positives);
+        assert_eq!(
+            split["passed"],
+            combined["exact"] == turns
+                && combined["backend_overruns"] == 0
+                && combined["vector_only_verified"] == combined["vector_only_controls"]
+        );
+    }
+    assert_eq!(
+        passed,
+        [
+            &report["development_passed"],
+            &report["fanout"]["passed"],
+            &report["semantic"]["passed"],
+            &report["combined_development"]["passed"],
+            &report["combined_confirmation"]["passed"],
+        ]
+        .iter()
+        .all(|v| v.as_bool().unwrap())
+    );
 }
 
 #[test]

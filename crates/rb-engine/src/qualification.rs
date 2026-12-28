@@ -63,7 +63,7 @@ fn stem(word: &str) -> &str {
         .unwrap_or(singular)
 }
 
-fn terms(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn terms(text: &str) -> impl Iterator<Item = &str> {
     words(text)
         .filter(|w| {
             !matches!(

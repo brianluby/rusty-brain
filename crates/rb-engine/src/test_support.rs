@@ -16,6 +16,10 @@ pub(crate) struct MockBackend {
     pub notes: Mutex<HashMap<MemoryId, MemoryNote>>,
     pub embeddings: Mutex<HashMap<MemoryId, Vec<f32>>>,
     graph: Mutex<HashMap<MemoryId, Vec<(MemoryId, u8)>>>,
+    #[cfg(feature = "eval-trace")]
+    pub path_requests: Mutex<Vec<rb_types::GraphRequest>>,
+    #[cfg(feature = "eval-trace")]
+    pub paths: Mutex<rb_types::GraphBatch>,
     keyword_results: Mutex<Option<Vec<MemoryId>>>,
     vector_results: Mutex<Option<Vec<(MemoryId, f32)>>>,
     record_access_calls: std::sync::atomic::AtomicUsize,
@@ -317,6 +321,18 @@ impl MemoryBackend for MockBackend {
             .get(&id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    #[cfg(feature = "eval-trace")]
+    async fn graph_paths(
+        &self,
+        request: rb_types::GraphRequest,
+    ) -> rb_types::Result<rb_types::GraphBatch> {
+        self.path_requests.lock().unwrap().push(request);
+        if *self.audit_fault.lock().unwrap() == Some("paths") {
+            return Err(rb_types::Error::Storage("path read failed".into()));
+        }
+        Ok(self.paths.lock().unwrap().clone())
     }
 
     async fn list(

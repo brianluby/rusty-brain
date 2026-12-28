@@ -14,6 +14,9 @@ use rb_types::{AbstainReason, MemoryHistory, MemoryId, SearchResult};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod fanout;
+mod graph;
+pub use graph::graph_report;
 mod preparation;
 mod qualification;
 use preparation::Frame;
@@ -194,8 +197,8 @@ pub(crate) struct Run {
 impl Run {
     pub(crate) fn configure<P: EmbeddingProvider>(&self, engine: Engine<P>) -> Engine<P> {
         match self.strategy {
-            Some(TrialStrategy::Qualification(arm)) => engine.with_qualification(arm),
-            _ => engine,
+            Some(strategy) => strategy.configure(engine),
+            None => engine,
         }
     }
 
@@ -232,7 +235,10 @@ impl Run {
         let filter = rb_types::RecallFilter::default();
         let (outcome, trace) = match self.strategy {
             Some(
-                TrialStrategy::Base(Strategy::InstrumentedLinear) | TrialStrategy::Qualification(_),
+                TrialStrategy::Base(Strategy::InstrumentedLinear)
+                | TrialStrategy::Qualification(_)
+                | TrialStrategy::Graph(_)
+                | TrialStrategy::Combined,
             ) => {
                 let (outcome, trace) = engine
                     .recall_traced(req.query, req.limit, &filter, req.allowed)
@@ -269,9 +275,10 @@ impl Run {
         let Some(strategy) = self.strategy else {
             return Ok(returned);
         };
-        let executed = TrialStrategy::from_dispatch(
+        let executed = TrialStrategy::from_graph_dispatch(
             outcome.executed_fusion,
             outcome.executed_qualification,
+            outcome.executed_graph,
             trace.as_ref().is_some_and(|t| t.linear_executed),
         );
         strategy.verify(executed)?;
@@ -304,7 +311,13 @@ impl Run {
             Some(t) => req
                 .expected
                 .iter()
-                .filter(|id| !t.candidates.iter().any(|c| c.id == **id))
+                .filter(|id| {
+                    !t.candidates.iter().any(|c| c.id == **id)
+                        && !t
+                            .expansion
+                            .as_ref()
+                            .is_some_and(|e| e.candidates.iter().any(|c| c.id == **id))
+                })
                 .cloned()
                 .collect(),
             None => Vec::new(),
@@ -509,12 +522,13 @@ impl Run {
                         "missing or unexpected trace"
                     );
                     if let Some(trace) = &phase.trace {
+                        let added = graph::validate_expansion(strategy, trace, o)?;
                         ensure!(
                             trace.linear_executed
                                 && trace.limit == o.limit
                                 && trace.discovered_count
                                     == trace.excluded_count + trace.candidates.len()
-                                && trace.candidates.iter().filter(|c| c.credited).count()
+                                && trace.candidates.iter().filter(|c| c.credited).count() + added
                                     == ids.len(),
                             "incomplete trace"
                         );
@@ -532,7 +546,11 @@ impl Run {
                             ensure!(
                                 c.assessment.is_some()
                                     == (c.rank.is_some()
-                                        && matches!(strategy, TrialStrategy::Qualification(_)))
+                                        && matches!(
+                                            strategy,
+                                            TrialStrategy::Qualification(_)
+                                                | TrialStrategy::Combined
+                                        ))
                                     && c.assessment.is_some_and(|a| !a.accepted)
                                         == (c.disposition == Disposition::Unsupported),
                                 "missing or inconsistent support assessment"
@@ -561,7 +579,7 @@ impl Run {
                                 );
                             }
                         }
-                        for (slot, id) in ids.iter().enumerate() {
+                        for (slot, id) in ids.iter().take(ids.len() - added).enumerate() {
                             ensure!(
                                 trace.candidates.iter().any(|c| &c.id == id
                                     && c.disposition == Disposition::Served
