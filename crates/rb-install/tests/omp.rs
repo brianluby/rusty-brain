@@ -43,6 +43,44 @@ fn extension(root: &Path) -> PathBuf {
     root.join(".omp/extensions/rusty-brain.ts")
 }
 
+#[cfg(unix)]
+#[test]
+fn passive_extension_requires_safe_current_owned_source_at_launch() {
+    use rb_config::layout::{inspect_omp, Asset};
+    use sha2::{Digest, Sha256};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let bin = root.join("hooks \"quoted\";");
+    run_install(&installers(), &bin, &scope(&root), false);
+    assert_eq!(inspect_omp(&root).unwrap(), Asset::Target(bin));
+    assert_eq!(
+        inspect_omp(&nested).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let path = extension(&root);
+    let source = fs::read_to_string(&path).unwrap();
+    let body = format!("{}\n// old", source.split_once('\n').unwrap().1);
+    fs::write(
+        &path,
+        format!(
+            "// rusty-brain-owned-asset:v1 sha256={:x}\n{body}",
+            Sha256::digest(&body)
+        ),
+    )
+    .unwrap();
+    assert_eq!(inspect_omp(&root).unwrap(), Asset::Stale);
+    fs::write(&path, format!("{source}tampered")).unwrap();
+    assert_eq!(inspect_omp(&root).unwrap(), Asset::Drift);
+    fs::create_dir_all(nested.join(".omp/extensions")).unwrap();
+    std::os::unix::fs::symlink(path, extension(&nested)).unwrap();
+    assert_ne!(
+        inspect_omp(&nested).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
 #[test]
 fn project_install_is_idempotent_and_uninstall_preserves_neighbors() {
     let project = tempfile::tempdir().unwrap();

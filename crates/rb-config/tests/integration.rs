@@ -24,6 +24,70 @@ use tempfile::TempDir;
 // Serialise all tests that touch process-global env vars.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn project_doctor_rejects_untrusted_config_and_preserves_precedence() {
+    use rb_config::{EffectiveConfig, EMBED_BACKEND_ENV};
+    let _lock = ENV_LOCK.lock().unwrap();
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let vars = [
+        "XDG_CONFIG_HOME",
+        SOCKET_ENV,
+        DB_ENV,
+        EMBED_BACKEND_ENV,
+        rb_config::LOCAL_MODEL_ENV,
+    ];
+    let saved = vars.map(std::env::var_os);
+    std::env::set_var("XDG_CONFIG_HOME", &root);
+    std::env::set_var(SOCKET_ENV, "socket-env");
+    std::env::set_var(DB_ENV, "   ");
+    std::env::set_var(EMBED_BACKEND_ENV, " local ");
+    std::env::remove_var(rb_config::LOCAL_MODEL_ENV);
+    let config = rb_config::config_file_path().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "socket_path='socket-file'\ndb_path='db-file'\n[embed]\nbackend='unused'\n",
+    )
+    .unwrap();
+    let (effective, sources) = EffectiveConfig::inspect().unwrap();
+    assert_eq!(effective.socket_path, Path::new("socket-env"));
+    assert_eq!(effective.db_path, Path::new("db-file"));
+    assert_eq!(effective.embed_backend.as_deref(), Some("local"));
+    assert_eq!(
+        (
+            sources.socket,
+            sources.database,
+            sources.backend,
+            sources.local_model
+        ),
+        ("environment", "config", "environment", "default")
+    );
+    for bad in ["secret-canary = [".to_owned(), " ".repeat(1_048_577)] {
+        std::fs::write(&config, bad).unwrap();
+        let err = EffectiveConfig::inspect().unwrap_err().to_string();
+        assert!(!err.contains("secret-canary") && !err.contains(root.to_str().unwrap()));
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert!(EffectiveConfig::inspect().is_err());
+    std::fs::remove_dir(&config).unwrap();
+    #[cfg(unix)]
+    {
+        let file = root.join("valid");
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(file, &config).unwrap();
+        assert!(EffectiveConfig::inspect().is_err());
+    }
+    for (key, previous) in vars.into_iter().zip(saved) {
+        if let Some(value) = previous {
+            std::env::set_var(key, value);
+        } else {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Constant surface: names must never silently change (would break the protocol
 // between daemon, CLI, and hooks).

@@ -12,8 +12,24 @@ fn main() -> ExitCode {
     if let Some(exit_code) = rusty_brain::client::run_internal_startup_log_collector() {
         return exit_code;
     }
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        // Clap diagnostics can echo invalid values, including secrets and escapes.
+        if err.use_stderr() && std::env::args_os().any(|arg| arg == "--project") {
+            eprintln!("Invalid project arguments. See 'init --help' or 'doctor --help'.");
+            std::process::exit(2);
+        }
+        err.exit()
+    });
+    if let Some(result) = rusty_brain::run::project_command(&cli) {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     init_logging();
-    let cli = Cli::parse();
 
     // Resolve the namespace synchronously BEFORE the runtime exists: detection
     // shells out to git and reads `CLAUDE.md`, which must not run on a tokio

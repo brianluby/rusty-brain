@@ -103,7 +103,7 @@ try {
   };
   await event("session_start");
   live.push(...branch);
-  // Synthetic result bodies through the real installed bridge and hooks. Check
+  // Synthetic result bodies through the source bridge and real hooks. Check
   // scratch before the first fold, then query edges including archived rows.
   const seeds: string[] = [];
   for (const label of ["lookup one", "lookup two", "lookup three", "decoy"]) {
@@ -129,7 +129,8 @@ try {
   await lookup("rusty_brain.get", { memory: { id: decoy } }, true);
   await lookup("rusty_brain.get", { memory: { id: decoy }, truncated: true });
   const cache = resolve(root, "rusty-brain");
-  const files = (await readdir(cache)).filter(name => name.startsWith("scratch-") && name.endsWith(".json"));
+  const scratchFiles = async () => (await readdir(cache)).filter(name => name.startsWith("scratch-v2-omp-") && name.endsWith(".json"));
+  const files = await scratchFiles();
   assert.equal(files.length, 1);
   const raw = await Bun.file(resolve(cache, files[0])).text();
   assert.doesNotMatch(raw, /private-query|private-response|lookup-1/);
@@ -498,13 +499,14 @@ try {
     // Reverse the Claude lifecycle: CLI creates A, OMP reads it via MCP, MCP replaces it with B.
     const key = "database/production";
     await writeFile(resolve(root, "db.rs"), '// production backends\nfn postgres() {\n    connect("postgres");\n}\n\nfn embedded() {\n    connect("sqlite");\n}\n');
-    const rationale = "Concurrent writers need row locks";
+    const rationale = `Concurrent writers need row locks; unrelated example ${decoy}`;
     const create = ["--json", "decision", "write", "Database/Production", "Use PostgreSQL", "--rationale", rationale,
       "--file", "db.rs:2-4", "--request-id", "create-pg"];
     const receipt = await run(...create);
     assert.ok(object(receipt) && typeof receipt.id === "string" && receipt.replay === false);
     const a = receipt.id;
     assert.deepEqual(await run(...create), { id: a, replay: true });
+    const earlier = new Set(await scratchFiles());
     deliverySession = "omp-database";
     deliveryBranch = [];
     await deliver("session_start");
@@ -527,6 +529,11 @@ try {
       content: [{ type: "text", text: JSON.stringify(current) }],
       details: { serverName: "rusty-brain", mcpToolName: "decision_get", structuredContent: current },
     });
+    const pending = (await scratchFiles()).filter(name => !earlier.has(name));
+    assert.equal(pending.length, 1);
+    const beforeFold = await Bun.file(resolve(cache, pending[0])).json();
+    assert.deepEqual(beforeFold.read_set.map(({id, channel}: {id: string; channel: string}) => [id, channel]), [[a, "recalled"]]);
+    assert.ok(!JSON.stringify(beforeFold).includes(decoy));
     const change = "Correction: database/production: use SQLite for the embedded deployment";
     deliveryBranch.push(entry("goal", "user", "Implement database failover checks"), entry("correction", "user", change));
     await deliver("session_shutdown");
@@ -586,6 +593,9 @@ try {
     const newImpact = await run("--json", "decision", "impact", b);
     assert.ok(object(newImpact));
     assert.deepEqual(newImpact.items, []);
+    const recalled = await run("--json", "recall", "Implement database failover checks", "--tags", "session-summary");
+    assert.ok(Array.isArray(recalled) && recalled.some((hit: unknown) => object(hit) && note(hit.memory)
+      && hit.memory.id === summary.id && hit.dependency_review === true));
   } finally {
     db.close();
   }

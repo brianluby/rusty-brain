@@ -195,6 +195,46 @@ cargo build --release
 # binaries: target/release/rusty-brain  (+ rusty-brain-hooks, rusty-brain-install)
 ```
 
+### Check a checkout before connecting agents
+
+Use a trusted current CLI by absolute path if the copy on `PATH` lacks these
+commands. A matching version string is not evidence of feature parity.
+
+```bash
+rusty-brain init --project                         # offline, not a seed import
+rusty-brain init --project --name team-api --compare ../other --previous-name old-api
+rusty-brain doctor --project --json                # inspect an existing service only
+```
+
+Preview distinguishes the effective project from detection without overrides,
+the committed identity from staged and local changes, and the prediction after
+manual commit. Supply up to 16 checkouts and 16 previous names. Equal names can
+share memory (including forks); different names can strand history. These are
+risks, not a search of your stored projects. Verify whether sharing is intended.
+Use separate protected stores, sockets and OS access for separate trust domains.
+
+`doctor --project` reports `ok`, `warn`, `fail`, `unknown` and `skipped` checks.
+A zero exit means **no hard failure**, not readiness. The audit runs trusted
+local Git probes, not binaries found on PATH. It checks private paths and, only
+for explicit or established project identity, makes one bounded same-user
+probe. An older daemon can report no coverage; that is not zero pending work.
+The deterministic provider is non-semantic. Remote enrichment can disclose
+content even with local embeddings. See [host checks](docs/AGENTS.md#troubleshooting).
+
+Before switching live scopes, verify recovery under each **original** namespace
+as described below. With overrides cleared, `rusty-brain init --project --apply
+--name team-api` creates only a missing `.rusty-brain.toml` at the verified Git
+worktree root. It neither replaces an existing file nor stages it. Review and
+commit the file yourself. Until committed it is pending, even if staged. Check
+again in each branch and linked worktree, restart MCP and check each hook launch
+context. Installation scope is separate. Neither project command moves memories,
+accepts a local pin or runs plain `init`.
+
+To back out, remove only the verified unchanged new untracked file; otherwise
+undo staging or revert the commit manually. Recheck resolution and restart clients.
+Use `--namespace old-api` on the original store for prior history. If publication
+was uncertain, inspect both the target and worktree before doing anything else.
+
 ### Use the CLI
 
 Client commands auto-start the daemon on first use (and connect to it thereafter),
@@ -291,6 +331,25 @@ rusty-brain restore --recovery "$BACKUP"
 # add --json to any command for machine-readable output
 rusty-brain recall "sqlite" --json
 ```
+
+**Before upgrading binaries on existing data:**
+
+1. Quiesce hosts, autostart clients, daemons and other SQLite users. Preserve
+   matching old executables and settings plus a verified, private, consistent
+   offline copy of the **whole** store including required sidecars. Never copy
+   just a live database file. Verify the old build on a disposable clone with
+   its own socket and DB. Stop if consistency or rollback is uncertain.
+2. Rehearse the new build on a different disposable copy. Normal startup can
+   migrate it; the backup reader accepts only checksum-contiguous schema prefixes
+   019–022. For older stores use the supported upgrade path on the copy first.
+   Do not assume the old binary can create or restore v2.
+3. With a supported schema, take a private v2 JSON backup per affected namespace.
+   With services stopped, rehearse both `restore --recovery FILE --dry-run` and
+   `restore --recovery FILE` on fresh isolated targets under the matching original
+   namespace and model. Check data, history and restrictions. One namespace or a
+   portable export cannot replace whole-store rollback. For rollback restore the
+   offline copy and its matching tools/settings, never run an old writer against
+   migrated state.
 
 **Choose the right copy.** `export` reads the active records in one local
 SQLite snapshot, without the daemon's ordinary list or message-size limits.
@@ -591,14 +650,21 @@ good real-world recall. For meaningful semantic recall, configure a real provide
 | Voyage API | set `VOYAGE_API_KEY` | Remote HTTP embeddings (`voyage-3-lite`, dim 512). |
 | Local ONNX | build `--features local`, then set `RB_EMBED_BACKEND=local` | Downloads `all-MiniLM-L6-v2` (dim 384) on first use via `fastembed`, at a pinned Hugging Face revision with SHA-256-checked files; inputs truncate at 512 tokens. Loading fails closed on a hash mismatch. |
 
+A binary upgrade does **not** authorize a change of embedding space. Rehearse any
+provider switch separately on a disposable copy, obtain explicit approval for
+all affected projects and any network disclosure, and verify whole-store rollback
+first. Project coverage is not a whole-store completion check. A verified local
+cache does not prove model loading, inference or usefulness.
+
 The embedding dimension AND model identity are fixed at first daemon init and checked
 fail-closed on every startup (vector reads are length-checked too); switching
 providers — or models, even at the same dimension — against an existing database
-refuses to run rather than silently mix vector spaces. For a deliberate model or
-dimension swap, stop all daemons and unmanaged SQLite clients sharing the database
-and take a database backup. Restart with `rusty-brain serve --accept-model-change`
-(or use `RB_ACCEPT_MODEL_CHANGE=1` for auto-start), then unset the environment
-opt-in. Acceptance atomically replaces only the derived vector index and model/
+refuses to run rather than silently mix vector spaces. Prefer rehearsing local
+MiniLM separately before considering remote disclosure. For an approved switch,
+quiesce all clients, daemons and unmanaged SQLite users as above. After verifying
+rollback, explicitly start once with `rusty-brain serve --accept-model-change`.
+Clear any `RB_ACCEPT_MODEL_CHANGE` opt-in before ordinary use. Acceptance
+atomically replaces only the derived vector index and model/
 dimension markers, preserving memory IDs, authored state, anchors, links and history.
 Run `rusty-brain reembed` repeatedly until **scanned=0**; skipped rows remain pending
 and need their underlying error fixed before retrying. Recall can be incomplete
@@ -730,10 +796,10 @@ Current agent capability matrix:
 
 | Agent | Adapter | Capture | Retrieval | Config | Scorecard | Lifecycle source / limitation |
 |---|---|---|---|---|---|---|
-| `claude-code` | stable | supported | supported | supported | unsupported | Fixture-backed `SessionEnd` lifecycle under `crates/rb-hooks/tests/fixtures/claude_code/`; its scorecard runner is retired. |
-| `omp` | experimental | supported | supported | supported | supported | Project-local native extension; OMP 18.2.4 Luna/Terra probes verify prompt recall, native write capture, and shutdown folding. Global install is unsupported; [bounded evidence](docs/eval/omp-extension-verification.json). |
-| `codex` | experimental | partial | unsupported | partial | unsupported | `Stop` remains a no-op boundary until real fixtures prove a checkpoint or terminus; `apply_patch` capture is live-fixture-verified ([openai/codex#16732](https://github.com/openai/codex/issues/16732) shipped in Codex 0.123.0). |
-| `opencode` | experimental | supported | unsupported | unsupported | unsupported | `session.idle` folds via canonical `SessionCheckpoint`; bash and `apply_patch` file-edit capture are fixture-backed. Installer/plugin support is deferred. |
+| `claude-code` | stable | supported | supported | supported | unsupported | Recorded `SessionEnd` lifecycle; ownership controls are synthetic, not live decision-delivery proof. Its scorecard runner is retired. |
+| `omp` | experimental | supported | supported | supported | supported | Project-local extension; no native compaction callback. OMP 18.2.4 Luna/Terra probes cover prompt recall, write capture and shutdown, not other versions. [Evidence](docs/eval/omp-extension-verification.json). |
+| `codex` | experimental | partial | unsupported | partial | unsupported | 0.144.1 patch fixtures verify file capture; `Stop` does nothing. `PreCompact` can checkpoint if delivered; ordinary fold and prompt delivery remain unverified. |
+| `opencode` | experimental | partial | unsupported | unsupported | unsupported | Directory-bound adapter replay only. The patch example is derived; repeated idle can checkpoint but plugin discovery, installation and prompt delivery remain unverified. |
 | `gemini` | experimental | partial | unsupported | partial | unsupported | Native `SessionEnd` remains canonical `Stop`; terminus mapping is descoped from the cross-CLI track. |
 | `hermes` | discovery | unknown | unknown | unknown | unsupported | Discovery-gated; no hook names or config paths are hard-coded. |
 

@@ -84,7 +84,9 @@ pub use review::{
     REVIEW_MAX_SNOOZE_DAYS, REVIEW_MEMBER_SUMMARY_CHARS, REVIEW_MIN_THRESHOLD, REVIEW_STALE_DAYS,
 };
 pub use staleness::{evaluate_staleness, staleness_reason, RepoSnapshot, StaleReason};
-pub use stats::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};
+pub use stats::{
+    FeedbackTotals, GrowthBucket, MemoryStats, ProjectCoverage, ProjectReadiness, TopRecalled,
+};
 pub use trust_class::{derive_trust_class, CaptureEvidence, TrustClass};
 pub use validate::{normalize_choice_key, validate_confidence, validate_importance};
 

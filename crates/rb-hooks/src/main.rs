@@ -23,7 +23,7 @@ use rb_agents::{AutoStart, DaemonClient};
 use rb_agents::{HookEvent, HookResult};
 
 use crate::cli::Args;
-use crate::scratch::Scratch;
+use crate::scratch::{Scratch, ScratchError};
 
 /// Cooperative connect+capture budget, NOT a whole-process wall-clock deadline.
 /// Blocking filesystem work and preprocessing are outside this guarantee.
@@ -82,9 +82,43 @@ fn run() -> serde_json::Value {
     let raw = io::read_stdin_json();
     let ctx = cli.parse_input(&raw);
 
-    // Namespace detection runs OFF the async runtime (it shells out to git and
-    // reads files). detect_namespace never panics; degrades to Global.
+    let skip = || cli.render_output(&continue_result());
+    let binding = args.agent == rb_agents::AgentId::Omp
+        && matches!(&ctx.event, HookEvent::Other(name) if name == "project_binding");
+    if !binding && matches!(ctx.event, HookEvent::Other(_) | HookEvent::Stop { .. }) {
+        return skip();
+    }
+    let Some(session) = ctx.session_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return skip();
+    };
+    // A missing checkout would otherwise select an unrelated project by basename.
+    if !ctx.cwd.is_absolute() || !ctx.cwd.is_dir() {
+        return skip();
+    }
+    // Resolve exactly once off-runtime. Even an explicit "global" is a named
+    // project; the implicit Global fallback cannot own native events.
     let namespace = detect_namespace(&ctx.cwd);
+    let rb_types::Namespace::Project(name) = &namespace else {
+        return skip();
+    };
+    if raw
+        .get("expected_namespace")
+        .is_some_and(|expected| expected.as_str() != Some(name.as_str()))
+    {
+        return skip();
+    }
+    if binding {
+        return serde_json::json!({"continue": true, "namespace": name});
+    }
+    let scratch = match Scratch::for_session(&cache::cache_dir(), args.agent, &namespace, session) {
+        Ok(scratch) => Some(scratch),
+        Err(ScratchError::Legacy) => {
+            eprintln!("rusty-brain: legacy session state; finish with matching old hooks or start a new session ID");
+            return skip();
+        }
+        Err(ScratchError::Unavailable) if capture::can_prepare_without_scratch(&ctx.event) => None,
+        Err(ScratchError::Unavailable) => return skip(),
+    };
 
     // Resolve daemon paths through rb-config (one truth with daemon + CLI). In
     // a degenerate environment (no HOME/XDG at all) the socket is unresolvable:
@@ -115,16 +149,6 @@ fn run() -> serde_json::Value {
         }
         _ => None,
     };
-
-    // Per-session capture scratch (W3.1): keyed by session id, namespace-isolated.
-    // Absent when the event carries no session id — capture then no-ops. The
-    // scratch is the sole capture-dedup mechanism (it coalesces exact repeats);
-    // no separate dedup window straddles its per-session reset boundary.
-    let scratch = ctx
-        .session_id
-        .as_deref()
-        .filter(|sid| !sid.trim().is_empty())
-        .map(|sid| Scratch::for_session(&namespace, sid));
 
     // Build a runtime; if that fails, fail open.
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -186,7 +210,7 @@ fn run() -> serde_json::Value {
     // drift on memories that were NOT injected still reaches the review
     // queue. Never waited on; a failure to launch is ignored. Only when this
     // hook reached a daemon: the pass must not be what starts one.
-    if launches_anchor_pass(daemon_reached, &ctx.event) {
+    if scratch.is_some() && launches_anchor_pass(daemon_reached, &ctx.event) {
         let db = db_path().ok();
         if let Err(e) = rb_agents::spawn_anchor_verify(
             &daemon_bin(),

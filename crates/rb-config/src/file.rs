@@ -278,6 +278,44 @@ pub fn load_file_config() -> Result<LoadedFileConfig> {
     }
 }
 
+/// Passive inspection only: no symlink components, special files or prefix parsing.
+pub fn read_inspection_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Read};
+    const LIMIT: u64 = 1024 * 1024;
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| ErrorKind::InvalidInput)?;
+    let file = crate::anchor_verify::open_relative(&std::fs::File::open("/")?, relative, false)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    let n = file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if n as u64 != meta.len() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(text)
+}
+
+pub(crate) fn inspect_config() -> Result<LoadedFileConfig> {
+    let Ok(path) = config_file_path() else {
+        return Ok(LoadedFileConfig::default());
+    };
+    match read_inspection_file(&path) {
+        Ok(text) => {
+            let (config, warnings) = parse_file_config(&text, &path)?;
+            Ok(LoadedFileConfig {
+                config,
+                warnings,
+                source: Some(path),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadedFileConfig::default()),
+        Err(_) => Err(Error::Io("configuration unavailable".into())),
+    }
+}
+
 /// Pure parsing core (injected text + path so tests never touch the real
 /// config). Unknown keys warn and are ignored; malformed TOML and wrong-typed
 /// values fail closed naming `source`.

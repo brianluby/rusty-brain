@@ -93,6 +93,26 @@ fn readme_matrix_matches_capability_source_of_truth() {
             row.len()
         );
 
+        let qualifications: &[&str] = match capability.agent {
+            "claude-code" => &["synthetic"],
+            "omp" => &["compaction"],
+            "codex" => &["precompact"],
+            "opencode" => &["adapter", "derived"],
+            _ => &[],
+        };
+        for term in qualifications {
+            assert!(
+                row[6].to_ascii_lowercase().contains(term),
+                "README {want_id} lacks {term}"
+            );
+            assert!(
+                capability
+                    .limitations
+                    .iter()
+                    .any(|note| note.to_ascii_lowercase().contains(term)),
+                "{want_id} limitations lack {term}"
+            );
+        }
         let expect = [
             adapter_status_token(capability.adapter_status),
             support_level_token(capability.capture),

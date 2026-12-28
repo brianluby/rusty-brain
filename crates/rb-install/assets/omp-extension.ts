@@ -13,7 +13,9 @@ const MAX_PLACEBO_SOURCE_BYTES = 4 * 1024 * 1024;
 
 type JsonObject = Record<string, unknown>;
 type SessionState = {
-  anonymous: boolean;
+  cwd: string;
+  namespace?: string;
+  ownershipEpoch: number;
   boundary?: Boundary;
   id: string;
   tail: Promise<void>;
@@ -72,9 +74,20 @@ function samePath(branch: Branch, boundary: Boundary): boolean {
     && (!boundary.last || branchId(branch, boundary.last.order) === boundary.last.id);
 }
 
-function isDelegated(context: ExtensionContext): boolean {
-  const manager = context.sessionManager as { getHeader?: () => unknown };
-  return objectValue(manager.getHeader?.())?.forkTrigger === "task";
+function ownsSession(context: ExtensionContext, event: unknown, id: string, cwd: string): boolean {
+  try {
+    const manager = context.sessionManager as { getHeader?: () => unknown };
+    const raw = manager.getHeader?.();
+    const header = objectValue(raw);
+    if (context.cwd !== cwd || context.sessionManager.getSessionId() !== id
+      || (raw !== undefined && (!header || ("id" in header && header.id !== id)))) return false;
+    return [objectValue(event), header].every(part => !part || (
+      ["session_id", "sessionID", "sessionId"].every(key => !(key in part) || part[key] === id)
+      && ["cwd", "directory"].every(key => !(key in part) || part[key] === cwd)
+      && ["isSidechain", "is_sidechain", "delegated"].every(key => !(key in part) || part[key] === false)
+      && part.agent_id == null && part.agentId == null && part.forkTrigger !== "task"
+    ));
+  } catch { return false; }
 }
 
 const hostTags = [
@@ -167,7 +180,7 @@ function transcript(context: ExtensionContext, state: SessionState): string {
   try {
     const branch = context.sessionManager.getBranch();
     const boundary = state.boundary;
-    if (!boundary || state.anonymous || !samePath(branch, boundary)) {
+    if (!boundary || !samePath(branch, boundary)) {
       state.boundary = snapshot(branch);
       return JSON.stringify({ capture_window: { ...header, coverage: "unavailable", reason: "ownership" } });
     }
@@ -244,12 +257,23 @@ async function readBounded(reader: ReadableStreamDefaultReader<Uint8Array>, limi
 }
 
 // Never erase a failure or clipping signal while projecting native blocks.
-function validLookupPart(part: JsonObject): boolean {
+function validLookupPart(part: JsonObject, operation: string, state: SessionState, depth = 0): boolean {
+  if (depth > 6) return false;
   return ["is_error", "isError", "truncated", "isTruncated", "is_truncated", "partial"]
       .every(key => part[key] === undefined || part[key] === false)
     && ["success", "complete", "content_complete"].every(key => part[key] === undefined || part[key] === true)
     && ["exitCode", "exit_code"].every(key => part[key] === undefined || part[key] === 0)
-    && part.error == null && part.abstained == null && !objectValue(part.meta)?.truncation
+    && part.error == null && part.abstained == null
+    && part.truncation == null
+    && ["serverName", "server_name", "server"].every(key => part[key] === undefined
+      || (typeof part[key] === "string" && /^rusty[-_]?brain$/i.test(part[key])))
+    && ["mcpToolName", "mcp_tool_name"].every(key => part[key] === undefined || part[key] === operation)
+    && ["session_id", "sessionID", "sessionId"].every(key => !(key in part) || part[key] === state.id)
+    && ["cwd", "directory"].every(key => !(key in part) || part[key] === state.cwd)
+    && ["meta", "metadata", "details"].every(key => {
+      const meta = objectValue(part[key]);
+      return part[key] === undefined || (!!meta && validLookupPart(meta, operation, state, depth + 1));
+    })
     && !["holder", "choice_key", "reason", "status"].some(key => key in part);
 }
 
@@ -261,35 +285,53 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
   const placebo = placeboSource !== undefined;
   const forbidden = (process.env.RB_SCORECARD_FORBIDDEN ?? "").split("\n").filter(Boolean);
   const sessions = new Map<string, SessionState>();
-  const anonymousIds = new WeakMap<object, string>();
+  const anonymous = new WeakSet<object>();
   let receipts: Promise<void> = Promise.resolve();
+  let launch: SessionState | undefined;
+  let activeCwd: string | undefined;
+  let generation = 0;
 
-  function stateFor(context: ExtensionContext, resetAnonymous = false): SessionState {
-    let id: unknown;
+  function stateFor(context: ExtensionContext, event: unknown, transition = false): SessionState | undefined {
     try {
-      id = context.sessionManager.getSessionId();
-    } catch {
-      // Some hosts cannot expose an ID yet. Never merge them into an "unknown" session.
-    }
-    const anonymous = typeof id !== "string" || !id.trim();
-    if (anonymous) {
-      id = resetAnonymous ? undefined : anonymousIds.get(context.sessionManager);
-      if (!id) {
-        id = randomUUID();
-        anonymousIds.set(context.sessionManager, id as string);
+      const manager = context.sessionManager;
+      // A missing identity is local to this manager; never mint a native session ID.
+      const wasAnonymous = anonymous.has(manager);
+      anonymous.add(manager);
+      const cwd = context.cwd;
+      if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0")) return;
+      const id = manager.getSessionId();
+      if (typeof id !== "string" || !id || id.trim() !== id || /[\x00-\x1f\x7f]/.test(id)
+        || !ownsSession(context, event, id, cwd)) return;
+      const switched = activeCwd !== undefined && cwd !== activeCwd;
+      if (!transition && switched) return;
+      anonymous.delete(manager);
+      activeCwd = cwd;
+      const key = cwd + "\0" + id;
+      let state = sessions.get(key);
+      if (!state) {
+        state = { id, cwd, ownershipEpoch: 0, tail: Promise.resolve(), placeboInvocation: 0, closed: false, startup: "unrequested" };
+        sessions.set(key, state);
       }
-    }
-    const key = id as string;
-    let state = sessions.get(key);
-    if (!state) {
-      state = { id: key, anonymous, tail: Promise.resolve(), placeboInvocation: 0, closed: false, startup: "unrequested" };
-      sessions.set(key, state);
-    }
-    return state;
+      // Do not inherit a previous branch across a gap in host identity.
+      if (wasAnonymous || switched) state.boundary = undefined;
+      launch ??= state;
+      return state;
+    } catch { return; }
   }
 
-  function enqueue<T>(state: SessionState, operation: () => Promise<T>): Promise<T | undefined> {
-    const result = state.tail.then(operation).catch(() => undefined);
+  function enqueue<T>(state: SessionState, operation: (deadline: number, epoch: number) => Promise<T>): Promise<T | undefined> {
+    const deadline = Date.now() + HOOK_TIMEOUT_MS;
+    // Begin resolution at callback admission, not after a previous tool drains.
+    const binding = placebo ? undefined : resolveProject(state, deadline);
+    const epoch = state.ownershipEpoch;
+    const result = state.tail.then(async () => {
+      if (binding) {
+        const namespace = await binding;
+        if (!revalidate(state, namespace, epoch)) return undefined;
+        state.namespace ??= namespace;
+      }
+      return operation(deadline, epoch);
+    }).catch(() => undefined);
     state.tail = result.then(() => undefined);
     return result;
   }
@@ -317,36 +359,60 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
     return receipts;
   }
 
-  async function invokeHook(envelope: JsonObject, cwd: string): Promise<{ message?: string; prepared: boolean } | undefined> {
+  function revalidate(state: SessionState, namespace: string | undefined, epoch: number): boolean {
+    // A superseded probe must not invalidate the newer owner of this cwd.
+    if (state.ownershipEpoch !== epoch) return false;
+    // The manager can reuse a branch across namespace changes without changing cwd.
+    // Invalidate both stored windows and already-queued transcript snapshots.
+    for (const session of sessions.values()) {
+      if (session.cwd === state.cwd && (!namespace || (session.namespace && session.namespace !== namespace))) {
+        session.boundary = undefined;
+        session.ownershipEpoch++;
+      }
+    }
+    return !!namespace && (!state.namespace || state.namespace === namespace);
+  }
+
+  async function resolveProject(state: SessionState, deadline: number): Promise<string | undefined> {
+    const result = await invokeHook({ type: "project_binding" }, state, Math.min(deadline, Date.now() + 1000));
+    return result?.namespace;
+  }
+
+  async function invokeHook(envelope: JsonObject, state: SessionState, deadline: number): Promise<{ message?: string; prepared?: boolean; namespace?: string } | undefined> {
     // Defined-but-empty placebo configuration is still a control arm: never run hooks.
-    if (placebo) return undefined;
+    const preflight = envelope.type === "project_binding";
+    const timeout = deadline - Date.now();
+    if (placebo || timeout <= 0 || (!preflight && !state.namespace)) return undefined;
     let killChild: (() => void) | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let timer: NodeJS.Timeout | undefined;
     try {
-      const stdin = new TextEncoder().encode(JSON.stringify(envelope));
+      const stdin = new TextEncoder().encode(JSON.stringify({
+        ...envelope, cwd: state.cwd, session_id: state.id, expected_namespace: preflight ? undefined : state.namespace,
+      }));
       if (stdin.byteLength > MAX_INPUT_BYTES) return undefined;
       const spawned = Bun.spawn([hooksBinary, "--agent", "omp"], {
-        cwd,
+        cwd: state.cwd,
         env: process.env,
         stdin,
         stdout: "pipe",
         stderr: "ignore",
-        timeout: HOOK_TIMEOUT_MS,
+        timeout,
         killSignal: "SIGKILL",
       });
       killChild = () => spawned.kill("SIGKILL");
       reader = spawned.stdout.getReader();
       const output = Promise.all([spawned.exited, readBounded(reader, MAX_OUTPUT_BYTES)]);
       // Also bound inherited stdout pipes: a descendant can outlive the hook process.
-      const deadline = new Promise<undefined>((resolve) => {
-        timer = setTimeout(() => resolve(undefined), HOOK_TIMEOUT_MS);
-      });
-      const result = await Promise.race([output, deadline]);
+      const expired = Promise.withResolvers<undefined>();
+      timer = setTimeout(() => expired.resolve(undefined), timeout);
+      const result = await Promise.race([output, expired.promise]);
       if (!result || result[0] !== 0 || !result[1].trim()) return undefined;
       const response = objectValue(JSON.parse(result[1]));
       if (!response || response.continue !== true
         || (response.message !== undefined && typeof response.message !== "string")) return undefined;
+      if (preflight) return typeof response.namespace === "string" && response.namespace.trim()
+        ? { namespace: response.namespace } : undefined;
       return { message: response.message as string | undefined, prepared: response.prepared === true };
     } catch {
       return undefined;
@@ -391,10 +457,11 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
     return forbidden.some((token) => padding.includes(token)) ? undefined : padding;
   }
 
-  async function start(context: ExtensionContext, source: string, resetAnonymous: boolean): Promise<void> {
+  async function start(context: ExtensionContext, event: unknown, source: string): Promise<void> {
     try {
-      if (isDelegated(context)) return;
-      const state = stateFor(context, resetAnonymous);
+      const state = stateFor(context, event, true);
+      if (!state) return;
+      generation++;
       state.closed = false;
       try {
         const branch = context.sessionManager.getBranch();
@@ -404,45 +471,43 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
           state.boundary = snapshot(branch);
         }
       } catch { state.boundary = undefined; }
-      if (source === "tree") source = "resume";
-      const cwd = context.cwd;
-      await enqueue(state, async () => {
-        if (source === "startup") {
-          if (state.startup === "unrequested") state.startup = "pending";
-        } else {
-          state.startup = "suppressed";
-          await invokeHook({ type: "session_start", source, cwd, session_id: state.id }, cwd);
-        }
+      // Remember the startup intent even if this callback cannot resolve the project.
+      if (source === "startup") {
+        if (state.startup === "unrequested") state.startup = "pending";
+      } else {
+        state.startup = "suppressed";
+      }
+      await enqueue(state, async (deadline) => {
+        if (source !== "startup") await invokeHook({ type: "session_start", source: "resume" }, state, deadline);
       });
     } catch {
       // Hosts can dispose session context while lifecycle events are being delivered.
     }
   }
 
-  async function captureBoundary(context: ExtensionContext, close: boolean): Promise<void> {
+  async function captureBoundary(context: ExtensionContext, event: unknown, close: boolean): Promise<void> {
     try {
-      const state = stateFor(context);
-      if (state.closed || isDelegated(context)) return;
+      const state = stateFor(context, event);
+      if (!state || state.closed) return;
       if (close) state.closed = true;
-      const cwd = context.cwd;
       // Snapshot before awaiting captures: the host can change active session meanwhile.
       const transcriptJsonl = placebo ? "" : transcript(context, state);
       const pending = close ? [...sessions.values()].map((session) => session.tail) : [];
-      await enqueue(state, async () => {
+      await enqueue(state, async (deadline) => {
         await Promise.all(pending);
         await receipts;
         await invokeHook({
           type: close ? "session_shutdown" : "session_checkpoint",
           reason: close ? "shutdown" : "session_transition",
-          cwd, session_id: state.id, transcript_jsonl: transcriptJsonl,
-        }, cwd);
+          transcript_jsonl: transcriptJsonl,
+        }, state, deadline);
       });
     } catch {
       // Capture is advisory, including when a transition is cancelled by another extension.
     }
   }
 
-  pi.on("session_start", async (_event, context) => {
+  pi.on("session_start", async (event, context) => {
     // Cold --resume emits session_start too; retained conversation is not a fresh startup.
     let source = "resume";
     try {
@@ -455,38 +520,47 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
       });
       source = retained ? "resume" : "startup";
     } catch { /* Missing history cannot establish a fresh startup. */ }
-    return start(context, source, true);
+    return start(context, event, source);
   });
-  pi.on("session_switch", async (_event, context) => start(context, "resume", true));
-  pi.on("session_branch", async (_event, context) => start(context, "resume", true));
-  pi.on("session_tree", async (_event, context) => start(context, "tree", false));
-  pi.on("session_before_switch", async (_event, context) => captureBoundary(context, false));
-  pi.on("session_before_branch", async (_event, context) => captureBoundary(context, false));
-  pi.on("session_before_tree", async (_event, context) => captureBoundary(context, false));
+  pi.on("session_switch", async (event, context) => start(context, event, "resume"));
+  pi.on("session_branch", async (event, context) => start(context, event, "resume"));
+  pi.on("session_tree", async (event, context) => start(context, event, "tree"));
+  pi.on("session_before_switch", async (event, context) => captureBoundary(context, event, false));
+  pi.on("session_before_branch", async (event, context) => captureBoundary(context, event, false));
+  pi.on("session_before_tree", async (event, context) => captureBoundary(context, event, false));
 
   pi.on("before_agent_start", async (event, context) => {
-    const state = stateFor(context);
-    try { if (state.closed || isDelegated(context)) return undefined; } catch { return undefined; }
-    const cwd = context.cwd;
-    return enqueue(state, async () => {
+    const state = stateFor(context, event);
+    if (!state || state.closed) return undefined;
+    let prompt: string;
+    try { prompt = event.prompt; } catch { return undefined; }
+    if (typeof prompt !== "string") return undefined;
+    const promptGeneration = generation;
+    return enqueue(state, async (deadline, epoch) => {
+      const current = () => promptGeneration === generation && epoch === state.ownershipEpoch
+        && !state.closed && ownsSession(context, event, state.id, state.cwd);
+      if (!current()) return undefined;
       let message: string | undefined;
       if (placebo) {
         message = await placeboMessage(state);
       } else {
         // One Rust preparation owns whole-entry admission under the shared token budget.
         const result = await invokeHook({
-          type: "before_agent_start", cwd, session_id: state.id, prompt: event.prompt,
-          startup: state.startup === "pending",
-        }, cwd);
-        if (result?.prepared && state.startup === "pending") state.startup = "prepared";
-        message = result?.message;
+          type: "before_agent_start", prompt, startup: state.startup === "pending",
+        }, state, deadline);
+        const namespace = await resolveProject(state, deadline);
+        if (!revalidate(state, namespace, epoch) || !result?.prepared || !current()) return undefined;
+        if (state.startup === "pending") state.startup = "prepared";
+        message = result.message;
       }
       if (!message) {
         if (placebo) await controlFailure("placebo receipt unavailable or prohibited");
         return undefined;
       }
       // Receipts describe returned preparation attempts, not host commit acknowledgements.
+      if (!current()) return undefined;
       await recordReceipt(message);
+      if (!current()) return undefined;
       return {
         message: {
           customType: "dev.rusty-brain.recall",
@@ -500,9 +574,8 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
 
   pi.on("tool_result", async (event, context) => {
     try {
-      const state = stateFor(context);
-      if (state.closed || placebo || isDelegated(context)) return;
-      const cwd = context.cwd;
+      const state = stateFor(context, event);
+      if (!state || state.closed || placebo) return;
       const input = objectValue(event.input);
       if (!input) return;
       const tool = event.toolName;
@@ -515,17 +588,19 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
       let content: string | { type: string; text: string }[] = "";
       if (operation) {
         if (event.isError !== false || !Array.isArray(event.content) || !event.content.length) return;
-        const details = objectValue(objectValue(event)?.details);
-        if (!validLookupPart(event as unknown as JsonObject) || (details && !validLookupPart(details))) return;
-        if (details?.serverName !== undefined && (typeof details.serverName !== "string" || !/^rusty[-_]?brain$/i.test(details.serverName))) return;
-        if (details?.mcpToolName !== undefined && details.mcpToolName !== operation) return;
+        // MCP was bound at launch. A host switch is not proof of a server restart.
+        if (state.cwd !== launch?.cwd) return;
+        const outer = event as unknown as JsonObject;
+        const details = objectValue(outer.details);
+        if ((outer.details !== undefined && !details) || "structuredContent" in outer || "rawContent" in outer) return;
+        if (!validLookupPart(outer, operation, state)) return;
         // OMP appends a fenced structured copy after the original text blocks.
         if (operation === "decision_get" && details?.rawContent !== undefined) {
           const raw = details.rawContent;
           if (!Array.isArray(raw) || !raw.length || raw.length > event.content.length
             || !raw.every((item, index) => {
               const block = objectValue(item);
-              return block?.type === "text" && validLookupPart(block) && block.text === objectValue(event.content[index])?.text;
+              return block?.type === "text" && validLookupPart(block, operation, state) && block.text === objectValue(event.content[index])?.text;
             })) return;
         }
         if (details && "structuredContent" in details) {
@@ -537,7 +612,15 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
         for (const item of event.content) {
           const block = objectValue(item);
           if (block?.type !== "text" || typeof block.text !== "string" || !block.text.trim()
-            || !validLookupPart(block) || block.text.length > MAX_TRANSCRIPT_BYTES) return;
+            || "structuredContent" in block || "content" in block
+            || !validLookupPart(block, operation, state) || block.text.length > MAX_TRANSCRIPT_BYTES) return;
+          if (operation === "decision_get" && "choice_key" in input) {
+            if (typeof input.choice_key !== "string") return;
+            const key = input.choice_key.trim();
+            if (!/^[a-zA-Z0-9 _./-]{1,64}$/.test(key)) return;
+            const text = block.text.trim().replace(/^```json\n([\s\S]*)\n```$/, "$1");
+            if (objectValue(JSON.parse(text))?.choice_key !== key.toLowerCase().replace(/[ _]/g, "-")) return;
+          }
           const part = { type: "text", text: block.text };
           bytes += Buffer.byteLength(JSON.stringify(part)) + Number(content.length > 0);
           if (bytes > MAX_TRANSCRIPT_BYTES) return;
@@ -551,15 +634,18 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
         if (event.isError) content = textContent(event.content, 8192);
       }
       const envelope = {
-        type: "tool_result", cwd, session_id: state.id, tool_name: tool, tool_call_id,
+        type: "tool_result", tool_name: tool, tool_call_id,
         tool_input, tool_response: { content, structuredContent, is_error: event.isError },
       };
       if (operation && Buffer.byteLength(JSON.stringify(envelope.tool_response)) > MAX_TRANSCRIPT_BYTES) return;
-      await enqueue(state, () => invokeHook(envelope, cwd));
+      await enqueue(state, async deadline => {
+        if (operation && (!launch?.namespace || state.namespace !== launch.namespace)) return;
+        return invokeHook(envelope, state, deadline);
+      });
     } catch {
       // Never let malformed/disposed event payloads interfere with the tool result.
     }
   });
 
-  pi.on("session_shutdown", async (_event, context) => captureBoundary(context, true));
+  pi.on("session_shutdown", async (event, context) => captureBoundary(context, event, true));
 }

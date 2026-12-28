@@ -6,6 +6,12 @@ if (process.argv.slice(2).join(" ") !== "--agent omp"
   || await realpath(envelope.cwd) !== await realpath(process.cwd())) process.exit(41);
 const log = process.env.RB_OMP_FIXTURE_LOG;
 if (!log) process.exit(42);
+const namespace = process.env.RUSTY_BRAIN_NAMESPACE ?? envelope.cwd;
+if (envelope.type === "project_binding") {
+  console.log(JSON.stringify({ continue: true, namespace, message: "never inject a binding response" }));
+  process.exit(0);
+}
+if (envelope.expected_namespace !== namespace) process.exit(43);
 await appendFile(log, `${JSON.stringify({ phase: "received", envelope })}\n`);
 const prompt = envelope.prompt;
 if (prompt === "fixture/empty") {

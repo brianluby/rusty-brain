@@ -8,8 +8,9 @@ use std::time::Duration;
 /// Maximum number of inputs per HTTP request (Voyage batch ceiling).
 const MAX_BATCH: usize = 128;
 /// Default model and its embedding dimension.
-const DEFAULT_MODEL: &str = "voyage-3-lite";
-const DEFAULT_DIM: usize = 512;
+pub const DEFAULT_MODEL: &str = "voyage-3-lite";
+/// Output dimension of the default model.
+pub const DEFAULT_DIM: usize = 512;
 /// Default API base; the `/embeddings` path is appended per request.
 const DEFAULT_BASE_URL: &str = "https://api.voyageai.com/v1";
 /// Outbound request timeout (all embedding calls are timed out).

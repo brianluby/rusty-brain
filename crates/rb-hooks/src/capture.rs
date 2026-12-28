@@ -66,6 +66,19 @@ fn injection_mode(source: Option<&str>) -> Option<InjectionMode> {
     }
 }
 
+/// Only a fresh context or a nonblank query can benefit from stateless retrieval.
+pub(crate) fn can_prepare_without_scratch(event: &rb_agents::HookEvent) -> bool {
+    use rb_agents::HookEvent;
+    match event {
+        HookEvent::SessionStart { source } => injection_mode(source.as_deref()).is_some(),
+        HookEvent::BeforeAgentStart { startup: true, .. } => true,
+        HookEvent::BeforeAgentStart { prompt, .. } | HookEvent::UserPromptSubmit { prompt } => {
+            prompt.as_deref().is_some_and(|q| !q.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// A `HookResult` that injects no message and always continues.
 fn continue_only() -> HookResult {
     HookResult::default()
@@ -315,10 +328,13 @@ fn safe_patch_path(raw: &str) -> Option<String> {
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;
     }
-    if path.is_empty() || path.starts_with('/') {
+    if path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+    {
         return None;
     }
-    if path.split('/').any(|segment| segment == "..") {
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
         return None;
     }
     Some(path.to_string())
@@ -406,7 +422,7 @@ pub async fn post_tool_use(
         if let Some(read) = memory_read_tool(operation) {
             scratch.record_reads(
                 scratch::ReadChannel::Recalled,
-                tool_result_memory_ids(read, tool_response),
+                tool_result_memory_ids(read, tool_response, tool_input.get("choice_key")),
             );
             return continue_only();
         }
@@ -472,13 +488,17 @@ fn injected_ids(message: &str) -> Vec<String> {
         .collect()
 }
 
-fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) -> Vec<String> {
+fn tool_result_memory_ids(
+    operation: MemoryReadTool,
+    value: &serde_json::Value,
+    requested_key: Option<&serde_json::Value>,
+) -> Vec<String> {
     // Validate the entire response before making the one scratch update.
     if !serde_json::to_vec(value).is_ok_and(|v| v.len() <= 256 * 1024) {
         return Vec::new();
     }
     if operation == MemoryReadTool::DecisionGet {
-        return decision_read(value)
+        return decision_read(value, requested_key)
             .into_iter()
             .map(|id| id.to_string())
             .collect();
@@ -496,7 +516,10 @@ fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) 
 
 /// Claude supplies JSON text; OMP may also supply a structured view and a
 /// fenced copy. They must describe exactly one complete current projection.
-fn decision_read(value: &serde_json::Value) -> Option<MemoryId> {
+fn decision_read(
+    value: &serde_json::Value,
+    requested_key: Option<&serde_json::Value>,
+) -> Option<MemoryId> {
     use rb_types::{DecisionCurrent, DecisionStatus};
     use serde::Deserialize;
     use serde_json::Value;
@@ -566,6 +589,11 @@ fn decision_read(value: &serde_json::Value) -> Option<MemoryId> {
         }
         view?
     };
+    if let Some(key) = requested_key {
+        if rb_types::normalize_choice_key(key.as_str()?).ok()? != current.choice_key {
+            return None;
+        }
+    }
     let holder = current.holder?;
     (current.status == DecisionStatus::Available
         && current.reason.is_none()
@@ -825,8 +853,11 @@ async fn session_start_checked(
     };
     let (message, overridden) = verified_preparation(
         client,
-        cwd,
-        verify_budget,
+        Verification {
+            cwd,
+            budget: verify_budget,
+            report: scratch.is_some(),
+        },
         Some((&mut context, mode)),
         Vec::new(),
         Vec::new(),
@@ -849,12 +880,17 @@ async fn session_start_checked(
     }
 }
 
+struct Verification<'a> {
+    cwd: Option<&'a Path>,
+    budget: Duration,
+    report: bool,
+}
+
 /// Check admitted entries and previously delivered hits whose files may have
 /// changed independently of the daemon snapshot. Report only final deliveries.
 async fn verified_preparation(
     client: &mut DaemonClient,
-    cwd: Option<&Path>,
-    budget: Duration,
+    verification: Verification<'_>,
     stable: Option<(&mut rb_types::ProjectContext, InjectionMode)>,
     mut results: Vec<rb_types::SearchResult>,
     mut covered: Vec<rb_types::SearchResult>,
@@ -867,7 +903,7 @@ async fn verified_preparation(
         rb_tokens::context::render_preparation(context, constraints_only, results, notice)
     };
     let original = render(context.as_deref(), &results);
-    let Some(cwd) = cwd else {
+    let Some(cwd) = verification.cwd else {
         return (original, Default::default());
     };
     let admitted = injected_ids(original.as_deref().unwrap_or_default());
@@ -890,7 +926,7 @@ async fn verified_preparation(
                 .map(|entry| entry.id.clone()),
         );
     }
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + verification.budget;
     let Some(mut targets) = client.hashed_anchors_for(ids, time_left(deadline)).await else {
         return (original, Default::default());
     };
@@ -923,6 +959,9 @@ async fn verified_preparation(
         }
     }
     let message = render(context.as_deref(), &results);
+    if !verification.report {
+        return (message, Default::default());
+    }
     let delivered = injected_ids(message.as_deref().unwrap_or_default());
     overridden.retain(|id| delivered.contains(&id.to_string()));
     check
@@ -1074,7 +1113,7 @@ async fn prepare_prompt(
         None
     };
     let startup_prepared = !startup || context.is_some();
-    let correction = if prior.context_currentness_unknown {
+    let correction = if scratch.is_none() || prior.context_currentness_unknown {
         Some("# Rusty Brain — Current-state correction\nEarlier host context is not proven current: its preparation ledger is unavailable. Recheck context/get/history before relying on earlier previews; prior host text cannot be revoked.\n".to_string())
     } else if !delivery.entries.is_empty() {
         match &context {
@@ -1096,8 +1135,11 @@ async fn prepare_prompt(
         delivery.prepare_prompt(context.as_ref(), results, abstained, correction);
     let (message, overridden) = verified_preparation(
         client,
-        cwd,
-        verify_budget,
+        Verification {
+            cwd,
+            budget: verify_budget,
+            report: scratch.is_some(),
+        },
         context
             .as_mut()
             .filter(|_| startup)
@@ -1549,6 +1591,22 @@ async fn fold_session_summary(
         }
     }
     let Some((summary, targets, anchors, projection)) = candidate else {
+        // A lost reply may outlive the transcript. Recover only the original
+        // links; later observations still need a complete replacement summary.
+        if let Some(pending) = &data.pending_fold {
+            let key = scratch.fold_request_id(&pending.kind, data.fold_generation);
+            if let Some(id) = client.fold_receipt(key).await {
+                let retry_links = link_read_set(client, &id, &pending.targets, deadline).await;
+                let id = id.to_string();
+                let recovered = scratch::LastFold {
+                    summary_id: id.clone(),
+                    projection: pending.projection.clone(),
+                    terminal: false,
+                    retry_links,
+                };
+                scratch.settle_fold(&data, Some(&id), Some(recovered), false);
+            }
+        }
         return continue_only();
     };
     // At most one refold, whether recovering a collision or changing the
@@ -1970,12 +2028,23 @@ mod tests {
                 // The mock plays a CURRENT daemon: advertise anchor support
                 // so the fail-open DaemonClient forwards anchors and the
                 // auto-anchor e2e below can assert them.
-                capabilities: vec![rb_proto::CAP_ANCHORS.to_string()],
+                capabilities: vec![
+                    rb_proto::CAP_ANCHORS.into(),
+                    rb_proto::CAP_FOLD_RECEIPT.into(),
+                ],
             },
         )
         .await;
         while let Ok(req) = read_frame::<_, Request>(&mut framed).await {
             let resp = match req {
+                Request::FoldReceipt { request_id } => Response::FoldReceipt {
+                    id: state
+                        .lock()
+                        .await
+                        .ledger
+                        .get(&request_id)
+                        .map(|(_, id)| id.clone()),
+                },
                 Request::Remember {
                     content,
                     context,
@@ -2506,6 +2575,21 @@ mod tests {
         assert_eq!(
             tool_observations("apply_patch", &unsafe_move),
             vec![(scratch::Kind::File, "src/ok.rs".to_string())]
+        );
+    }
+
+    #[test]
+    fn codex_apply_patch_mixed_directives_ignore_traversal_and_hunk_lookalikes() {
+        let input = serde_json::json!({"command": concat!(
+            "*** Begin Patch\n*** Update File: ./src/before.rs\n*** Move to: src/after.rs\n",
+            "@@\n *** Add File: context.rs\n+*** Delete File: body.rs\n-*** Move to: deleted.rs\n",
+            "*** Delete File: obsolete.rs\n*** Add File: ..\\outside.rs\n+body\n",
+            "*** Add File: C:\\private.rs\n+body\n*** Add File: ../unsafe.rs\n+body\n*** End Patch\n"
+        )});
+        assert_eq!(
+            tool_observations("apply_patch", &input),
+            ["src/before.rs", "src/after.rs", "obsolete.rs"]
+                .map(|file| (scratch::Kind::File, file.to_string()))
         );
     }
 
@@ -3431,8 +3515,9 @@ mod tests {
             .map(|(hits, reason)| recalled(hits.clone(), *reason))
             .collect();
         let (mut client, server) = prompt_client(&tmp.path().join("p.sock"), responses, None).await;
+        let scratch = scratch_at(tmp.path());
         for (hits, reason) in cases {
-            let actual = user_prompt_submit(Some(&mut client), None, Some("pool"))
+            let actual = user_prompt_submit(Some(&mut client), Some(&scratch), Some("pool"))
                 .await
                 .system_message;
             let direct = format_user_prompt_submit(&hits);
@@ -3986,7 +4071,7 @@ mod tests {
     async fn drift_start(client: &mut DaemonClient, cwd: &Path) -> HookResult {
         session_start_checked(
             Some(client),
-            None,
+            Some(&scratch_at(cwd)),
             Some("startup"),
             Some(cwd),
             VERDICT_TEST_BUDGET,
@@ -4184,8 +4269,11 @@ mod tests {
         let notice = " word".repeat(rb_tokens::INJECTION_BUDGET);
         let (message, overridden) = verified_preparation(
             &mut client,
-            Some(tmp.path()),
-            Duration::from_secs(2),
+            Verification {
+                cwd: Some(tmp.path()),
+                budget: Duration::from_secs(2),
+                report: true,
+            },
             None,
             vec![],
             vec![hit],
@@ -4310,7 +4398,7 @@ mod tests {
         )
         .await;
 
-        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        let out = drift_prompt(&mut client, Some(&scratch_at(tmp.path())), tmp.path()).await;
         assert!(out.continue_execution);
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(
@@ -4334,12 +4422,48 @@ mod tests {
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
 
-        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        let out = drift_prompt(&mut client, Some(&scratch_at(tmp.path())), tmp.path()).await;
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(stale_labels(&message), 0, "{message}");
         let observations = reported(&seen).await;
         assert_eq!(observations[0].status, rb_types::AnchorStatus::Unchanged);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn scratchless_prompt_warns_even_without_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, server) = prompt_client(
+            &tmp.path().join("p.sock"),
+            vec![recalled(vec![], None)],
+            None,
+        )
+        .await;
+        let message = user_prompt_submit(Some(&mut client), None, Some("unrelated"))
+            .await
+            .system_message
+            .unwrap();
+        assert!(message.contains("not proven current") && message.contains("cannot be revoked"));
+        assert!(injected_ids(&message).is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scratchless_recall_labels_drift_without_writing_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        std::fs::write(tmp.path().join("db.rs"), "changed").unwrap();
+        let (mut client, seen, server) =
+            drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        assert_eq!(stale_labels(&out.system_message.unwrap()), 1);
+        drop(client);
+        server.await.unwrap();
+        assert!(!seen
+            .lock()
+            .await
+            .iter()
+            .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
     }
 
     #[tokio::test]
@@ -4516,6 +4640,184 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_agent_lost_checkpoint_retries_only_its_original_targets() {
+        use rb_agents::AgentId::{ClaudeCode, Omp};
+        let tmp = tempfile::tempdir().unwrap();
+        let ns = Namespace::Project("rb-request-id-test".into());
+        let open = |agent| Scratch::for_session(tmp.path(), agent, &ns, "shared").unwrap();
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let (a, b) = (MemoryId::new(), MemoryId::new());
+        let claude = open(ClaudeCode);
+        claude.append(scratch::Kind::File, "claude.rs");
+        claude.record_reads(scratch::ReadChannel::Injected, [a.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        pre_compact(Some(&mut client), Some(&claude), tmp.path(), None, None).await;
+        let pending = claude.read().pending_fold.unwrap();
+        assert_eq!(pending.targets, [a.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+        let omp = open(Omp);
+        omp.append(scratch::Kind::File, "omp.rs");
+        omp.record_reads(scratch::ReadChannel::Recalled, [b.to_string()]);
+        session_checkpoint(Some(&mut retry), Some(&omp), tmp.path(), None).await;
+        let resumed = open(ClaudeCode);
+        assert_eq!(resumed.read().pending_fold, Some(pending));
+        session_end(Some(&mut retry), Some(&resumed), tmp.path(), None).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.issued.len(), 2);
+        assert_eq!(ledger.request_ids.len(), 3);
+        assert_eq!(ledger.request_ids[0], ledger.request_ids[2]);
+        assert_ne!(ledger.request_ids[0], ledger.request_ids[1]);
+        assert_eq!(
+            ledger.links,
+            [
+                (
+                    ledger.issued[1].clone(),
+                    b.clone(),
+                    rb_types::LinkType::DerivedFrom
+                ),
+                (ledger.issued[0].clone(), a, rb_types::LinkType::DerivedFrom)
+            ]
+        );
+        assert!(resumed.read().is_empty() && resumed.read().read_set.is_empty());
+        assert_eq!(omp.read().link_targets(), [b.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cross_agent_expired_activity_replays_lost_checkpoint_before_resumed_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ns = Namespace::Project("rb-request-id-test".into());
+        let open =
+            || Scratch::for_session(tmp.path(), rb_agents::AgentId::Omp, &ns, "same").unwrap();
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let scratch = open();
+        let (original, late) = (MemoryId::new(), MemoryId::new());
+        scratch.append(scratch::Kind::File, "private-before.rs");
+        scratch.record_reads(scratch::ReadChannel::Recalled, [original.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        session_checkpoint(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let pending = scratch.read().pending_fold.unwrap();
+        let file = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        scratch::prune_stale_in(tmp.path());
+        let resumed = open();
+        assert_eq!(resumed.read().pending_fold, Some(pending));
+        assert!(resumed.read().is_empty() && resumed.read().read_set.is_empty());
+        assert!(!std::fs::read_to_string(file)
+            .unwrap()
+            .contains("private-before.rs"));
+        resumed.append(scratch::Kind::File, "after.rs");
+        resumed.record_reads(scratch::ReadChannel::Injected, [late.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+        session_end(Some(&mut retry), Some(&resumed), tmp.path(), None).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.request_ids.len(), 3);
+        assert_eq!(ledger.request_ids[0], ledger.request_ids[1]);
+        assert_ne!(ledger.request_ids[1], ledger.request_ids[2]);
+        assert_eq!(ledger.remembers[1].1.as_ref(), Some(&ledger.issued[0]));
+        assert!(
+            ledger.remembers[1].0.contains("after.rs")
+                && !ledger.remembers[1].0.contains("private-before.rs")
+        );
+        assert_eq!(
+            ledger.links,
+            [
+                (
+                    ledger.issued[0].clone(),
+                    original,
+                    rb_types::LinkType::DerivedFrom
+                ),
+                (
+                    ledger.issued[1].clone(),
+                    late,
+                    rb_types::LinkType::DerivedFrom
+                )
+            ]
+        );
+        assert!(resumed.read().pending_fold.is_none());
+    }
+
+    #[tokio::test]
+    async fn fold_recovers_expired_checkpoint_without_replacing_missing_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch-v2-expired.json");
+        let scratch = Scratch::at(path.clone());
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let (original, late) = (MemoryId::new(), MemoryId::new());
+        let history = TranscriptDigest {
+            user_prompts: vec!["fix data loss".into()],
+            ..Default::default()
+        };
+        scratch.record_reads(scratch::ReadChannel::Recalled, [original.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        session_checkpoint(
+            Some(&mut client),
+            Some(&scratch),
+            tmp.path(),
+            Some(history.clone()),
+        )
+        .await;
+        let pending = scratch.read().pending_fold.unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        scratch::prune_stale_in(tmp.path());
+        scratch.append(scratch::Kind::File, "after.rs");
+        scratch.record_reads(scratch::ReadChannel::Injected, [late.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+
+        // A missing receipt cannot authorize a partial write or consume the reservation.
+        let receipts = std::mem::take(&mut state.lock().await.ledger);
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        assert_eq!(scratch.read().pending_fold.as_ref(), Some(&pending));
+        state.lock().await.ledger = receipts;
+        state.lock().await.refuse_all_links = true;
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        let recovered = scratch.read();
+        assert!(recovered.pending_fold.is_none());
+        let last = recovered.last_fold.unwrap();
+        assert_eq!(last.projection, pending.projection);
+        assert_eq!(last.retry_links, [original.to_string()]);
+        assert!(!last.terminal);
+        state.lock().await.refuse_all_links = false;
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        let retained = scratch.read();
+        assert_eq!(retained.files, ["after.rs"]);
+        assert_eq!(retained.link_targets(), [late.to_string()]);
+        assert!(retained.last_fold.unwrap().retry_links.is_empty());
+        {
+            let ledger = state.lock().await;
+            assert_eq!(ledger.request_ids.len(), 1);
+            assert_eq!(
+                ledger.links,
+                [(
+                    ledger.issued[0].clone(),
+                    original,
+                    rb_types::LinkType::DerivedFrom
+                )]
+            );
+        }
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), Some(history)).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.issued.len(), 2);
+        assert_eq!(ledger.remembers[1].1.as_ref(), Some(&ledger.issued[0]));
+        assert!(ledger.remembers[1].0.contains("after.rs"));
+        assert_eq!(ledger.links[1].1, late);
+        assert!(scratch.read().is_empty());
     }
 
     #[tokio::test]
@@ -5918,7 +6220,7 @@ mod tests {
         let context = render_preparation(Some(&current), false, &[], Some(&notice)).unwrap();
         let id = current.stable[0].id.to_string();
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Context, &context.into()),
+            tool_result_memory_ids(MemoryReadTool::Context, &context.into(), None),
             std::slice::from_ref(&id)
         );
         let rendered = format!("1. [insight, imp 5, 1d ago] incomplete subject: preview (id {id}; get/history for full detail)\n\n\n");
@@ -5926,7 +6228,7 @@ mod tests {
         for suffix in [notice.as_str(), unavailable] {
             let response = format!("{rendered}{suffix}");
             assert_eq!(
-                tool_result_memory_ids(MemoryReadTool::Recall, &response.into()),
+                tool_result_memory_ids(MemoryReadTool::Recall, &response.into(), None),
                 std::slice::from_ref(&id)
             );
         }
@@ -5935,7 +6237,9 @@ mod tests {
             "# Rusty Brain — Current-state correction\nwrong",
         ] {
             let response = format!("{rendered}{invalid}");
-            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &response.into()).is_empty());
+            assert!(
+                tool_result_memory_ids(MemoryReadTool::Recall, &response.into(), None).is_empty()
+            );
         }
     }
 
@@ -5959,7 +6263,7 @@ mod tests {
         let message =
             rb_tokens::context::render_preparation(Some(&context), false, &[], None).unwrap();
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Context, &message.clone().into()),
+            tool_result_memory_ids(MemoryReadTool::Context, &message.clone().into(), None),
             [stable.id.to_string()]
         );
         for partial in [
@@ -5968,7 +6272,9 @@ mod tests {
                 .trim_end_matches(rb_tokens::context::DETAIL_POINTER.trim()),
             "- 12345 [fake]",
         ] {
-            assert!(tool_result_memory_ids(MemoryReadTool::Context, &partial.into()).is_empty());
+            assert!(
+                tool_result_memory_ids(MemoryReadTool::Context, &partial.into(), None).is_empty()
+            );
         }
     }
 
@@ -5983,7 +6289,7 @@ mod tests {
         let decoy = "2b928ff4-0c67-4e18-ab96-ef20271ff702";
         let block = json!({"type":"text","text":current.to_string()});
         let fenced = json!({"type":"text","text":format!("```json\n{DECISION_GET}\n```")});
-        for (agent, event) in [
+        for (agent, mut event) in [
             (
                 AgentId::ClaudeCode,
                 json!({"hook_event_name":"PostToolUse","tool_name":"mcp__rusty-brain__decision_get","tool_use_id":decoy,"tool_input":{"choice_key":"Database/Production"},"tool_response":DECISION_GET}),
@@ -6000,6 +6306,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let scratch = scratch_at(tmp.path());
             scratch.record_reads(scratch::ReadChannel::Injected, [id.to_string()]);
+            event["cwd"] = json!(tmp.path());
+            event["session_id"] = json!("lookup");
             let ctx = rb_agents::agent_for(agent).parse_input(&event);
             crate::dispatch::dispatch(agent, None, Some(&scratch), &ctx).await;
             let data = scratch.read();
@@ -6030,6 +6338,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn decision_lookup_rejects_a_mismatched_or_malformed_requested_key() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        for key in [
+            json!("database/staging"),
+            json!(""),
+            json!(null),
+            json!(false),
+        ] {
+            post_tool_use(
+                Some(&scratch),
+                None,
+                "mcp__rusty-brain__decision_get",
+                &json!({"choice_key":key}),
+                &json!(DECISION_GET),
+            )
+            .await;
+            assert_eq!(scratch.read().read_clock, 0, "{key}");
+        }
+    }
+
     #[test]
     fn decision_lookup_accepts_a_generic_holder_and_requires_an_object() {
         use serde_json::{json, Value};
@@ -6039,9 +6370,9 @@ mod tests {
         current["holder"]["context"] = json!("");
         let id = "f0cce436-d97f-4efe-abc1-63bee3cf4e12";
         let operation = MemoryReadTool::DecisionGet;
-        assert_eq!(tool_result_memory_ids(operation, &current), [id]);
+        assert_eq!(tool_result_memory_ids(operation, &current, None), [id]);
         assert_eq!(
-            tool_result_memory_ids(operation, &json!({"structuredContent":current})),
+            tool_result_memory_ids(operation, &json!({"structuredContent":current}), None),
             [id]
         );
         let sequence = json!(["available", "database/production", current["holder"], null]);
@@ -6069,11 +6400,15 @@ mod tests {
             h["dependency_review"]
         ]);
         for malformed in [sequence, current] {
-            assert!(tool_result_memory_ids(operation, &json!(malformed.to_string())).is_empty());
             assert!(
-                tool_result_memory_ids(operation, &json!({"structuredContent":malformed}))
-                    .is_empty()
+                tool_result_memory_ids(operation, &json!(malformed.to_string()), None).is_empty()
             );
+            assert!(tool_result_memory_ids(
+                operation,
+                &json!({"structuredContent":malformed}),
+                None
+            )
+            .is_empty());
         }
     }
 
@@ -6107,6 +6442,10 @@ mod tests {
             )),
             json!({"structuredContent":current,"content":[block],"isError":true,"is_error":false}),
             json!({"structuredContent":current,"content":[block],"partial":true}),
+            json!({"content":[block],"serverName":"other"}),
+            json!({"content":[block],"metadata":{"partial":true}}),
+            json!({"content":[block],"success":"true"}),
+            json!({"content":[block],"isError":null}),
             json!({"structuredContent":current,"content":[{"type":"text","text":"not JSON"}]}),
             json!({"content":[block,other_block]}),
             json!({"content":[block,{"type":"text","text":DECISION_GET,"truncated":true}]}),
@@ -6187,7 +6526,7 @@ mod tests {
         let id = MemoryId::new().to_string();
         let good = serde_json::json!({"results":[{"memory":{"id":id.to_uppercase()}},{"memory":{"id":id}}]});
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Recall, &good),
+            tool_result_memory_ids(MemoryReadTool::Recall, &good, None),
             std::slice::from_ref(&id)
         );
         for invalid in [
@@ -6196,7 +6535,7 @@ mod tests {
             serde_json::json!({"structuredContent":good,"content":[{"type":"text","text":"{\"results\":["}]}),
             serde_json::json!({"content":[{"type":"text","text":good.to_string(),"is_error":true}]}),
         ] {
-            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &invalid).is_empty());
+            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &invalid, None).is_empty());
         }
     }
 

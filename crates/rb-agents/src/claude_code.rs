@@ -39,20 +39,11 @@ impl AgentCli for ClaudeCodeCli {
     }
 
     fn parse_input(&self, raw: &Value) -> HookContext {
-        let cwd = opt_str(raw, "cwd")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let session_id = opt_str(raw, "session_id");
+        let Some((cwd, session_id)) = crate::event::project_binding(raw, self.id()) else {
+            return crate::event::unbound();
+        };
         let event_name = opt_str(raw, "hook_event_name").unwrap_or_default();
         let event = match event_name.as_str() {
-            _ if raw.get("agent_id").is_some_and(|id| !id.is_null())
-                || raw.get("isSidechain").and_then(Value::as_bool) == Some(true)
-                || raw
-                    .get("sessionId")
-                    .is_some_and(|v| v.as_str() != session_id.as_deref()) =>
-            {
-                HookEvent::Other(String::new())
-            }
             "SessionStart" => HookEvent::SessionStart {
                 source: opt_str(raw, "source"),
             },
@@ -60,12 +51,9 @@ impl AgentCli for ClaudeCodeCli {
                 tool_call_id: crate::event::call_id(raw, "tool_use_id"),
                 tool_name: opt_str(raw, "tool_name").unwrap_or_default(),
                 tool_input: json_or_null(raw, "tool_input"),
-                tool_response: if !crate::event::valid_lookup_result(raw)
-                    && raw["tool_name"].as_str().is_some_and(|name| {
-                        crate::event::rusty_brain_operation(&name.to_ascii_lowercase())
-                            .and_then(crate::event::memory_read_tool)
-                            .is_some()
-                    }) {
+                tool_response: if raw["tool_name"].as_str().is_some_and(|name| {
+                    crate::event::is_lookup(name) && !crate::event::admitted_lookup(raw, name)
+                }) {
                     Value::Null
                 } else {
                     json_or_null(raw, "tool_response")
@@ -98,7 +86,7 @@ impl AgentCli for ClaudeCodeCli {
         HookContext {
             event,
             cwd,
-            session_id,
+            session_id: Some(session_id),
             // Claude Code sends `transcript_path` on every hook event.
             transcript_path: opt_str(raw, "transcript_path").map(PathBuf::from),
             transcript_jsonl: None,
@@ -176,6 +164,7 @@ mod tests {
             "tool_name": "Write",
             "tool_input": {"file_path": "/tmp/test.txt", "content": "hello"},
             "tool_response": {"success": true},
+            "session_id":"s",
             "cwd": "/p"
         });
         let ctx = cli().parse_input(&raw);
@@ -199,6 +188,7 @@ mod tests {
         let mut raw = serde_json::json!({
             "hook_event_name":"PostToolUse", "tool_name":"Read", "session_id":"main",
             "sessionId":"main", "agent_id":null, "isSidechain":false,
+            "cwd":"/p",
             "tool_use_id":"a".repeat(128)
         });
         assert!(matches!(cli().parse_input(&raw).event,
@@ -233,6 +223,7 @@ mod tests {
             "hook_event_name": "Stop",
             "last_assistant_message": "done.",
             "stop_hook_active": true,
+            "session_id":"s",
             "cwd": "/p"
         });
         let ctx = cli().parse_input(&raw);
@@ -252,6 +243,7 @@ mod tests {
         let raw = serde_json::json!({
             "hook_event_name": "Stop",
             "stop_hook_active": "yes",
+            "session_id":"s",
             "cwd": "/p"
         });
         let ctx = cli().parse_input(&raw);
@@ -270,6 +262,7 @@ mod tests {
             "hook_event_name": "SessionStart",
             "source": "startup",
             "cwd": "/p",
+            "session_id":"abc",
             "transcript_path": "/home/user/.claude/projects/p/abc.jsonl"
         });
         let ctx = cli().parse_input(&raw);
@@ -278,7 +271,8 @@ mod tests {
             Some(PathBuf::from("/home/user/.claude/projects/p/abc.jsonl"))
         );
 
-        let raw = serde_json::json!({ "hook_event_name": "SessionStart", "cwd": "/p" });
+        let raw =
+            serde_json::json!({ "hook_event_name": "SessionStart", "cwd": "/p", "session_id":"s" });
         assert_eq!(cli().parse_input(&raw).transcript_path, None);
     }
 
@@ -287,6 +281,7 @@ mod tests {
         let raw = serde_json::json!({
             "hook_event_name": "PreCompact",
             "custom_instructions": "keep decisions",
+            "session_id":"s",
             "cwd": "/p"
         });
         let ctx = cli().parse_input(&raw);
@@ -323,7 +318,8 @@ mod tests {
         assert_eq!(ctx.session_id.as_deref(), Some("abc123"));
 
         // A SessionEnd missing `reason` degrades to None, never errors.
-        let bare = serde_json::json!({ "hook_event_name": "SessionEnd", "cwd": "/p" });
+        let bare =
+            serde_json::json!({ "hook_event_name": "SessionEnd", "cwd": "/p", "session_id":"s" });
         assert_eq!(
             cli().parse_input(&bare).event,
             HookEvent::SessionEnd { reason: None }
@@ -349,7 +345,7 @@ mod tests {
         );
 
         // A UserPromptSubmit missing `prompt` degrades to None, never errors.
-        let bare = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "cwd": "/p" });
+        let bare = serde_json::json!({ "hook_event_name": "UserPromptSubmit", "cwd": "/p", "session_id":"s" });
         assert_eq!(
             cli().parse_input(&bare).event,
             HookEvent::UserPromptSubmit { prompt: None }
@@ -361,6 +357,7 @@ mod tests {
         // `Notification` is a real Claude Code event rusty-brain does not model.
         let raw = serde_json::json!({
             "hook_event_name": "Notification",
+            "session_id":"s",
             "cwd": "/p"
         });
         let ctx = cli().parse_input(&raw);
@@ -376,7 +373,7 @@ mod tests {
         });
         let ctx = cli().parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other(String::new()));
-        assert_eq!(ctx.cwd, PathBuf::from("."));
+        assert!(ctx.cwd.as_os_str().is_empty());
         // session_id was a bool, not a string -> dropped to None.
         assert_eq!(ctx.session_id, None);
     }
@@ -387,7 +384,7 @@ mod tests {
         let raw = serde_json::json!(["nope"]);
         let ctx = cli().parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other(String::new()));
-        assert_eq!(ctx.cwd, PathBuf::from("."));
+        assert!(ctx.cwd.as_os_str().is_empty());
         assert_eq!(ctx.session_id, None);
     }
 

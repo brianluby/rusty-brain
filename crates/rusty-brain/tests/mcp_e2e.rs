@@ -237,6 +237,161 @@ fn mcp_remember_then_recall_round_trips() {
     drop(stdin);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_identity_is_fixed_at_mcp_start_and_matches_fresh_project_audit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = root.join("checkout");
+    let src = project.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let socket = root.join("run/sock");
+    let db = root.join("memory.db");
+    let daemon = rb_daemon::Daemon::bind(
+        rb_daemon::DaemonConfig {
+            socket_path: socket.clone(),
+            db_path: db.clone(),
+            read_pool_size: 2,
+            jobs_config: Default::default(),
+            retention_policy: None,
+            request_idle_timeout: None,
+            enrich: None,
+            fusion_mode: rb_daemon::FusionMode::Linear,
+            abstain_threshold: None,
+            write_gate: Default::default(),
+            http: None,
+        },
+        rb_daemon::SharedEmbedder::new(rb_embed::DeterministicProvider::new(512)),
+    )
+    .await
+    .unwrap();
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stop.await;
+    }));
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .env_clear()
+            .env("HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&project)
+            .args(["-c", "user.name=A", "-c", "user.email=a@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--allow-empty", "-qm", "empty"]);
+    std::fs::write(
+        project.join(".rusty-brain.toml"),
+        "namespace = \"shared\"\n",
+    )
+    .unwrap();
+    git(&["add", ".rusty-brain.toml"]);
+    let cli = |scope: Option<&str>| {
+        let mut cmd = Command::new(cargo_bin("rusty-brain"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_DB", &db)
+            .current_dir(&src);
+        if let Some(scope) = scope {
+            cmd.env("RUSTY_BRAIN_NAMESPACE", scope);
+        }
+        cmd
+    };
+    let inspect = |scope: Option<&str>, name: &str, live: Option<u64>| {
+        let run = |mode| {
+            let out = cli(scope)
+                .args([mode, "--project", "--json"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let preview = run("init");
+        let audit = run("doctor");
+        let facts = |name: &str| {
+            &audit["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap()["facts"]
+        };
+        assert_eq!(preview["effective"]["scope"], format!("project:{name}"));
+        assert_eq!(
+            facts("identity")["effective_source"],
+            preview["effective"]["source"]
+        );
+        for key in [
+            "head",
+            "index",
+            "disk",
+            "masked",
+            "env_override",
+            "flag_override",
+            "claim",
+            "pin",
+        ] {
+            assert_eq!(facts("identity")[key], preview[key], "{key}");
+        }
+        assert_eq!(facts("vectors")["live"].as_u64(), live, "{audit}");
+    };
+    let start = |scope: Option<&str>| {
+        let mut mcp = Reap(
+            cli(scope)
+                .arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = mcp.0.stdin.take().unwrap();
+        let rx = spawn_line_reader(mcp.0.stdout.take().unwrap());
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        );
+        assert!(read_until_id(&rx, 1, RESPONSE_TIMEOUT)["result"].is_object());
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        );
+        (mcp, stdin, rx)
+    };
+    inspect(None, "checkout", None);
+    let staged = start(None);
+    git(&["commit", "-qm", "identity"]);
+    inspect(None, "shared", Some(0));
+    for ((guard, mut stdin, rx), name) in [
+        (staged, "checkout"),
+        (start(None), "shared"),
+        (start(Some("override")), "override"),
+    ] {
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"content":format!("Scoped integration check for {name}")}}}),
+        );
+        let reply = read_until_id(&rx, 2, RESPONSE_TIMEOUT);
+        let id =
+            serde_json::from_value(reply["result"]["structuredContent"]["id"].clone()).unwrap();
+        let mut client =
+            rb_proto::Client::connect(&socket, rb_types::Namespace::Project(name.into()))
+                .await
+                .unwrap();
+        assert!(client.get(id).await.unwrap().is_some());
+        drop(guard);
+    }
+    inspect(None, "shared", Some(1));
+    inspect(Some("override"), "override", Some(1));
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[path = "../../rb-daemon/tests/support/recall.rs"]
 pub mod recall_fixture;
 
@@ -755,4 +910,87 @@ fn subscriber_recovers_after_daemon_restart_and_reports_status() {
     }
 
     drop(stdin);
+}
+
+#[tokio::test]
+async fn mcp_decisions_require_opt_in_and_both_daemon_capabilities_with_restart_guidance() {
+    use rb_proto::{bounded_framed, read_frame, write_frame, Handshake, HandshakeAck};
+
+    for (missing, capabilities) in [
+        (
+            None,
+            vec![rb_proto::CAP_ANCHORS, rb_proto::CAP_AGENT_DECISIONS],
+        ),
+        (Some("agent_decisions"), vec![rb_proto::CAP_ANCHORS]),
+        (Some("anchors"), vec![rb_proto::CAP_AGENT_DECISIONS]),
+        (Some("anchors"), vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut cmd = Command::new(cargo_bin("rusty-brain"));
+        cmd.env_clear()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("RUSTY_BRAIN_DB", dir.path().join("unused.db"))
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_NAMESPACE", "preflight");
+        if missing.is_some() {
+            cmd.env("RB_MCP_FULL_TOOLSET", "1");
+        }
+        let mut adapter = Reap(
+            cmd.arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        // The first connection serves tools; leave the independent change subscriber queued.
+        let mut peer = tokio::time::timeout(RESPONSE_TIMEOUT, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = bounded_framed(stream);
+            let hello: Handshake = read_frame(&mut peer).await.unwrap();
+            assert_eq!(hello.contract_version, 5);
+            write_frame(
+                &mut peer,
+                &HandshakeAck {
+                    contract_version: 5,
+                    ok: true,
+                    message: None,
+                    capabilities: capabilities.into_iter().map(String::from).collect(),
+                },
+            )
+            .await
+            .unwrap();
+            peer
+        })
+        .await
+        .unwrap();
+        let mut stdin = adapter.0.stdin.take().unwrap();
+        let rx = spawn_line_reader(adapter.0.stdout.take().unwrap());
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                "name":"decision_get", "arguments":{"choice_key":"database/production"}
+            }}),
+        );
+        let reply = read_until_id(&rx, 1, RESPONSE_TIMEOUT);
+        let error = &reply["error"];
+        let message = error["message"].as_str().unwrap();
+        if let Some(capability) = missing {
+            assert_eq!(error["code"], -32602);
+            for hint in [capability, "upgrade", "restart"] {
+                assert!(message.contains(hint), "{message}");
+            }
+        } else {
+            assert_eq!(error["code"], -32601);
+            assert!(message.contains("restart") && message.contains("RB_MCP_FULL_TOOLSET=1"));
+        }
+        drop(adapter);
+        assert!(
+            read_frame::<_, rb_proto::Request>(&mut peer).await.is_err(),
+            "no decision or ranked fallback should reach the daemon"
+        );
+    }
 }

@@ -13,6 +13,9 @@ use std::path::PathBuf;
 
 use assert_cmd::cargo::CommandCargoExt;
 
+#[path = "integration/host_admission.rs"]
+mod host_admission;
+
 // ---- REAL Claude Code hook payloads (recorded 2026-06-12, claude 2.1.175) ----
 
 const REAL_SESSION_START: &str = include_str!("fixtures/claude_code/session_start.json");
@@ -32,6 +35,14 @@ const OPENCODE_TOOL_EXECUTE_AFTER_APPLY_PATCH: &str =
     include_str!("fixtures/opencode/tool_execute_after_apply_patch.json");
 const OPENCODE_SESSION_IDLE: &str = include_str!("fixtures/opencode/session_idle.json");
 
+// The logger omitted the project directory. This is bound adapter replay,
+// not evidence of native project attribution or plugin discovery.
+fn bound_opencode(fixture: &str) -> String {
+    let mut event: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    event["directory"] = serde_json::json!("/tmp/rb-opencode");
+    event.to_string()
+}
+
 // ---- REAL recorded Codex hook payloads (live-captured 2026-07-12 from
 // codex-cli 0.144.1, see fixtures/codex/README.md) ----
 // Codex fires PostToolUse for `apply_patch` since 0.123.0 (openai/codex#16732);
@@ -46,9 +57,37 @@ fn hooks_command() -> std::process::Command {
     std::process::Command::cargo_bin("rusty-brain-hooks").expect("binary builds")
 }
 
+// Recorded paths are sanitized and do not exist on replay. Relocate only
+// known fixture roots, never arbitrary missing or conflicting event fields.
+fn replay_input<'a>(raw: &'a str, root: &std::path::Path) -> std::borrow::Cow<'a, str> {
+    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.into();
+    };
+    let key = match event["cwd"].as_str() {
+        Some(
+            REAL_CWD
+            | "/private/tmp/rb-codex-capture/proj"
+            | "/tmp/rb-it-secret-xyz"
+            | "/tmp/rb-budget",
+        ) => "cwd",
+        _ if event["directory"] == "/tmp/rb-opencode" => "directory",
+        _ => return raw.into(),
+    };
+    let checkout = root.join("replay");
+    std::fs::create_dir_all(&checkout).unwrap();
+    event[key] = serde_json::json!(checkout);
+    event.to_string().into()
+}
+
 fn run_with_stdin(socket: &str, agent: &str, stdin_json: &str) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
     let mut child = hooks_command()
         .args(["--agent", agent])
+        .env_clear()
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path())
+        .env("RUSTY_BRAIN_DB", dir.path().join("memory.db"))
         .env("RUSTY_BRAIN_SOCKET", socket)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -59,7 +98,7 @@ fn run_with_stdin(socket: &str, agent: &str, stdin_json: &str) -> std::process::
         .stdin
         .take()
         .expect("stdin")
-        .write_all(stdin_json.as_bytes())
+        .write_all(replay_input(stdin_json, dir.path()).as_bytes())
         .expect("write stdin");
     child.wait_with_output().expect("wait for output")
 }
@@ -146,6 +185,9 @@ struct Observed {
     saw_remember: bool,
     identity_source: Option<String>,
     identity_agent: Option<String>,
+    identity_session: Option<String>,
+    identity_cwd: Option<String>,
+    namespace: Option<rb_types::Namespace>,
     confidence: Option<f32>,
     content: Option<String>,
     context: Option<String>,
@@ -160,6 +202,7 @@ struct Observed {
 #[derive(Debug, Clone)]
 struct RememberObs {
     content: String,
+    request_id: Option<String>,
     supersedes: Option<String>,
     issued_id: String,
     anchors: Vec<rb_types::MemoryAnchor>,
@@ -188,6 +231,7 @@ fn record_and_respond(req: Request, observed: &mut Observed, corpus: &MockCorpus
             context,
             supersedes,
             anchors,
+            request_id,
             ..
         } => {
             let id = MemoryId::new();
@@ -199,6 +243,7 @@ fn record_and_respond(req: Request, observed: &mut Observed, corpus: &MockCorpus
             }
             observed.remembers.push(RememberObs {
                 content,
+                request_id,
                 supersedes: supersedes.map(|m| m.to_string()),
                 issued_id: id.to_string(),
                 anchors,
@@ -273,9 +318,12 @@ async fn serve_remembers(
             Err(_) if single => break,
             Err(_) => continue,
         };
+        observed.namespace = Some(hs.namespace);
         if let Some(identity) = hs.identity {
             observed.identity_source = identity.source;
             observed.identity_agent = identity.agent;
+            observed.identity_session = identity.session_id;
+            observed.identity_cwd = identity.cwd;
         }
         let _ = write_frame(
             &mut framed,
@@ -316,6 +364,20 @@ fn observe_sequence_impl(
     single: bool,
     corpus: MockCorpus,
 ) -> (Observed, String) {
+    observe_mixed_sequence(
+        events.iter().map(|event| (agent, *event)),
+        namespace,
+        single,
+        corpus,
+    )
+}
+
+fn observe_mixed_sequence<'a>(
+    events: impl IntoIterator<Item = (&'a str, &'a str)>,
+    namespace: Option<&str>,
+    single: bool,
+    corpus: MockCorpus,
+) -> (Observed, String) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("live.sock");
     let socket_str = socket.to_string_lossy().to_string();
@@ -324,6 +386,7 @@ fn observe_sequence_impl(
     // Driver -> mock "all invocations issued" signal (see `serve_remembers`).
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let socket_for_thread = socket.clone();
+    let (ready, started) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -331,6 +394,7 @@ fn observe_sequence_impl(
             .expect("rt");
         rt.block_on(async move {
             let listener = UnixListener::bind(&socket_for_thread).expect("bind");
+            ready.send(()).unwrap();
             let (otx, orx) = tokio::sync::oneshot::channel::<Observed>();
             let accept = tokio::spawn(serve_remembers(listener, otx, single, shutdown_rx, corpus));
             let observed = orx.await.unwrap_or_default();
@@ -339,14 +403,16 @@ fn observe_sequence_impl(
         });
     });
 
-    // Give the listener a moment to bind before the first hook connects.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    started.recv().unwrap();
 
     let mut last_stdout = String::new();
     let mut last_stderr = String::new();
-    for event in events {
+    for (agent, event) in events {
         let mut cmd = hooks_command();
         cmd.args(["--agent", agent])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(dir.path())
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
@@ -367,7 +433,7 @@ fn observe_sequence_impl(
             .stdin
             .take()
             .expect("stdin")
-            .write_all(event.as_bytes())
+            .write_all(replay_input(event, dir.path()).as_bytes())
             .expect("write stdin");
         let output = child.wait_with_output().expect("wait for output");
         assert!(output.status.success(), "must exit 0");
@@ -427,6 +493,294 @@ fn observe_against_stocked_daemon(
 }
 
 #[test]
+fn cross_agent_same_session_folds_and_resumes_only_its_own_work() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let claude = |file: &str| {
+        json!({"hook_event_name":"PostToolUse", "cwd":cwd, "session_id":"shared", "tool_name":"Write", "tool_input":{"file_path":file}}).to_string()
+    };
+    let end = json!({"hook_event_name":"SessionEnd", "cwd":cwd, "session_id":"shared"}).to_string();
+    let omp = json!({"type":"tool_result", "cwd":cwd, "session_id":"shared", "tool_name":"write", "tool_input":{"path":"omp.rs"}}).to_string();
+    let shutdown = json!({"type":"session_shutdown", "cwd":cwd, "session_id":"shared"}).to_string();
+    let first = claude("claude.rs");
+    let later = claude("resumed.rs");
+    let (observed, _) = observe_mixed_sequence(
+        [
+            ("claude-code", first.as_str()),
+            ("omp", &omp),
+            ("omp", &shutdown),
+            ("claude-code", &end),
+            ("claude-code", &later),
+            ("claude-code", &end),
+        ],
+        Some("proj"),
+        false,
+        MockCorpus::default(),
+    );
+    assert_eq!(observed.identity_session.as_deref(), Some("shared"));
+    let rows = &observed.remembers;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[0].content.contains("omp.rs") && !rows[0].content.contains("claude.rs"));
+    assert!(rows[1].content.contains("claude.rs") && !rows[1].content.contains("omp.rs"));
+    assert!(rows[2].content.contains("resumed.rs") && !rows[2].content.contains("omp.rs"));
+    assert_eq!(rows[0].supersedes, None);
+    assert_eq!(rows[1].supersedes, None);
+    assert_eq!(rows[2].supersedes.as_ref(), Some(&rows[1].issued_id));
+    assert_ne!(rows[0].request_id, rows[1].request_id);
+    assert_ne!(rows[1].request_id, rows[2].request_id);
+}
+
+#[test]
+fn legacy_scratch_blocks_capture_and_preparation_even_without_the_lock() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let socket = root.join("listener.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let cache = root.join("rusty-brain");
+    std::fs::create_dir(&cache).unwrap();
+    let old = cache.join("scratch-project_proj-c98083a0dc633cf7-80a026ee7d87df4.json");
+    let body = r#"{"files":["private-canary.rs"],"fold_generation":4}"#;
+    std::fs::write(&old, body).unwrap();
+    for (kind, session) in [
+        ("PostToolUse", "shared"),
+        ("SessionEnd", "shared"),
+        ("SessionStart", "shared"),
+        ("UserPromptSubmit", "shared"),
+        ("SessionEnd", "fresh"),
+        ("PreCompact", "fresh"),
+    ] {
+        if kind == "UserPromptSubmit" {
+            let lock = cache.join("scratch.lock");
+            std::fs::remove_file(&lock).unwrap();
+            std::fs::create_dir(lock).unwrap();
+        }
+        let event = json!({"hook_event_name":kind,"session_id":session,"cwd":root,"prompt":"lookup","tool_name":"Write","tool_input":{"file_path":"new.rs"}});
+        let mut child = hooks_command()
+            .args(["--agent", "claude-code"])
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_CACHE_HOME", root)
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_NAMESPACE", "proj")
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(event.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["continue"], true);
+        assert!(reply.get("hookSpecificOutput").is_none());
+        let warning = String::from_utf8(output.stderr).unwrap();
+        if session == "shared" {
+            assert!(
+                warning.contains("old hooks") && warning.contains("new session"),
+                "{warning}"
+            );
+        }
+        assert!(!warning.contains("private-canary") && !warning.contains("shared"));
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read_to_string(old).unwrap(), body);
+    assert_eq!(
+        std::fs::read_dir(cache)
+            .unwrap()
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".json"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn project_admission_refuses_unbound_and_switched_events_before_connecting() {
+    use serde_json::{json, Value};
+    for (agent, input) in [
+        (
+            "claude-code",
+            json!({"hook_event_name":"SessionStart","session_id":"unbound"}),
+        ),
+        (
+            "claude-code",
+            json!({"hook_event_name":"SessionStart","cwd":"/tmp"}),
+        ),
+        (
+            "claude-code",
+            json!({"hook_event_name":"SessionStart","cwd":"/","session_id":"global"}),
+        ),
+        (
+            "omp",
+            json!({"type":"before_agent_start","startup":true,"session_id":"shared","cwd":"/tmp","expected_namespace":"elsewhere"}),
+        ),
+        (
+            "omp",
+            json!({"type":"before_agent_start","startup":true,"session_id":"shared","cwd":"/tmp","expected_namespace":null}),
+        ),
+    ] {
+        let (observed, stdout) =
+            observe_against_stocked_daemon(&input.to_string(), agent, stocked_corpus());
+        let output: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output["continue"], true);
+        assert!(observed.namespace.is_none(), "connected for {input}");
+        assert!(output.get("hookSpecificOutput").is_none() && output.get("message").is_none());
+    }
+    let event = json!({"type":"project_binding","session_id":"shared","cwd":"/"}).to_string();
+    let (observed, stdout) = observe_sequence_against_mock_daemon(&[&event], Some("global"), "omp");
+    assert!(observed.namespace.is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["namespace"],
+        "global"
+    );
+}
+
+#[test]
+fn project_admission_unavailable_directory_never_resolves_or_settles() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let valid = dir.path().join("payments");
+    std::fs::create_dir(&valid).unwrap();
+    let missing = dir.path().join("deleted/payments");
+    let file = dir.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let write = |path: &str| {
+        json!({"hook_event_name":"PostToolUse", "cwd":valid, "session_id":"same", "tool_name":"Write", "tool_input":{"file_path":path}}).to_string()
+    };
+    let end = |cwd: &std::path::Path| {
+        json!({"hook_event_name":"SessionEnd", "cwd":cwd,"session_id":"same"}).to_string()
+    };
+    let (observed, _) = observe_sequence_collecting_remembers(
+        &[
+            &write("before.rs"),
+            &end(&missing),
+            &write("after.rs"),
+            &end(&valid),
+        ],
+        None,
+        "claude-code",
+    );
+    assert_eq!(observed.remembers.len(), 1, "{observed:?}");
+    let summary = &observed.remembers[0].content;
+    assert!(summary.contains("before.rs") && summary.contains("after.rs"));
+    for invalid in [&missing, &file] {
+        let binding =
+            json!({"type":"project_binding", "cwd":invalid, "session_id":"same"}).to_string();
+        let (observed, stdout) =
+            observe_sequence_against_mock_daemon(&[&binding], Some("payments"), "omp");
+        let output: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output["continue"], true);
+        assert!(output.get("namespace").is_none());
+        assert!(observed.namespace.is_none());
+        let (observed, _) =
+            observe_sequence_against_mock_daemon(&[&end(invalid)], Some("payments"), "claude-code");
+        assert!(observed.namespace.is_none());
+    }
+}
+
+#[test]
+fn project_admission_switched_namespace_cannot_settle_the_same_session() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("one");
+    let b = dir.path().join("two");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let event = |cwd: &std::path::Path, namespace: &str, kind: &str, file: &str| {
+        json!({"type":kind, "session_id":"shared", "cwd":cwd, "expected_namespace":namespace,
+            "tool_name":"write", "tool_input":{"path":file, "cwd":b}})
+        .to_string()
+    };
+    let (observed, _) = observe_sequence_collecting_remembers(
+        &[
+            &event(&a, "one", "tool_result", "a.rs"),
+            &event(&b, "two", "tool_result", "b.rs"),
+            &event(&b, "one", "tool_result", "wrong.rs"),
+            &event(&b, "one", "session_shutdown", ""),
+            &event(&a, "one", "session_shutdown", ""),
+            &event(&b, "two", "session_shutdown", ""),
+        ],
+        None,
+        "omp",
+    );
+    let rows = &observed.remembers;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].content.contains("a.rs") && !rows[0].content.contains("b.rs"));
+    assert!(rows[1].content.contains("b.rs") && !rows[1].content.contains("a.rs"));
+    assert_ne!(rows[0].request_id, rows[1].request_id);
+    assert!(rows
+        .iter()
+        .all(|row| row.supersedes.is_none() && !row.content.contains("wrong.rs")));
+}
+
+#[test]
+fn project_identity_uses_event_checkout_head_not_index_process_or_tool_cwd() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("checkout");
+    let cwd = repo.join("nested");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    let check = |override_name, expected: &str| {
+        let tool = json!({"hook_event_name":"PostToolUse", "cwd":cwd, "session_id":"s", "tool_name":"Write", "tool_input":{"file_path":"foo.rs", "cwd":dir.path()}}).to_string();
+        let end = json!({"hook_event_name":"SessionEnd", "cwd":cwd, "session_id":"s"}).to_string();
+        let (observed, _) =
+            observe_sequence_against_mock_daemon(&[&tool, &end], override_name, "claude-code");
+        assert_eq!(
+            observed.namespace,
+            Some(rb_types::Namespace::Project(expected.into()))
+        );
+        assert_eq!(observed.identity_cwd.as_deref(), cwd.to_str());
+        assert!(observed.content.unwrap().contains("foo.rs"));
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--allow-empty", "-qm", "initial"]);
+    let file = repo.join(".rusty-brain.toml");
+    std::fs::write(&file, "namespace = \"team-api\"\n").unwrap();
+    git(&["add", ".rusty-brain.toml"]);
+    check(None, "checkout");
+    git(&["commit", "-qm", "activate"]);
+    std::fs::write(&file, "namespace = \"staged\"\n").unwrap();
+    git(&["add", ".rusty-brain.toml"]);
+    check(None, "team-api");
+    check(Some(" env-project "), "env-project");
+}
+
+#[test]
 fn post_tool_use_writes_no_memory() {
     // W3.1 capture inversion: PostToolUse appends to the per-session scratch and
     // writes ZERO memories — it does not even connect to the daemon (the mock
@@ -476,7 +830,7 @@ fn user_prompt_submit_is_a_no_op_continue() {
 #[test]
 fn session_end_with_empty_scratch_writes_nothing() {
     // SessionEnd connects, but a fresh cache dir (empty scratch), a non-existent
-    // cwd (no git changes), and a non-existent transcript leave nothing to fold
+    // transcript and a disposable empty checkout leave nothing to fold
     // → no memory, continue. The REAL recorded SessionEnd payload drives it.
     let (observed, stdout) = observe_against_mock_daemon(REAL_SESSION_END, "claude-code");
     assert!(
@@ -739,7 +1093,10 @@ fn opencode_session_idle_folds_tool_scratch_into_one_checkpoint_summary() {
     // SCOPE: the fixture is a BASH event, so this proves bash-command capture
     // folds — NOT file-edit capture (Gap B / `apply_patch`).
     let (observed, _stdout) = observe_sequence_against_mock_daemon(
-        &[OPENCODE_TOOL_EXECUTE_AFTER, OPENCODE_SESSION_IDLE],
+        &[
+            &bound_opencode(OPENCODE_TOOL_EXECUTE_AFTER),
+            &bound_opencode(OPENCODE_SESSION_IDLE),
+        ],
         Some("rb-it-opencode-fold"),
         "opencode",
     );
@@ -778,8 +1135,8 @@ fn opencode_apply_patch_file_edit_folds_into_checkpoint_summary() {
     // with session_idle.json so the scratch aligns.
     let (observed, _stdout) = observe_sequence_against_mock_daemon(
         &[
-            OPENCODE_TOOL_EXECUTE_AFTER_APPLY_PATCH,
-            OPENCODE_SESSION_IDLE,
+            &bound_opencode(OPENCODE_TOOL_EXECUTE_AFTER_APPLY_PATCH),
+            &bound_opencode(OPENCODE_SESSION_IDLE),
         ],
         Some("rb-it-opencode-apply-patch"),
         "opencode",
@@ -829,6 +1186,9 @@ fn codex_apply_patch_post_tool_use_captures_every_edited_file() {
     ] {
         let mut child = hooks_command()
             .args(["--agent", "codex"])
+            .env_clear()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
             .env("RUSTY_BRAIN_SOCKET", dead)
             .env("XDG_CACHE_HOME", dir.path())
             .stdin(std::process::Stdio::piped())
@@ -840,7 +1200,7 @@ fn codex_apply_patch_post_tool_use_captures_every_edited_file() {
             .stdin
             .take()
             .expect("stdin")
-            .write_all(event.as_bytes())
+            .write_all(replay_input(event, dir.path()).as_bytes())
             .expect("write stdin");
         let output = child.wait_with_output().expect("wait for output");
         assert!(output.status.success(), "must exit 0");
@@ -862,6 +1222,22 @@ fn codex_apply_patch_post_tool_use_captures_every_edited_file() {
         })
         .collect();
     assert_eq!(scratches.len(), 1, "one session => one scratch file");
+    let persisted = scratches[0].to_string();
+    for body in ["+recorded", "+aaa", "+bbb", "Exit code: 0"] {
+        assert!(
+            !persisted.contains(body),
+            "leaked successful output or patch body"
+        );
+    }
+    let outcomes = scratches[0]["outcomes"].as_array().unwrap();
+    // The two high-entropy call IDs redact to the same marker, so equal
+    // unknown outcomes coalesce. Neither body can establish success.
+    assert_eq!(
+        outcomes,
+        &[serde_json::json!(
+            "unknown: Edit [call=[REDACTED:high-entropy]]"
+        )]
+    );
     let files: Vec<&str> = scratches[0]["files"]
         .as_array()
         .expect("scratch carries a files array")
@@ -879,15 +1255,11 @@ fn codex_apply_patch_post_tool_use_captures_every_edited_file() {
 #[test]
 fn opencode_second_session_idle_supersedes_the_first_checkpoint() {
     // Repeated idle is not new work; only a changed observation supersedes.
-    let later = OPENCODE_TOOL_EXECUTE_AFTER.replace("echo hi", "echo later");
+    let first = bound_opencode(OPENCODE_TOOL_EXECUTE_AFTER);
+    let idle = bound_opencode(OPENCODE_SESSION_IDLE);
+    let later = first.replace("echo hi", "echo later");
     let (observed, _stdout) = observe_sequence_collecting_remembers(
-        &[
-            OPENCODE_TOOL_EXECUTE_AFTER,
-            OPENCODE_SESSION_IDLE,
-            OPENCODE_SESSION_IDLE,
-            &later,
-            OPENCODE_SESSION_IDLE,
-        ],
+        &[&first, &idle, &idle, &later, &idle],
         Some("rb-it-opencode-supersede"),
         "opencode",
     );
@@ -1149,6 +1521,7 @@ fn omp_supported_preparation_shares_one_token_budget_for_stable_and_five_hits() 
     let input = serde_json::json!({
         "type": "before_agent_start", "startup": true,
         "prompt": "independent callback observation", "session_id": "combined-budget",
+        "cwd": "/tmp/rb-budget",
     })
     .to_string();
     let (_, stdout) = observe_against_stocked_daemon(&input, "omp", corpus);
@@ -1422,6 +1795,75 @@ async fn fact_retry_checkpoint_adoption_and_correction_have_exact_sqlite_history
         start.elapsed()
     );
     drop(client);
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_scratch_preserves_prompt_and_startup_retrieval() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (socket, daemon) = start_context_daemon(&dir, None).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client =
+        rb_proto::Client::connect(&socket, rb_types::Namespace::Project("context96".into()))
+            .await
+            .unwrap();
+    let id = client
+        .remember(
+            "Prefer serialized migrations".into(),
+            None,
+            rb_types::MemoryType::Constraint,
+            9,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap()
+        .to_string();
+    drop(client);
+
+    let cache = root.join("cache");
+    std::fs::write(&cache, "blocked").unwrap();
+    for (kind, source) in [("SessionStart", "startup"), ("UserPromptSubmit", "")] {
+        let message = event(&socket, root, "shared", kind, source).await.unwrap();
+        assert!(message.contains(&id), "{kind}: {message}");
+        if kind == "UserPromptSubmit" {
+            assert!(message.contains("not proven current"), "{message}");
+        }
+    }
+    assert!(event(&socket, root, " ", "UserPromptSubmit", "")
+        .await
+        .is_none());
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), "blocked");
+
+    std::fs::remove_file(&cache).unwrap();
+    let scratch = cache.join("rusty-brain");
+    std::fs::create_dir_all(scratch.join("scratch.lock")).unwrap();
+    for startup in [true, false] {
+        let mut input = serde_json::json!({
+            "type":"before_agent_start", "session_id":"shared", "cwd":root,
+            "startup":startup, "expected_namespace":"context96"
+        });
+        if !startup {
+            input["prompt"] = serde_json::json!("serialized migrations");
+        }
+        let reply = run_agent_hook(&socket, root, "omp", input.to_string()).await;
+        assert_eq!(reply["prepared"], true);
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(&id), "{reply}");
+        assert!(message.contains("not proven current"), "{reply}");
+        input["expected_namespace"] = serde_json::json!("other");
+        let refused = run_agent_hook(&socket, root, "omp", input.to_string()).await;
+        assert_eq!(refused["prepared"], false);
+        assert!(refused.get("message").is_none());
+    }
+    assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 1);
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -1788,11 +2230,24 @@ async fn run_hook(
     root: &std::path::Path,
     input: String,
 ) -> Option<String> {
+    run_agent_hook(socket, root, "claude-code", input)
+        .await
+        .pointer("/hookSpecificOutput/additionalContext")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+}
+
+async fn run_agent_hook(
+    socket: &std::path::Path,
+    root: &std::path::Path,
+    agent: &'static str,
+    input: String,
+) -> serde_json::Value {
     let socket = socket.to_owned();
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut child = hooks_command()
-            .args(["--agent", "claude-code"])
+            .args(["--agent", agent])
             .env_clear()
             .env("RUSTY_BRAIN_SOCKET", socket)
             .env("RUSTY_BRAIN_NAMESPACE", "context96")
@@ -1820,9 +2275,6 @@ async fn run_hook(
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["continue"], true);
         value
-            .pointer("/hookSpecificOutput/additionalContext")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
     })
     .await
     .unwrap()

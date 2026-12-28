@@ -11,8 +11,8 @@ contract_version = 5
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
 "crates/rb-proto/src/messages.rs::RecallChannelTotals" = "2aac88f5866b68f3291c4f3c1d5b922eec1c691533b5a3d9008598547e226f78"
-"crates/rb-proto/src/messages.rs::Request" = "70867582825396c2b3a348cfd4bb2d270c7df85f16601a837b3b65799e883487"
-"crates/rb-proto/src/messages.rs::Response" = "bef44f456ba2a7871f08c1717be40f27da562987595a7cf00979fa0642d12bd2"
+"crates/rb-proto/src/messages.rs::Request" = "acebd3bcae0a6c7a52a8da02f9793adb257750a8c88fa98703e8baef862aefe2"
+"crates/rb-proto/src/messages.rs::Response" = "585e0d1684df60dda5733b53f5db3c19327742567cfdd45e405d0f8da7e31616"
 "crates/rb-proto/src/messages.rs::ScrubResult" = "39aeef7e831dff5465a03ac162a7d17b616de8445a1aa6e6aac690b6b1bbd785"
 "crates/rb-types/src/abstention.rs::AbstainReason" = "4bc07498ec9861b37f02e12677cfee436787b3ece8e6817566e036afce48b282"
 "crates/rb-types/src/abstention.rs::CorpusSnapshot" = "b701ad8ebbf056d8693132379f666bf922bcbd70bf59300b2ce17205ec452dd0"
@@ -95,6 +95,8 @@ contract_version = 5
 "crates/rb-types/src/stats.rs::FeedbackTotals" = "ab6a1ea796d5866a566a9372536caed43217046b16245604cf41225963bbcd23"
 "crates/rb-types/src/stats.rs::GrowthBucket" = "552aa8d7fcb065ccc8275263b55fb0b5e1aad3493bbffa4e1c695bcd14174de6"
 "crates/rb-types/src/stats.rs::MemoryStats" = "6cdf03d9b6e773409b8ad574a18b26833509bb41685adf5c240926cb11ff2233"
+"crates/rb-types/src/stats.rs::ProjectCoverage" = "243487dc2ff6f1c6d2fb280f0382fd4df011ef17f3567af3bea8ae286656659a"
+"crates/rb-types/src/stats.rs::ProjectReadiness" = "584cc7dd8d7784212dc1b9c1cffa15ee1545ed443702d20614e982daa92f501d"
 "crates/rb-types/src/stats.rs::TopRecalled" = "8d416dd284f9995cd45563cfe7d9fa56db1ca81e211dce44e09b45e850db8dd6"
 "crates/rb-types/src/trust_class.rs::CaptureEvidence" = "9979e1e3ffe3c887d266edcb7c2acf6d248bc8b15e5e41a5ab0639a4c43f527b"
 "crates/rb-types/src/trust_class.rs::TrustClass" = "70d4abb23bd2faf014d2f321db594d0c98a72f90ecace74bcf5f8d4cd96062fa"
@@ -311,3 +313,13 @@ note = "M3.1: v5 agent_decisions and anchors capabilities gate exact decision wr
 contract_version = 5
 intent = "additive"
 note = "M3.1: reject positional arrays in decision holders while preserving named objects, null, and duplicate-field checks. No change to emitted v5 frames."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Capability-gated same-user project readiness probe"
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Capability-gated fold_receipt lookup for same-user project hooks recovers a lost summary acknowledgement without a write. Add FoldReceipt to exhaustive Request and Response matches; v5 and migrations unchanged."

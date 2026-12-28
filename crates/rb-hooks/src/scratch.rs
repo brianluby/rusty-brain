@@ -2,7 +2,7 @@
 //!
 //! PostToolUse writes ZERO memories; it appends a compact observation (a file
 //! touched, a command run, a failure seen) to a small per-session JSON file
-//! keyed by `session_id`. SessionEnd folds that scratch (plus the transcript)
+//! keyed by project, adapter and session. SessionEnd folds it (plus the transcript)
 //! into a summary plus confirmed facts and resets activity while retaining identities. The file lives
 //! under the shared XDG cache dir, namespaced per project AND per session, with
 //! atomic writes and strict fail-open semantics: every error (unreadable /
@@ -248,6 +248,19 @@ impl ScratchData {
         Self {
             fold_generation: self.fold_generation,
             prior_summary_id: self.prior_summary_id.clone(),
+            // A lost acknowledgement may be the only record of a live receipt.
+            // Drop activity, not the reservation or its frozen dependencies.
+            pending_fold: self.pending_fold.clone(),
+            pending_facts: self.pending_facts.clone(),
+            last_fold: self
+                .last_fold
+                .as_ref()
+                // A second expiry must not allow an activity-only replacement.
+                .filter(|last| {
+                    !last.retry_links.is_empty()
+                        || (!last.terminal && last.projection.transcript.is_some())
+                })
+                .cloned(),
             // An in-flight fold still compares new reads against its pre-expiry clock.
             read_clock: self.read_clock,
             ..Default::default()
@@ -286,29 +299,66 @@ pub enum Kind {
     Outcome,
 }
 
-/// A file-backed, per-(namespace, session) capture scratch.
+/// A file-backed, per-(namespace, agent, session) capture scratch.
 pub struct Scratch {
     path: PathBuf,
-    /// Session identity the fold request ids are derived from.
+    /// Stable namespace + agent + session digest, independent of cache location.
+    binding: String,
+    /// Native session identity remains part of the existing fact key.
     session: String,
 }
 
+#[derive(Debug)]
+pub enum ScratchError {
+    /// Legacy state exists or cannot be ruled out. Refuse the entire event.
+    Legacy,
+    /// No legacy state, but no lock for capture or delivery tracking.
+    Unavailable,
+}
+
 impl Scratch {
-    /// Resolve the scratch file for `(namespace, session_id)` under the shared
-    /// hook cache dir. Same slug + FNV-1a disambiguation as the dedup cache,
-    /// with the session id mixed in so two sessions in one project never share
-    /// a scratch (and the same session in two projects stays separate).
-    pub fn for_session(namespace: &Namespace, session_id: &str) -> Self {
-        let raw = namespace.as_db_string();
-        let file = format!(
-            "scratch-{}-{:08x}-{:08x}.json",
-            cache::namespace_slug(namespace),
-            cache::fnv1a(raw.as_bytes()),
-            cache::fnv1a(session_id.as_bytes()),
-        );
+    /// Check the exact legacy location under the same lock as old writers.
+    /// Never import an unbound session, even when its acknowledgement was lost.
+    pub fn for_session(
+        directory: &std::path::Path,
+        agent: rb_agents::AgentId,
+        namespace: &Namespace,
+        session_id: &str,
+    ) -> Result<Self, ScratchError> {
+        let agent = agent.as_str();
+        let namespace = namespace.as_db_string();
+        let digest =
+            rb_types::derived_request_id(&["hook:scratch:v2", &namespace, agent, session_id]);
+        let scratch = Self {
+            path: directory.join(format!(
+                "scratch-v2-{agent}-{}.json",
+                digest.trim_start_matches("d:")
+            )),
+            binding: digest,
+            session: session_id.to_owned(),
+        };
+        let legacy = Self::unbound(directory.join(cache::legacy_file(&namespace, session_id)));
+        let Some(_lock) = scratch.lock() else {
+            // Without the lock never expire, compact or read session data. Only
+            // definite absence permits stateless preparation, not a new identity.
+            return match legacy.path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory || legacy.absent(&e) => {
+                    Err(ScratchError::Unavailable)
+                }
+                _ => Err(ScratchError::Legacy),
+            };
+        };
+        if legacy.retained() {
+            return Err(ScratchError::Legacy);
+        }
+        Ok(scratch)
+    }
+
+    fn unbound(path: PathBuf) -> Self {
         Self {
-            path: cache::cache_dir().join(file),
-            session: session_id.to_string(),
+            path,
+            binding: String::new(),
+            session: String::new(),
         }
     }
 
@@ -316,7 +366,11 @@ impl Scratch {
     #[cfg(test)]
     pub fn at(path: PathBuf) -> Self {
         let session = path.to_string_lossy().into_owned();
-        Self { path, session }
+        Self {
+            path,
+            session,
+            binding: String::new(),
+        }
     }
 
     /// Deterministic request id for summary fold number `generation` of
@@ -325,7 +379,13 @@ impl Scratch {
     /// always describes the content being sent: every retry of that snapshot
     /// shares it, and the next fold gets a new one.
     pub fn fold_request_id(&self, kind: &str, generation: u64) -> String {
-        rb_types::derived_request_id(&[&self.session, kind, &generation.to_string()])
+        rb_types::derived_request_id(&[
+            "hook:fold:v2",
+            &self.binding,
+            &self.session,
+            kind,
+            &generation.to_string(),
+        ])
     }
 
     pub fn fact_request_id(&self, adapter: &str, source: &str, text: &str) -> String {
@@ -526,9 +586,67 @@ impl Scratch {
                         "scratch too large",
                     ));
                 }
-                Ok((serde_json::from_str(&text).unwrap_or_default(), age))
+                Ok((serde_json::from_str(&text)?, age))
             })
             .ok()
+    }
+
+    fn absent(&self, err: &std::io::Error) -> bool {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return true;
+        }
+        // ENAMETOOLONG can also mean the whole path is too long. Only rule out
+        // a legacy entry if its basename alone exceeds this directory's limit.
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ENAMETOOLONG) {
+            use std::os::unix::ffi::OsStrExt;
+            let (Some(parent), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+                return false;
+            };
+            let Ok(dir) = std::ffi::CString::new(parent.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: dir is NUL-terminated and lives through the call.
+            #[allow(unsafe_code)]
+            let max = unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) };
+            return max > 0 && name.len() > max as usize;
+        }
+        false
+    }
+
+    /// Caller holds the directory lock. Only definite absence or expiry
+    /// permits a fresh identity; an unreadable file may contain a reservation.
+    fn retained(&self) -> bool {
+        let meta = match self.path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return true,
+            Err(err) => return !self.absent(&err),
+        };
+        let Ok(modified) = meta.modified() else {
+            return true;
+        };
+        let age = modified.elapsed().unwrap_or_default().as_secs();
+        if age <= STALE_TTL_SECONDS {
+            return true;
+        }
+        if age <= rb_types::REQUEST_ID_RETENTION_SECS as u64 {
+            let Some((data, _)) = self.load() else {
+                return true;
+            };
+            let identity = data.fold_identity(age);
+            if identity.fold_generation != 0
+                || identity.prior_summary_id.is_some()
+                || identity.pending_fold.is_some()
+                || !identity.pending_facts.is_empty()
+                || identity.last_fold.is_some()
+            {
+                if data != identity {
+                    self.write_at(&identity, Some(modified));
+                }
+                return true;
+            }
+        }
+        std::fs::remove_file(&self.path).is_err()
     }
 
     /// Reset the scratch after SessionEnd folds it: drop the buffered
@@ -771,7 +889,7 @@ fn truncate(value: &str) -> String {
     }
 }
 
-/// Drop stale capture data, retaining only settled fold identity while a request
+/// Drop stale capture data, retaining settled and pending identities while a request
 /// can still replay. Compaction must not refresh the expiration clock.
 pub fn prune_stale() {
     prune_stale_in(&cache::cache_dir());
@@ -797,29 +915,10 @@ pub(crate) fn prune_stale_in(directory: &std::path::Path) {
         if age <= STALE_TTL_SECONDS {
             continue;
         }
-        let scratch = Scratch {
-            path: entry.path(),
-            session: String::new(),
-        };
+        let scratch = Scratch::unbound(entry.path());
         let Some(_lock) = scratch.lock() else { return };
-        // A writer may have replaced the file between enumeration and locking.
-        let Ok(meta) = scratch.path.symlink_metadata() else {
-            continue;
-        };
-        if !meta.is_file() || meta.modified().ok() != Some(modified) {
-            continue;
-        }
-        if let Some((data, age)) = scratch.load() {
-            let identity = data.fold_identity(age);
-            // A read clock alone is not a settled fold and cannot pin a file.
-            if identity.fold_generation != 0 || identity.prior_summary_id.is_some() {
-                if data != identity {
-                    scratch.write_at(&identity, Some(modified));
-                }
-                continue;
-            }
-        }
-        let _ = std::fs::remove_file(scratch.path);
+        // Recheck age after locking: the file may have been replaced.
+        scratch.retained();
     }
 }
 
@@ -1237,16 +1336,42 @@ mod tests {
     }
 
     #[test]
-    fn for_session_is_injective_across_sessions_and_namespaces() {
+    fn cross_agent_sessions_isolate_context_and_version_fold_but_not_fact_keys() {
+        use rb_agents::AgentId::{ClaudeCode, Omp};
+        let tmp = tempfile::tempdir().unwrap();
         let ns = Namespace::Project("proj".into());
-        let a = Scratch::for_session(&ns, "session-1").path;
-        let b = Scratch::for_session(&ns, "session-2").path;
-        assert_ne!(a, b, "distinct sessions map to distinct files");
-
-        let other_ns = Namespace::Project("other".into());
-        let c = Scratch::for_session(&other_ns, "session-1").path;
-        assert_ne!(a, c, "same session in distinct namespaces stays separate");
+        let open = |agent, ns, sid| Scratch::for_session(tmp.path(), agent, ns, sid).unwrap();
+        let a = open(ClaudeCode, &ns, "shared");
+        a.record_context(Default::default());
+        let resumed = open(ClaudeCode, &ns, "shared");
+        assert!(resumed.read().context_known);
+        let original = a.fold_request_id("session_end", 0);
+        assert_eq!(original, resumed.fold_request_id("session_end", 0));
+        assert_ne!(
+            original,
+            rb_types::derived_request_id(&["shared", "session_end", "0"])
+        );
+        assert_eq!(
+            a.fact_request_id("claude-code", "origin", "body"),
+            rb_types::derived_request_id(&[
+                "hook:fact:v1",
+                "shared",
+                "claude-code",
+                "origin",
+                "body"
+            ])
+        );
+        for other in [
+            open(Omp, &ns, "shared"),
+            open(ClaudeCode, &ns, "another"),
+            open(ClaudeCode, &Namespace::Project("other".into()), "shared"),
+        ] {
+            assert_ne!(a.path, other.path);
+            assert_ne!(original, other.fold_request_id("session_end", 0));
+            assert!(!other.read().context_known);
+        }
     }
+
     #[test]
     fn durable_fact_sources_survive_end_and_identity_budget_does_not_evict() {
         let (_dir, scratch) = scratch();
@@ -1329,6 +1454,134 @@ mod tests {
         assert!(s.write(&data));
     }
 
+    const LEGACY: &str = "scratch-project_proj-c98083a0dc633cf7-80a026ee7d87df4.json";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_path_alone_does_not_prove_a_legacy_entry_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Scratch::unbound(dir.path().join(LEGACY));
+        let err = std::io::Error::from_raw_os_error(libc::ENAMETOOLONG);
+        assert!(!legacy.absent(&err));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_legacy_basename_does_not_block_bounded_scratch_or_recall() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = Namespace::Project("p".repeat(240));
+        let open = || Scratch::for_session(dir.path(), rb_agents::AgentId::Omp, &ns, "shared");
+        let scratch = open().unwrap();
+        scratch.record_context(Default::default());
+        assert!(open().unwrap().read().context_known);
+        let _held = scratch.lock().unwrap();
+        assert!(matches!(open(), Err(ScratchError::Unavailable)));
+    }
+
+    #[test]
+    fn legacy_scratch_refuses_pending_settled_retry_only_and_malformed_until_expiry() {
+        use rb_agents::AgentId::{ClaudeCode, Omp};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEGACY);
+        let ns = Namespace::Project("proj".into());
+        let open = |agent, session| Scratch::for_session(dir.path(), agent, &ns, session);
+        for bytes in [
+            r#"{"commands":["private"]}"#,
+            r#"{"prior_summary_id":"summary"}"#,
+            r#"{"fold_generation":2}"#,
+            r#"{"pending_fold":{"kind":"session_checkpoint","projection":{},"diagnostics":"","targets":[],"read_clock":0}}"#,
+            r#"{"pending_facts":[{"key":"k","diagnostics":"","offset":1}]}"#,
+            "{malformed",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            for agent in [ClaudeCode, Omp] {
+                assert!(matches!(open(agent, "shared"), Err(ScratchError::Legacy)));
+                assert!(open(agent, "fresh").is_ok());
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        let age = |days| {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(days * 86400))
+                .unwrap()
+        };
+        age(2u64);
+        prune_stale_in(dir.path());
+        assert!(
+            matches!(open(Omp, "shared"), Err(ScratchError::Legacy)),
+            "corruption cannot prove absence of a retry"
+        );
+        age(31u64);
+        assert!(open(Omp, "shared").is_ok());
+        std::fs::write(&path, r#"{"commands":["expired"]}"#).unwrap();
+        age(2u64);
+        let fresh = open(Omp, "shared").unwrap();
+        assert_eq!(fresh.read(), ScratchData::default());
+        let _held = fresh.lock().unwrap();
+        assert!(matches!(
+            open(ClaudeCode, "shared"),
+            Err(ScratchError::Unavailable)
+        ));
+        std::fs::write(&path, "{malformed").unwrap();
+        age(31u64);
+        assert!(matches!(
+            open(ClaudeCode, "shared"),
+            Err(ScratchError::Legacy)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{malformed");
+    }
+
+    #[test]
+    fn legacy_scratch_retains_ambiguous_retries_but_not_activity_after_one_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = Scratch::at(tmp.path().join(LEGACY));
+        let mut snapshot = ScratchData {
+            commands: vec!["private".into()],
+            ..Default::default()
+        };
+        let pending = PendingFold {
+            kind: "session_checkpoint".into(),
+            projection: Projection {
+                digest: Some("digest".into()),
+                transcript: None,
+            },
+            diagnostics: String::new(),
+            targets: vec![id()],
+            read_clock: 1,
+        };
+        let aged = SystemTime::now() - Duration::from_secs(25 * 3600);
+        snapshot.pending_fold = Some(pending.clone());
+        assert!(legacy.write_at(&snapshot, Some(aged)));
+        prune_stale_in(tmp.path());
+        let compacted: ScratchData =
+            serde_json::from_slice(&std::fs::read(&legacy.path).unwrap()).unwrap();
+        assert!(compacted.commands.is_empty());
+        assert_eq!(compacted.pending_fold, Some(pending));
+        assert!(
+            legacy.path.metadata().unwrap().modified().unwrap() <= aged + Duration::from_secs(1)
+        );
+        snapshot.pending_fold = None;
+        snapshot.pending_facts.push(PendingFact {
+            key: "retry".into(),
+            scope: None,
+            diagnostics: String::new(),
+            predecessor: None,
+            offset: 0,
+        });
+        assert!(legacy.write_at(&snapshot, Some(aged)));
+        prune_stale_in(tmp.path());
+        let compacted: ScratchData =
+            serde_json::from_slice(&std::fs::read(&legacy.path).unwrap()).unwrap();
+        assert_eq!(compacted.pending_facts, snapshot.pending_facts);
+        let expired = SystemTime::now() - Duration::from_secs(31 * 86400);
+        assert!(legacy.write_at(&snapshot, Some(expired)));
+        prune_stale_in(tmp.path());
+        assert!(!legacy.path.exists());
+    }
+
     #[test]
     fn busy_pruning_cannot_resurrect_an_expired_payload() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1340,6 +1593,7 @@ mod tests {
         s.append(Kind::Command, "expired command");
         s.record_reads(ReadChannel::Injected, [id()]);
         add_active_retry_state(&s);
+        let reserved = s.read();
         std::fs::File::options()
             .write(true)
             .open(&path)
@@ -1356,11 +1610,9 @@ mod tests {
         assert_eq!(resumed.commands, ["new command"]);
         assert_eq!(resumed.prior_summary_id, Some(previous));
         assert!(resumed.context_currentness_unknown && resumed.read_set.is_empty());
-        assert!(
-            resumed.last_fold.is_none()
-                && resumed.pending_fold.is_none()
-                && resumed.pending_facts.is_empty()
-        );
+        assert_eq!(resumed.last_fold, reserved.last_fold);
+        assert_eq!(resumed.pending_fold, reserved.pending_fold);
+        assert_eq!(resumed.pending_facts, reserved.pending_facts);
     }
 
     #[test]
@@ -1396,15 +1648,38 @@ mod tests {
     }
 
     #[test]
+    fn expiry_preserves_the_nonterminal_transcript_guard_after_link_recovery() {
+        let summary_id = id();
+        let data = ScratchData {
+            prior_summary_id: Some(summary_id.clone()),
+            last_fold: Some(LastFold {
+                summary_id,
+                projection: Projection {
+                    digest: None,
+                    transcript: Some("source".into()),
+                },
+                terminal: false,
+                retry_links: vec![],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            data.fold_identity(STALE_TTL_SECONDS + 1).last_fold,
+            data.last_fold
+        );
+    }
+
+    #[test]
     fn aged_fold_identity_survives_pruning() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("scratch-resumed.json");
+        let path = tmp.path().join("scratch-v2-resumed.json");
         let s = Scratch::at(path.clone());
         let previous = id();
         assert!(s.settle_fold(&s.read(), Some(&previous), None, true));
         s.append(Kind::Command, "private command");
         s.record_reads(ReadChannel::Injected, [id()]);
         add_active_retry_state(&s);
+        let reserved = s.read();
         let age = |hours| {
             let modified = SystemTime::now() - Duration::from_secs(hours * 3600);
             std::fs::File::options()
@@ -1425,11 +1700,9 @@ mod tests {
             s.fold_request_id("session_end", 0)
         );
         assert!(data.commands.is_empty() && data.read_set.is_empty() && !data.context_known);
-        assert!(
-            data.last_fold.is_none()
-                && data.pending_fold.is_none()
-                && data.pending_facts.is_empty()
-        );
+        assert_eq!(data.last_fold, reserved.last_fold);
+        assert_eq!(data.pending_fold, reserved.pending_fold);
+        assert_eq!(data.pending_facts, reserved.pending_facts);
         assert!(path.metadata().unwrap().modified().unwrap() <= modified + Duration::from_secs(1));
         age(31_u64 * 24);
         prune_stale_in(tmp.path());

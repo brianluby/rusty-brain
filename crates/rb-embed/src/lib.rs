@@ -6,6 +6,8 @@
 //! offline ONNX embeddings via fastembed.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(any(test, feature = "local"))]
+mod cache;
 mod deterministic;
 #[cfg(feature = "local")]
 mod local;
@@ -14,9 +16,14 @@ mod voyage;
 
 pub use deterministic::DeterministicProvider;
 #[cfg(feature = "local")]
-pub use local::{LocalProvider, PinnedFile, PinnedModel, ALL_MINILM_L6_V2};
+pub use local::{
+    cached_pin, CachedPin, LocalProvider, PinnedFile, PinnedModel, ALL_MINILM_L6_V2,
+    DEFAULT_DIM as LOCAL_DEFAULT_DIM, DEFAULT_MODEL as LOCAL_DEFAULT_MODEL,
+};
 pub use provider::{EmbedKind, EmbeddingProvider};
-pub use voyage::VoyageProvider;
+pub use voyage::{
+    VoyageProvider, DEFAULT_DIM as VOYAGE_DEFAULT_DIM, DEFAULT_MODEL as VOYAGE_DEFAULT_MODEL,
+};
 
 #[cfg(all(test, feature = "local"))]
 mod local_export_tests {

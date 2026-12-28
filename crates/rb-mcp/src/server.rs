@@ -417,6 +417,8 @@ mod tests {
                     vectors: 0,
                 },
                 Request::RetryCleanup => unreachable!("no MCP operation retries cleanup"),
+                Request::FoldReceipt { .. } => unreachable!("no MCP operation reads hook receipts"),
+                Request::ProjectReadiness => unreachable!("no MCP operation probes readiness"),
                 Request::Scrub => Response::Scrubbed {
                     scanned: 0,
                     redacted: 0,

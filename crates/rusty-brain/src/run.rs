@@ -88,11 +88,40 @@ fn collect_anchor_filters(
     file.into_iter().chain(commit).chain(symbol).collect()
 }
 
+/// Run project commands before logging, pin acceptance, or client setup. These
+/// inspect the invocation directory, not a caller-supplied resolved namespace.
+pub fn project_command(cli: &Cli) -> Option<anyhow::Result<()>> {
+    let doctor = match cli.command {
+        Command::Doctor { project: true } => true,
+        Command::Init { project: true, .. } => false,
+        _ => return None,
+    };
+    if cli.accept_namespace_override {
+        return Some(Err(anyhow::anyhow!(
+            "project inspection cannot accept a namespace override"
+        )));
+    }
+    Some(if doctor {
+        crate::doctor::project::run(cli)
+    } else {
+        crate::project_init::run(cli)
+    })
+}
+
 /// Execute the parsed CLI with a pre-resolved `namespace` (resolved OFF the
 /// async runtime by `main`, since detection shells out to git and reads files).
 /// `serve` blocks until Ctrl-C; client commands connect (auto-starting the
 /// daemon), issue one request, print to stdout, and return.
 pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()> {
+    if matches!(
+        cli.command,
+        Command::Init { project: true, .. } | Command::Doctor { project: true }
+    ) {
+        return tokio::task::spawn_blocking(move || project_command(&cli))
+            .await
+            .map_err(|_| anyhow::anyhow!("project inspection interrupted"))?
+            .context("expected a project command")?;
+    }
     // One resolution for every subcommand: env > ~/.config/rusty-brain/
     // config.toml > defaults (C1). A malformed config file fails closed here
     // with the file path in the message; unknown keys only warn.
@@ -232,7 +261,7 @@ pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()>
         }
         // Doctor diagnoses the system AS IT IS: it must not auto-start the
         // daemon (run_client would), so it is dispatched before it.
-        Command::Doctor => {
+        Command::Doctor { .. } => {
             crate::doctor::run_doctor(
                 &socket_path,
                 &db_path,
@@ -321,7 +350,9 @@ async fn run_client(
     match command {
         Command::Serve { .. } => anyhow::bail!("internal: serve must be handled before run_client"),
         Command::Mcp => anyhow::bail!("internal: mcp must be handled before run_client"),
-        Command::Doctor => anyhow::bail!("internal: doctor must be handled before run_client"),
+        Command::Doctor { .. } => {
+            anyhow::bail!("internal: doctor must be handled before run_client")
+        }
         Command::Decision { .. } => {
             anyhow::bail!("internal: decision must be prepared before connecting")
         }
@@ -333,6 +364,7 @@ async fn run_client(
             importance,
             undo,
             list_batches,
+            ..
         } => {
             if list_batches {
                 let batches = import::list_batches(db_path);

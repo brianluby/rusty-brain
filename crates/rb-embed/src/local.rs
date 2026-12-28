@@ -8,6 +8,7 @@
 //! revision with SHA-256-checked files; there is no network access in unit
 //! tests (the real-embedding tests are `#[ignore]`).
 
+pub use crate::cache::{CachedPin, PinnedFile};
 use crate::provider::{EmbedKind, EmbeddingProvider};
 use async_trait::async_trait;
 use fastembed::{
@@ -33,13 +34,6 @@ pub fn resolve_model_name(name: &str) -> &str {
     } else {
         name
     }
-}
-
-/// One file of a pinned model revision and its SHA-256 (lowercase hex).
-#[derive(Debug, Clone, Copy)]
-pub struct PinnedFile {
-    pub name: &'static str,
-    pub sha256: &'static str,
 }
 
 /// An exact Hugging Face revision of a local model. Loading fetches these
@@ -95,7 +89,7 @@ pub const ALL_MINILM_L6_V2: PinnedModel = PinnedModel {
 /// rather than guessing a dimension.
 pub fn pinned_model(name: &str) -> rb_types::Result<&'static PinnedModel> {
     match resolve_model_name(name) {
-        "all-MiniLM-L6-v2" => Ok(&ALL_MINILM_L6_V2),
+        DEFAULT_MODEL => Ok(&ALL_MINILM_L6_V2),
         other => Err(Error::Embedding(format!(
             "unsupported local embedding model: {other}"
         ))),
@@ -106,7 +100,7 @@ pub fn pinned_model(name: &str) -> rb_types::Result<&'static PinnedModel> {
 /// `Error::Embedding` (the dim contract is sacred; never guess).
 pub fn dim_for_model(name: &str) -> rb_types::Result<usize> {
     match resolve_model_name(name) {
-        "all-MiniLM-L6-v2" => Ok(DEFAULT_DIM),
+        DEFAULT_MODEL => Ok(DEFAULT_DIM),
         other => Err(Error::Embedding(format!(
             "unsupported local embedding model: {other}"
         ))),
@@ -156,14 +150,36 @@ fn resolve_max_tokens(
     Ok(n)
 }
 
+fn cache_root() -> PathBuf {
+    std::env::var("HF_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(fastembed::get_cache_dir()))
+}
+
+/// Inspect only the pinned snapshot. Never initialize a hub client or a model.
+pub fn cached_pin() -> CachedPin {
+    let pin = &ALL_MINILM_L6_V2;
+    crate::cache::inspect_pin(
+        &cache_root(),
+        pin.repo,
+        pin.revision,
+        &[
+            pin.config,
+            pin.tokenizer,
+            pin.tokenizer_config,
+            pin.special_tokens_map,
+            pin.onnx,
+        ],
+        128 * 1024 * 1024,
+    )
+}
+
 /// Fetch and hash-check every pinned file, using the same cache and endpoint
 /// resolution as fastembed 5.15's own download path (`HF_HOME` is the cache
 /// root itself, not `$HF_HOME/hub`), so files an older install already cached
 /// at this revision are reused. Offline after the first load.
 fn fetch_pinned(pin: &PinnedModel) -> rb_types::Result<PinnedBytes> {
-    let cache_dir = std::env::var("HF_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(fastembed::get_cache_dir()));
+    let cache_dir = cache_root();
     let endpoint =
         std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".to_string());
     // hf-hub reads only its token file; also honor HF_TOKEN for gated mirrors.
@@ -367,6 +383,7 @@ impl EmbeddingProvider for LocalProvider {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
     use crate::provider::EmbeddingProvider;
 
     #[test]

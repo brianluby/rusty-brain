@@ -4692,6 +4692,16 @@ async fn hook_recovery_never_adopts_a_decision_or_retires_a_newly_keyed_summary(
     };
     let mut hook = connect("my-session").await.unwrap();
     let tags = ["hook", "session-summary"];
+    let receipt = |key: &str| rb_proto::Request::FoldReceipt {
+        request_id: key.into(),
+    };
+    assert!(matches!(
+        hook.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    assert!(
+        matches!(cli.request(receipt("fold-1")).await.unwrap(), rb_proto::Response::Error {kind,..} if kind == "permission_denied")
+    );
     let fold = rb_types::derived_request_id(&["my-session", "session_end", "0"]);
     let rb_proto::Response::Remembered { id: decision, .. } =
         send_decision(&mut cli, &decision_write(&fold, "Use SQLite", None)).await
@@ -4709,10 +4719,42 @@ async fn hook_recovery_never_adopts_a_decision_or_retires_a_newly_keyed_summary(
         .await
         .unwrap();
     assert!(
+        matches!(hook.request(receipt("fold-1")).await.unwrap(), rb_proto::Response::FoldReceipt {id:Some(found)} if found==id)
+    );
+    assert!(matches!(
+        hook.request(receipt(&fold)).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    assert!(
         matches!(remember_keyed(&mut hook,"fold-1","two",&tags,5).await,
         Err(Error::RequestIdReused {memory_id:Some(prior),..}) if prior==id)
     );
+    for (project, agent) in [
+        (ns.clone(), "codex"),
+        (Namespace::Project("other".into()), "omp"),
+    ] {
+        let mut foreign = Client::connect_with_identity(
+            &daemon.socket,
+            project,
+            Some(ClientIdentity {
+                source: Some("hook".into()),
+                session_id: Some("my-session".into()),
+                agent: Some(agent.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            foreign.request(receipt("fold-1")).await.unwrap(),
+            rb_proto::Response::FoldReceipt { id: None }
+        ));
+    }
     let mut other = connect("other-session").await.unwrap();
+    assert!(matches!(
+        other.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
     assert!(matches!(
         remember_keyed(&mut other, "fold-1", "two", &tags, 5).await,
         Err(Error::RequestIdReused {
@@ -4729,6 +4771,10 @@ async fn hook_recovery_never_adopts_a_decision_or_retires_a_newly_keyed_summary(
     )
     .await
     .unwrap();
+    assert!(matches!(
+        hook.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
     for holder in [id, decision] {
         assert!(matches!(
             hook.remember_superseding(

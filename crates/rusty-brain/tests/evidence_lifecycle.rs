@@ -137,7 +137,7 @@ impl Project {
 
 #[test]
 fn claude_summary_keeps_the_mcp_decision_it_read_after_cli_replacement() -> anyhow::Result<()> {
-    let (project, _daemon) = Project::start()?;
+    let (mut project, _daemon) = Project::start()?;
     let key = "database/production";
     let session = "claude-database";
     let postgres = "fn postgres() {\n    connect(\"postgres\");\n}";
@@ -332,6 +332,46 @@ fn claude_summary_keeps_the_mcp_decision_it_read_after_cli_replacement() -> anyh
         json!([])
     );
     assert_source();
+    assert_eq!(successor["dependency_review"], false);
+    let prompt = "Implement database failover checks";
+    let reply = project.hook(
+        "claude-after-replacement",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}),
+    );
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("fresh prompt must return the dependent summary");
+    let prefix = format!("- {s} ");
+    let row = context
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .expect("summary preview");
+    assert!(row
+        .split_once(" subject=")
+        .unwrap()
+        .0
+        .ends_with(rb_tokens::context::DEPENDENCY_REVIEW_MARKER));
+
+    let other = &mut project;
+    other.repo = other.dir.path().join("other-project");
+    std::fs::create_dir(&other.repo)?;
+    other.git(&["init", "-q"]);
+    assert_eq!(other.cli(&["decision", "get", key])["status"], "absent");
+    assert_eq!(
+        other.mcp("decision_impact", &json!({"source_id":a}))["items"],
+        json!([])
+    );
+    let isolated = other.hook(
+        "claude-after-replacement",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}),
+    );
+    let other_context = isolated["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("empty project should report abstention");
+    assert!(other_context.contains("No memory injected"));
+    for hidden in [a, b, s, rb_tokens::context::DEPENDENCY_REVIEW_MARKER] {
+        assert!(!other_context.contains(hidden));
+    }
     Ok(())
 }
 

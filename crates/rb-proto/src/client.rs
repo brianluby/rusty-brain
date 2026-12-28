@@ -35,7 +35,9 @@ pub struct Client<S = UnixStream> {
     /// i.e. it evaluates typed code anchors instead of silently dropping
     /// (`Remember.anchors`) or ignoring (pre-filter daemons) them.
     supports_anchors: bool,
-    supports_decisions: bool,
+    advertises_agent_decisions: bool,
+    supports_project_readiness: bool,
+    supports_fold_receipt: bool,
     /// Whether the daemon accepts durable curation intent on write requests.
     supports_human_curation: bool,
     supports_legacy_quarantine: bool,
@@ -144,11 +146,18 @@ where
             state: ConnectionState::Idle,
             supports_anchors,
             supports_human_curation,
-            supports_decisions: supports_anchors
-                && ack
-                    .capabilities
-                    .iter()
-                    .any(|c| c == crate::CAP_AGENT_DECISIONS),
+            advertises_agent_decisions: ack
+                .capabilities
+                .iter()
+                .any(|c| c == crate::CAP_AGENT_DECISIONS),
+            supports_fold_receipt: ack
+                .capabilities
+                .iter()
+                .any(|c| c == crate::CAP_FOLD_RECEIPT),
+            supports_project_readiness: ack
+                .capabilities
+                .iter()
+                .any(|c| c == crate::CAP_PROJECT_READINESS),
             supports_legacy_quarantine: ack
                 .capabilities
                 .iter()
@@ -167,6 +176,17 @@ where
     #[must_use]
     pub fn supports_anchors(&self) -> bool {
         self.supports_anchors
+    }
+
+    /// Raw advertised bit. Decision calls additionally require anchors.
+    #[must_use]
+    pub fn advertises_agent_decisions(&self) -> bool {
+        self.advertises_agent_decisions
+    }
+
+    #[must_use]
+    pub fn supports_project_readiness(&self) -> bool {
+        self.supports_project_readiness
     }
 
     /// One page of the hashed file anchors of active memories in this
@@ -296,7 +316,19 @@ where
                 "connection has an unfinished request, is streaming, or is broken".into(),
             ));
         }
-        if matches!(req, Request::Decision(_)) && !self.supports_decisions {
+        if matches!(req, Request::FoldReceipt { .. }) && !self.supports_fold_receipt {
+            return Err(Error::InvalidArgument(
+                "daemon does not advertise fold receipts".into(),
+            ));
+        }
+        if matches!(req, Request::ProjectReadiness) && !self.supports_project_readiness {
+            return Err(Error::InvalidArgument(
+                "daemon does not advertise project readiness".into(),
+            ));
+        }
+        if matches!(req, Request::Decision(_))
+            && !(self.supports_anchors && self.advertises_agent_decisions)
+        {
             return Err(Error::InvalidArgument(
                 "daemon lacks agent_decisions or anchors; upgrade and restart the daemon".into(),
             ));
@@ -1016,6 +1048,30 @@ where
         }
     }
 
+    /// Read only from a previously verified local peer. The caller still
+    /// needs to compare namespace, admission and site before attribution.
+    pub async fn project_readiness(&mut self) -> Result<rb_types::ProjectReadiness> {
+        match self.request(Request::ProjectReadiness).await? {
+            Resp::ProjectReadiness { readiness } => {
+                if readiness.dimension == 0
+                    || readiness.db_dimension == Some(0)
+                    || readiness.model.trim().is_empty()
+                    || readiness.input_version.trim().is_empty()
+                    || readiness
+                        .db_model
+                        .as_ref()
+                        .is_some_and(|m| m.trim().is_empty())
+                    || readiness.coverage.is_some_and(|c| !c.is_consistent())
+                {
+                    return Err(Error::Storage("invalid project readiness evidence".into()));
+                }
+                Ok(readiness)
+            }
+            Resp::Error { kind, message } => Err(response_error_to_error(&kind, &message)),
+            _ => Err(Error::Storage("unexpected project readiness reply".into())),
+        }
+    }
+
     /// Namespace-scoped observability aggregate (doctor/stats PRD). Returns
     /// `(stats, provider_model, writer_alive)`: the read-pool aggregate for
     /// this connection's namespace, the daemon's running embedding-model
@@ -1484,6 +1540,8 @@ mod wrapper_tests {
             };
             let resp = match req {
                 Request::Decision(_) => panic!("decision sent to incompatible peer"),
+                Request::FoldReceipt { .. } => panic!("receipt lookup sent to incompatible peer"),
+                Request::ProjectReadiness => panic!("probe sent to incompatible peer"),
                 Request::HashedAnchors { .. } => Response::HashedAnchors { anchors: vec![] },
                 Request::ReportAnchorObservations { observations, .. } => {
                     Response::AnchorObservationsRecorded {
@@ -2299,6 +2357,102 @@ mod wrapper_tests {
         assert_eq!(page.precision, rb_types::TimePrecision::Second);
         assert!(!page.truncated);
         drop(c);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_readiness_is_gated_independently_of_decisions_and_anchors() {
+        for caps in [
+            vec![],
+            vec![crate::CAP_AGENT_DECISIONS.into()],
+            vec![crate::CAP_ANCHORS.into(), crate::CAP_AGENT_DECISIONS.into()],
+        ] {
+            let (_dir, path) = socket_path();
+            let listener = UnixListener::bind(&path).unwrap();
+            let decisions = !caps.is_empty();
+            let anchors = caps.len() == 2;
+            let server = tokio::spawn(serve_with_capabilities(listener, MemoryId::new(), caps));
+            let mut c = connect(&path).await;
+            assert_eq!(c.advertises_agent_decisions(), decisions);
+            assert_eq!(c.supports_anchors(), anchors);
+            assert!(!c.supports_project_readiness());
+            assert!(matches!(
+                c.request(Request::FoldReceipt {
+                    request_id: "fold-1".into()
+                })
+                .await,
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                c.send_request(&Request::ProjectReadiness).await,
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                c.project_readiness().await,
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                c.request(Request::Ping).await.unwrap(),
+                Response::Pong { .. }
+            ));
+            drop(c);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn project_readiness_rejects_malformed_and_overflowing_evidence() {
+        let (_dir, path) = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = bounded_framed(stream);
+            let _: Handshake = read_frame(&mut framed).await.unwrap();
+            write_frame(
+                &mut framed,
+                &HandshakeAck {
+                    contract_version: CONTRACT_VERSION,
+                    ok: true,
+                    message: None,
+                    capabilities: vec![crate::CAP_PROJECT_READINESS.into()],
+                },
+            )
+            .await
+            .unwrap();
+            for (live, missing, pending, dimension) in [
+                (1, 1, 0, 8),
+                (0, 1, 1, 8),
+                (0, u64::MAX, 0, 8),
+                (2, 1, 2, 0),
+                (2, 1, 2, 8),
+            ] {
+                assert!(matches!(
+                    read_frame::<_, Request>(&mut framed).await.unwrap(),
+                    Request::ProjectReadiness
+                ));
+                write_frame(&mut framed, &serde_json::json!({"result":"ProjectReadiness", "readiness":{
+                    "namespace":"project:probe", "db_path":"/tmp/db", "db_file_identity":[2,3], "site_matches":true,
+                    "writer_alive":true, "enrichment_active":false, "model":"local", "dimension":dimension, "input_version":"v2",
+                    "db_model":"local", "db_dimension":8, "coverage":{"live":live, "missing":missing, "stale":1, "current":0, "pending":pending}
+                }})).await.unwrap();
+            }
+        });
+        let mut c = Client::connect(&path, Namespace::Project("probe".into()))
+            .await
+            .unwrap();
+        assert!(c.supports_project_readiness());
+        for _ in 0..4 {
+            assert!(c.project_readiness().await.is_err());
+        }
+        assert_eq!(
+            c.project_readiness()
+                .await
+                .unwrap()
+                .coverage
+                .unwrap()
+                .pending,
+            2
+        );
         server.await.unwrap();
     }
 
