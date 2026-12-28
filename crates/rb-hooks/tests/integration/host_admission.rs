@@ -77,6 +77,32 @@ fn project_admission_rejects_unowned_callbacks_before_connection_or_scratch() {
             json!({"hook_event_name":"SessionEnd", "session_id":"a", "sessionID":"b"}),
         ),
         (
+            "claude-code",
+            json!({"hook_event_name":"Stop", "session_id":"a"}),
+        ),
+        (
+            "claude-code",
+            json!({"hook_event_name":"project_binding", "session_id":"a"}),
+        ),
+        (
+            "omp",
+            json!({"type":"project_binding", "session_id":"a", "expected_namespace":"other"}),
+        ),
+        // Gemini passes these through to the binary's session and cwd guards.
+        ("gemini", json!({"hook_event_name":"PreCompress"})),
+        (
+            "gemini",
+            json!({"hook_event_name":"PreCompress", "session_id":"  "}),
+        ),
+        (
+            "gemini",
+            json!({"hook_event_name":"PreCompress", "session_id":"a", "cwd":"."}),
+        ),
+        (
+            "gemini",
+            json!({"hook_event_name":"AfterTool", "session_id":"a", "tool_name":"RustyBrain:Context", "tool_response":{"stable":[]}}),
+        ),
+        (
             "omp",
             json!({"type":"before_agent_start", "session_id":"a", "sessionId":"b", "prompt":"lookup"}),
         ),
@@ -106,9 +132,12 @@ fn project_admission_rejects_unowned_callbacks_before_connection_or_scratch() {
         ),
     ] {
         let mut event = event;
-        event["cwd"] = json!(dir.path());
+        if event.get("cwd").is_none() {
+            event["cwd"] = json!(dir.path());
+        }
         let mut child = hooks_command()
             .args(["--agent", agent])
+            .env_clear()
             .current_dir(dir.path())
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
@@ -131,6 +160,11 @@ fn project_admission_rejects_unowned_callbacks_before_connection_or_scratch() {
         assert!(result.status.success());
         let output: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(output["continue"], true);
+        match agent {
+            "claude-code" => assert_eq!(output["suppressOutput"], true),
+            "omp" => assert_eq!(output["prepared"], false),
+            _ => {}
+        }
         for field in [
             "message",
             "systemMessage",

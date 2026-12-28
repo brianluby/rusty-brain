@@ -250,7 +250,9 @@ installers and skip OMP.
   `get`/`history` detail; previews are not complete claims.
 - Later prompts suppress unchanged stable previews. A changed or unavailable
   current state produces a correction rather than silently treating old text as
-  current. Prepared output is not a host-delivery acknowledgement.
+  current. If the bridge drops a prepared correction, the next prompt warns
+  that earlier previews are unverified. Bridge acceptance is not proof that
+  the host displayed or retained the message.
 - Failed startup preparation retries on the next prompt. Successful empty
   preparation does not keep retrying startup.
 - Cold `--resume` also emits `session_start`. Retained conversation, compaction

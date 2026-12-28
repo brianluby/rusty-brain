@@ -111,7 +111,14 @@ fn run() -> serde_json::Value {
         return serde_json::json!({"continue": true, "namespace": name});
     }
     let scratch = match Scratch::for_session(&cache::cache_dir(), args.agent, &namespace, session) {
-        Ok(scratch) => Some(scratch),
+        Ok(mut scratch) => {
+            if args.agent == rb_agents::AgentId::Omp
+                && matches!(ctx.event, HookEvent::BeforeAgentStart { .. })
+            {
+                scratch.bind_preparation(&raw);
+            }
+            Some(scratch)
+        }
         Err(ScratchError::Legacy) => {
             eprintln!("rusty-brain: legacy session state; finish with matching old hooks or start a new session ID");
             return skip();
@@ -584,6 +591,43 @@ mod tests {
             name, "rusty-brain-hooks",
             "auto-start must NOT target the hooks binary"
         );
+    }
+
+    #[test]
+    fn dispatch_prunes_abandoned_sessions_only_on_stateful_startup() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let _cache = EnvGuard::set("XDG_CACHE_HOME", root.path());
+        let dir = root.path().join("rusty-brain");
+        std::fs::create_dir(&dir).unwrap();
+        let abandoned = dir.join("scratch-abandoned.json");
+        let mut file = std::fs::File::create(&abandoned).unwrap();
+        std::io::Write::write_all(&mut file, br#"{"files":["old.rs"]}"#).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        let active = Scratch::at(dir.join("scratch-active.json"));
+        let agent = rb_agents::AgentId::Omp;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (scratch, startup, retained) in [
+            (None, true, true),
+            (Some(&active), false, true),
+            (Some(&active), true, false),
+        ] {
+            let ctx = rb_agents::HookContext {
+                event: HookEvent::BeforeAgentStart {
+                    prompt: Some("lookup".into()),
+                    startup,
+                },
+                cwd: root.path().into(),
+                session_id: Some("active".into()),
+                transcript_path: None,
+                transcript_jsonl: None,
+            };
+            runtime.block_on(dispatch::dispatch(agent, None, scratch, &ctx));
+            assert_eq!(abandoned.try_exists().unwrap(), retained);
+        }
     }
 
     #[test]

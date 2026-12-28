@@ -175,6 +175,25 @@ fn preview_ignores_rejected_claim_and_never_imports_or_pins() {
 }
 
 #[test]
+fn project_parse_errors_redact_arguments_but_help_still_works() {
+    let f = Fixture::new();
+    for mode in ["init", "doctor"] {
+        let error = f.execute(
+            f.cli()
+                .args([mode, "--project", "hidden-file-value\x1b[31m"]),
+            false,
+        );
+        assert_eq!(error.status.code(), Some(2));
+        assert!(error.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&error.stderr).contains(&format!("{mode} --help")));
+
+        let help = f.execute(f.cli().args([mode, "--project", "--help"]), true);
+        assert!(String::from_utf8_lossy(&help.stdout).contains("--project"));
+        assert!(help.stderr.is_empty());
+    }
+}
+
+#[test]
 fn invalid_combinations_are_rejected_before_resolution_or_startup() {
     let f = Fixture::new();
     fs::write(f.root.join("CLAUDE.md"), "---\nproject: rejected\n---\n").unwrap();

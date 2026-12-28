@@ -1106,6 +1106,7 @@ async fn prepare_prompt(
     };
     let query = prompt.unwrap_or_default().trim();
     let prior = scratch.map(Scratch::read).unwrap_or_default();
+    let unconfirmed = scratch.is_some_and(|s| s.correction_unconfirmed(&prior));
     let mut delivery = prior.context_delivery;
     let mut context = if startup || !delivery.entries.is_empty() {
         client.context().await
@@ -1113,7 +1114,9 @@ async fn prepare_prompt(
         None
     };
     let startup_prepared = !startup || context.is_some();
-    let correction = if scratch.is_none() || prior.context_currentness_unknown {
+    let correction = if unconfirmed {
+        Some("# Rusty Brain — Current-state correction\nAn earlier correction was not confirmed. Previous previews are not proven current; recheck context/get/history before relying on them.\n".to_string())
+    } else if scratch.is_none() || prior.context_currentness_unknown {
         Some("# Rusty Brain — Current-state correction\nEarlier host context is not proven current: its preparation ledger is unavailable. Recheck context/get/history before relying on earlier previews; prior host text cannot be revoked.\n".to_string())
     } else if !delivery.entries.is_empty() {
         match &context {
@@ -1131,6 +1134,7 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
+    let has_correction = correction.is_some();
     let (results, covered, notice) =
         delivery.prepare_prompt(context.as_ref(), results, abstained, correction);
     let (message, overridden) = verified_preparation(
@@ -1167,7 +1171,7 @@ async fn prepare_prompt(
     // No await after persisting: cancellation must not consume an unprepared correction.
     if let Some(scratch) = scratch {
         if startup_prepared {
-            scratch.record_context(delivery);
+            scratch.record_preparation(delivery, has_correction || !overridden.is_empty());
         }
         record_injected(scratch, result.system_message.as_deref());
     }

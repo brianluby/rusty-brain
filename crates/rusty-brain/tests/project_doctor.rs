@@ -112,7 +112,10 @@ fn absent_service_and_invalid_config_have_parity_without_side_effects() {
         ["--accept-namespace-override", "doctor", "--project"],
         ["doctor", "--project", "--accept-namespace-override"],
     ] {
-        f.safe(f.cli().args(args).output().unwrap(), false);
+        let rejected = f.cli().args(args).output().unwrap();
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("namespace override"));
+        assert!(f.safe(rejected, false).is_empty());
     }
     assert_eq!(fs::read_dir(&f.root).unwrap().count(), 0);
     let dir = f.root.join("rusty-brain");
@@ -358,6 +361,40 @@ fn stalled_handshake_is_bounded() {
     assert_eq!(check(&report, "protocol")["reason"], "timeout");
     assert!(start.elapsed() < Duration::from_secs(10));
     drop(listener);
+}
+
+#[cfg(feature = "local")]
+#[test]
+fn passive_cache_inspection_prefers_hf_home_then_fastembed_cache() {
+    let f = Fixture::new();
+    let pin = &rb_embed::ALL_MINILM_L6_V2;
+    let cache = f.root.join("cache");
+    let repo = cache.join(format!("models--{}", pin.repo.replace('/', "--")));
+    let snapshot = repo.join("snapshots").join(pin.revision);
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::create_dir(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs").join(pin.revision), pin.revision).unwrap();
+    let config = snapshot.join(pin.config.name);
+    fs::write(&config, PRIVATE).unwrap();
+
+    let missing = f.root.join("missing");
+    for (hf_home, fastembed, expected) in [
+        (Some(&cache), &missing, "corrupt"),
+        (Some(&missing), &cache, "missing"),
+        (None, &cache, "corrupt"),
+    ] {
+        let mut cmd = f.cli();
+        cmd.env("RB_EMBED_BACKEND", "local")
+            .env("FASTEMBED_CACHE_DIR", fastembed);
+        if let Some(root) = hf_home {
+            cmd.env("HF_HOME", root);
+        }
+        let report = f.report(&mut cmd, false);
+        assert_eq!(check(&report, "cache")["reason"], expected);
+    }
+    assert!(!missing.exists());
+    assert_eq!(fs::read_to_string(config).unwrap(), PRIVATE);
+    assert_eq!(fs::read_dir(snapshot).unwrap().count(), 1);
 }
 
 #[test]

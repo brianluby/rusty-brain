@@ -217,6 +217,9 @@ pub struct ScratchData {
     pub context_known: bool,
     #[serde(default)]
     pub context_currentness_unknown: bool,
+    /// A correction prepared by Rust but not yet acknowledged by the OMP bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_correction: Option<String>,
     /// The memories this session was shown or looked up (openspec
     /// `session-read-set`): ids and channel only. At session end the summary
     /// is linked to them with `derived_from`. Dropped with the observations
@@ -306,6 +309,8 @@ pub struct Scratch {
     binding: String,
     /// Native session identity remains part of the existing fact key.
     session: String,
+    preparation: Option<String>,
+    accepted: Option<String>,
 }
 
 #[derive(Debug)]
@@ -336,6 +341,8 @@ impl Scratch {
             )),
             binding: digest,
             session: session_id.to_owned(),
+            preparation: None,
+            accepted: None,
         };
         let legacy = Self::unbound(directory.join(cache::legacy_file(&namespace, session_id)));
         let Some(_lock) = scratch.lock() else {
@@ -359,6 +366,8 @@ impl Scratch {
             path,
             binding: String::new(),
             session: String::new(),
+            preparation: None,
+            accepted: None,
         }
     }
 
@@ -370,6 +379,8 @@ impl Scratch {
             path,
             session,
             binding: String::new(),
+            preparation: None,
+            accepted: None,
         }
     }
 
@@ -663,6 +674,7 @@ impl Scratch {
                 context_delivery: prior.context_delivery,
                 context_known: prior.context_known,
                 context_currentness_unknown: prior.context_currentness_unknown,
+                pending_correction: prior.pending_correction,
                 ..Default::default()
             })
         });
@@ -783,10 +795,39 @@ impl Scratch {
         })
     }
 
-    /// Preserve capture data while updating the bounded context preparation ledger.
+    /// Only keep bounded digests of bridge IDs, never arbitrary host payloads.
+    pub fn bind_preparation(&mut self, raw: &serde_json::Value) {
+        let token = |key: &str| {
+            raw.get(key)?
+                .as_str()
+                .filter(|s| rb_types::validate_request_id(s).is_ok())
+                .map(|s| rb_types::derived_request_id(&["omp:preparation", s]))
+        };
+        self.preparation = token("preparation_id");
+        self.accepted = token("accepted_preparation");
+    }
+
+    pub fn correction_unconfirmed(&self, prior: &ScratchData) -> bool {
+        prior.pending_correction.is_some() && prior.pending_correction != self.accepted
+    }
+
     pub fn record_context(&self, delivery: rb_tokens::context::ContextDelivery) {
+        self.record_preparation(delivery, false);
+    }
+
+    /// Persist the pending notice atomically with removal of obsolete fingerprints.
+    pub fn record_preparation(
+        &self,
+        delivery: rb_tokens::context::ContextDelivery,
+        correction: bool,
+    ) {
         self.update(|mut data| {
             data.context_delivery = delivery;
+            data.pending_correction = if correction {
+                self.preparation.clone()
+            } else {
+                None
+            };
             data.context_known = true;
             data.context_currentness_unknown = false;
             Some(data)

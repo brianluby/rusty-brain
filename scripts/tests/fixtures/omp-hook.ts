@@ -1,4 +1,4 @@
-import { appendFile, realpath } from "node:fs/promises";
+import { appendFile, realpath, rm, writeFile } from "node:fs/promises";
 
 const envelope = JSON.parse(await Bun.stdin.text()) as Record<string, unknown>;
 if (process.argv.slice(2).join(" ") !== "--agent omp"
@@ -8,12 +8,21 @@ const log = process.env.RB_OMP_FIXTURE_LOG;
 if (!log) process.exit(42);
 const namespace = process.env.RUSTY_BRAIN_NAMESPACE ?? envelope.cwd;
 if (envelope.type === "project_binding") {
+  if (await Bun.file(log + ".reject-probe").exists()) {
+    await rm(log + ".reject-probe");
+    process.exit(1);
+  }
   console.log(JSON.stringify({ continue: true, namespace, message: "never inject a binding response" }));
   process.exit(0);
 }
 if (envelope.expected_namespace !== namespace) process.exit(43);
 await appendFile(log, `${JSON.stringify({ phase: "received", envelope })}\n`);
 const prompt = envelope.prompt;
+if (prompt === "fixture/discard-correction") {
+  await writeFile(log + ".reject-probe", "");
+  console.log(JSON.stringify({ continue: true, prepared: true, message: "obsolete preview" }));
+  process.exit(0);
+}
 if (prompt === "fixture/empty") {
   console.log(JSON.stringify({ continue: true, prepared: true }));
   process.exit(0);

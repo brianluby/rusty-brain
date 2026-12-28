@@ -327,6 +327,21 @@ mod tests {
     }
 
     #[test]
+    fn session_end_aliases_cannot_authorize_a_transcript_without_native_identity() {
+        for missing in ["cwd", "session_id"] {
+            let mut raw = serde_json::json!({
+                "hook_event_name": "SessionEnd", "transcript_path": "/p/private.jsonl",
+                "cwd": "/p", "directory": "/p", "session_id": "s", "sessionID": "s"
+            });
+            raw.as_object_mut().unwrap().remove(missing);
+            let ctx = cli().parse_input(&raw);
+            assert!(matches!(ctx.event, HookEvent::Other(_)), "{missing}");
+            assert!(ctx.cwd.as_os_str().is_empty());
+            assert!(ctx.session_id.is_none() && ctx.transcript_path.is_none());
+        }
+    }
+
+    #[test]
     fn parses_user_prompt_submit_with_prompt() {
         // W3.2(a): the real payload carries the user's text under `prompt`
         // (mirrors rb-hooks/tests/fixtures/claude_code/user_prompt_submit.json).

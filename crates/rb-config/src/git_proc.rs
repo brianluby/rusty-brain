@@ -44,6 +44,24 @@ pub(crate) fn run_git_bounded_with_output_limit(
     (status == 0).then_some(out)
 }
 
+#[cfg(target_os = "macos")]
+fn developer_git_available(status: i32, output: &[u8]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = std::str::from_utf8(output)
+        .ok()
+        .and_then(|s| s.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    status == 0
+        && Path::new(root).is_absolute()
+        && !root.contains(['\r', '\n'])
+        && Path::new(root)
+            .join("usr/bin/git")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Only fixed, local plumbing commands. No inherited executable search paths,
 /// user config, repository overrides, optional index updates or transports.
 pub(crate) fn inspection_git(dir: &Path, args: &[&str], limit: u64) -> Option<(i32, Vec<u8>)> {
@@ -53,6 +71,16 @@ pub(crate) fn inspection_git(dir: &Path, args: &[&str], limit: u64) -> Option<(i
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(GIT).ok()?;
         if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Apple's launcher can prompt for installation. Check the active CLT or Xcode first.
+        let mut selector = Command::new("/usr/bin/xcode-select");
+        selector.env_clear().current_dir("/").arg("--print-path");
+        let (status, path) = bounded_output(&mut selector, Duration::from_secs(1), Some(4096))?;
+        if !developer_git_available(status, &path) {
             return None;
         }
     }
@@ -155,6 +183,24 @@ fn bounded_output(
                 return None;
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn inspection_requires_selected_developer_tools_with_git() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!developer_git_available(1, b""));
+    assert!(!developer_git_available(0, b"relative\n"));
+    for name in ["CommandLineTools", "Xcode.app/Contents/Developer"] {
+        let root = dir.path().join(name);
+        let output = format!("{}\n", root.display());
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        assert!(!developer_git_available(0, output.as_bytes()));
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("usr/bin/git")).unwrap();
+        assert!(developer_git_available(0, output.as_bytes()));
+        assert!(!developer_git_available(1, output.as_bytes()));
     }
 }
 

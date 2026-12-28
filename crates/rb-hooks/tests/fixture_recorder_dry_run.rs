@@ -131,25 +131,20 @@ fn export(agent: &str, records: Value) -> Value {
            "consumer":"unobserved", "missing":["prompt"], "reproduction":"fixture-case-1", "records":records})
 }
 
-fn stage(root: &Path, input: &Value) -> Output {
-    let file = root.join("export.json");
-    fs::write(&file, input.to_string()).unwrap();
+fn recorder<'a>(root: &Path, args: impl IntoIterator<Item = &'a str>) -> Output {
     for host in ["codex", "opencode"] {
         let trap = root.join(host);
         fs::write(&trap, "#!/bin/sh\ntouch \"$HOME/executed\"\nexit 1\n").unwrap();
         fs::set_permissions(trap, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let output = Command::new("/bin/bash")
+        .current_dir(root)
         .env_clear()
         .env("HOME", root)
+        .env("TMPDIR", root)
         .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
         .arg(script())
-        .arg("--stage")
-        .arg(file)
-        .arg("--agent")
-        .arg(input["agent"].as_str().unwrap())
-        .arg("--out-dir")
-        .arg(root.join("v1"))
+        .args(args)
         .output()
         .unwrap();
     assert!(!root.join("executed").exists());
@@ -157,6 +152,81 @@ fn stage(root: &Path, input: &Value) -> Output {
         assert!(!String::from_utf8_lossy(bytes).contains("CANARY"));
     }
     output
+}
+
+fn stage(root: &Path, input: &Value) -> Output {
+    fs::write(root.join("export.json"), input.to_string()).unwrap();
+    recorder(
+        root,
+        [
+            "--stage",
+            "export.json",
+            "--agent",
+            input["agent"].as_str().unwrap(),
+            "--out-dir",
+            "v1",
+        ],
+    )
+}
+
+#[test]
+fn help_and_implicit_dry_run_leave_no_fixture_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for flag in ["-h", "--help"] {
+        let help = recorder(root, [flag]);
+        assert!(help.status.success(), "{help:?}");
+        let usage = String::from_utf8_lossy(&help.stdout);
+        assert!(usage.contains("--dry-run") && usage.contains("--stage"));
+    }
+    let dry = recorder(root, ["--dry-run", "--agent", "opencode"]);
+    assert!(dry.status.success(), "{dry:?}");
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("no recording"));
+    // Only the two host traps may remain in the isolated HOME, cwd and TMPDIR.
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn recorder_rejects_live_trust_and_ambiguous_modes_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let input = export(
+        "codex",
+        json!([{"callback":"stdin","args":[{"hook_event_name":"Stop","session_id":"s"}]}]),
+    );
+    fs::write(root.join("export.json"), input.to_string()).unwrap();
+    for args in [
+        "--setup-trust codex",
+        "--agent codex --out-dir v1",
+        "--dry-run --agent codex --out-dir",
+        "--dry-run --agent codex --agent opencode --out-dir v1",
+        "--dry-run --agent unknown --out-dir v1",
+        "--dry-run --agent codex --stage export.json --out-dir v1",
+        "--stage export.json --agent all --out-dir v1",
+    ] {
+        let out = recorder(root, args.split_whitespace());
+        assert!(!out.status.success(), "accepted {args}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--dry-run"),
+            "{args}: {out:?}"
+        );
+        assert!(!root.join("v1").exists());
+    }
+}
+
+#[test]
+fn dry_run_all_refuses_existing_agent_before_creating_other_layouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let single = ["--dry-run", "--agent", "opencode", "--out-dir", "out"];
+    let dry = recorder(root, single);
+    assert!(dry.status.success(), "{dry:?}");
+    let prior = root.join("out/opencode/terminus.json");
+    fs::write(&prior, "prior evidence").unwrap();
+    let all = recorder(root, ["--dry-run", "--agent", "all", "--out-dir", "out"]);
+    assert!(!all.status.success());
+    assert!(!root.join("out/codex").exists());
+    assert_eq!(fs::read_to_string(prior).unwrap(), "prior evidence");
 }
 
 #[test]

@@ -383,6 +383,33 @@ test("ownership: anonymous and task sessions do not attribute history", async ()
   expect(records).toEqual([]);
 });
 
+test("ownership: rejecting a foreign callback does not erase uncaptured history", async () => {
+  const branch: unknown[] = [];
+  const instance = host("owner", branch);
+  await instance.emit("session_start");
+  branch.push(user("mine", "Decision: keep this one"));
+  await instance.emit("tool_result", { ...successfulTool, session_id: "foreign" });
+  await instance.emit("session_shutdown");
+  const records = await fixtureRecords();
+  expect(records.map(r => r.envelope?.type)).toEqual(["session_shutdown"]);
+  expect(capturedTranscript(records[0].envelope?.transcript_jsonl).messages.map(m => m.id)).toEqual(["mine"]);
+});
+
+test("project_admission: failed post-probe cannot acknowledge an unseen correction", async () => {
+  const instance = host();
+  await instance.emit("session_start");
+  await instance.emit("before_agent_start", { prompt: "alpha" });
+  expect(await instance.emit("before_agent_start", { prompt: "fixture/discard-correction" })).toBeUndefined();
+  await instance.emit("before_agent_start", { prompt: "beta" });
+  await instance.emit("before_agent_start", { prompt: "fixture/empty" });
+  const turns = (await fixtureRecords()).map(r => r.envelope!);
+  expect(turns[0].preparation_id).toBeString();
+  expect(turns[1].accepted_preparation).toBe(turns[0].preparation_id);
+  expect(turns[2].accepted_preparation).not.toBe(turns[1].preparation_id);
+  expect(turns[3].accepted_preparation).toBe(turns[2].preparation_id);
+  expect(await receiptMessages()).toEqual(["Stored alpha decision", "Stored β decision 𐐀"]);
+});
+
 test("project_admission: history accumulated while the manager cannot attest identity is never inherited", async () => {
   const branch: unknown[] = [];
   const instance = host("known", branch);

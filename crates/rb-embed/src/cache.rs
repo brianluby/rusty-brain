@@ -136,9 +136,9 @@ mod unix {
     #[test]
     fn cached_pin_parent_swap_cannot_redirect_a_member_open() {
         use std::{fs, os::unix::fs::symlink};
-        let tmp = std::env::temp_dir().join(format!("rb-swap-{}", std::process::id()));
-        fs::create_dir(&tmp).unwrap();
-        let path = tmp.canonicalize().unwrap().join("snapshot");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().canonicalize().unwrap();
+        let path = tmp.join("snapshot");
         let other = tmp.join("other");
         fs::create_dir(&path).unwrap();
         fs::create_dir(&other).unwrap();
@@ -154,7 +154,6 @@ mod unix {
             .read_to_string(&mut data)
             .unwrap();
         assert_eq!(data, "original");
-        fs::remove_dir_all(tmp).unwrap();
     }
 
     pub(super) fn snapshot(
@@ -219,10 +218,9 @@ mod tests {
     #[cfg(unix)]
     fn cached_pin_checks_only_bounded_snapshot_files_and_contained_blobs() {
         use std::{fs, os::unix::fs::symlink};
-        let tmp = std::env::temp_dir().join(format!("rb-pin-{}", std::process::id()));
-        fs::create_dir(&tmp).unwrap();
-
-        let root = tmp.canonicalize().unwrap().join("cache");
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().canonicalize().unwrap();
+        let root = tmp.join("cache");
         let files = ["config", "tokens", "tokenizer", "special", "model"].map(|name| PinnedFile {
             name,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
@@ -286,6 +284,5 @@ mod tests {
         fs::rename(&root, tmp.join("saved")).unwrap();
         symlink(tmp.join("saved"), &root).unwrap();
         assert_eq!(probe(), CachedPin::Unknown);
-        fs::remove_dir_all(tmp).unwrap();
     }
 }

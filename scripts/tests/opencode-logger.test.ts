@@ -1,5 +1,31 @@
 import { expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import FixtureLogger from "../fixtures/opencode-logger/plugin.js";
+
+test("the offline collector refuses to start without a callable harness sink", async () => {
+  for (const emit of [undefined, "fixture.log"]) {
+    await assert.rejects(FixtureLogger({ emit }), /fixture sink required/);
+  }
+});
+
+test("malformed or conflicting lifecycle identities never reach the sink", async () => {
+  const rows: unknown[] = [];
+  const hooks = await FixtureLogger({ emit: (row: unknown) => rows.push(row) });
+  const info = { id: "s", directory: "/fixture/project" };
+  for (const properties of [
+    { sessionID: "s", info: null },
+    { sessionID: "s", info: [] },
+    { sessionID: "invalid id" },
+    { sessionID: null, info },
+    { sessionID: "s", directory: "/fixture/other", info },
+  ]) {
+    await hooks.event({ event: { type: "session.created", properties } });
+  }
+  const properties = { sessionID: "s", directory: info.directory, info };
+  const created = { event: { type: "session.created", properties } };
+  await hooks.event(created);
+  expect(rows).toEqual([{ callback: "event", args: [created] }]);
+});
 
 test("only lifecycle events and tool-after reach the fixture sink in arrival order", async () => {
   const rows: string[] = [];

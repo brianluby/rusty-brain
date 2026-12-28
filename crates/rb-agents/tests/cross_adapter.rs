@@ -80,14 +80,9 @@ fn decision_lookup_unverified_producers_never_forward_read_results() {
             raw[name] = json!(format!("mcp__rusty-brain__{operation}"));
             raw[response] = json!(result);
             let event = agent_for(agent).parse_input(&raw).event;
+            // Even a null PostToolUse would admit the lookup to session scratch.
             assert!(
-                matches!(
-                    event,
-                    HookEvent::PostToolUse {
-                        tool_response: serde_json::Value::Null,
-                        ..
-                    } | HookEvent::Other(_)
-                ),
+                matches!(event, HookEvent::Other(_)),
                 "{agent:?} {operation}"
             );
         }

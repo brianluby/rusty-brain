@@ -180,6 +180,21 @@ mod tests {
     use crate::MemoryId;
 
     #[test]
+    fn project_coverage_rejects_wrapped_live_counts() {
+        let mut counts = ProjectCoverage {
+            live: u64::MAX,
+            missing: 1,
+            stale: 0,
+            pending: 1,
+            current: u64::MAX - 1,
+        };
+        assert!(counts.is_consistent());
+        counts.current = u64::MAX;
+        counts.live = 0;
+        assert!(!counts.is_consistent());
+    }
+
+    #[test]
     fn memory_stats_round_trips_with_every_field() {
         let stats = MemoryStats {
             namespace: "project:rusty-brain".to_string(),

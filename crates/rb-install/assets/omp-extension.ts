@@ -16,6 +16,7 @@ type SessionState = {
   cwd: string;
   namespace?: string;
   ownershipEpoch: number;
+  acceptedPreparation?: string;
   boundary?: Boundary;
   id: string;
   tail: Promise<void>;
@@ -295,16 +296,18 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
     try {
       const manager = context.sessionManager;
       // A missing identity is local to this manager; never mint a native session ID.
-      const wasAnonymous = anonymous.has(manager);
-      anonymous.add(manager);
+      let id: string;
+      try { id = manager.getSessionId(); } catch { anonymous.add(manager); return; }
+      if (typeof id !== "string" || !id || id.trim() !== id || /[\x00-\x1f\x7f]/.test(id)) {
+        anonymous.add(manager);
+        return;
+      }
       const cwd = context.cwd;
-      if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0")) return;
-      const id = manager.getSessionId();
-      if (typeof id !== "string" || !id || id.trim() !== id || /[\x00-\x1f\x7f]/.test(id)
+      if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0")
         || !ownsSession(context, event, id, cwd)) return;
       const switched = activeCwd !== undefined && cwd !== activeCwd;
       if (!transition && switched) return;
-      anonymous.delete(manager);
+      const wasAnonymous = anonymous.delete(manager);
       activeCwd = cwd;
       const key = cwd + "\0" + id;
       let state = sessions.get(key);
@@ -541,17 +544,20 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
         && !state.closed && ownsSession(context, event, state.id, state.cwd);
       if (!current()) return undefined;
       let message: string | undefined;
+      let preparationId: string | undefined;
       if (placebo) {
         message = await placeboMessage(state);
       } else {
         // One Rust preparation owns whole-entry admission under the shared token budget.
+        preparationId = randomUUID();
         const result = await invokeHook({
           type: "before_agent_start", prompt, startup: state.startup === "pending",
+          preparation_id: preparationId, accepted_preparation: state.acceptedPreparation,
         }, state, deadline);
         const namespace = await resolveProject(state, deadline);
         if (!revalidate(state, namespace, epoch) || !result?.prepared || !current()) return undefined;
-        if (state.startup === "pending") state.startup = "prepared";
         message = result.message;
+        if (!message && state.startup === "pending") state.startup = "prepared";
       }
       if (!message) {
         if (placebo) await controlFailure("placebo receipt unavailable or prohibited");
@@ -561,6 +567,11 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
       if (!current()) return undefined;
       await recordReceipt(message);
       if (!current()) return undefined;
+      // Only acknowledge a preparation that passed the final ownership check.
+      if (preparationId) {
+        state.acceptedPreparation = preparationId;
+        if (state.startup === "pending") state.startup = "prepared";
+      }
       return {
         message: {
           customType: "dev.rusty-brain.recall",

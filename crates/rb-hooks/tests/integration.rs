@@ -1800,6 +1800,70 @@ async fn fact_retry_checkpoint_adoption_and_correction_have_exact_sqlite_history
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omp_retries_currentness_until_the_bridge_accepts_the_matching_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = start_context_daemon(&dir, None).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let mut client =
+        rb_proto::Client::connect(&socket, rb_types::Namespace::Project("context96".into()))
+            .await
+            .unwrap();
+    let prior = client
+        .remember(
+            "Keep the old billing exporter".into(),
+            None,
+            rb_types::MemoryType::Constraint,
+            9,
+            vec![],
+            vec![],
+            vec![],
+            Some(1.0),
+        )
+        .await
+        .unwrap();
+    let turn = |id: &str, accepted: Option<&str>| {
+        run_agent_hook(
+            &socket,
+            dir.path(),
+            "omp",
+            serde_json::json!({
+                "type":"before_agent_start", "session_id":"receipt", "cwd":dir.path(),
+                "startup":id == "first", "expected_namespace":"context96", "prompt":"",
+                "preparation_id":id, "accepted_preparation":accepted
+            })
+            .to_string(),
+        )
+    };
+    let first = turn("first", None).await;
+    assert!(first["message"]
+        .as_str()
+        .unwrap()
+        .contains(&prior.to_string()));
+    client.delete(prior.clone()).await.unwrap();
+    let lost = turn("lost", Some("first")).await;
+    assert!(lost["message"]
+        .as_str()
+        .unwrap()
+        .contains(&prior.to_string()));
+    for (id, ack) in [("retry", None), ("visible", Some("lost"))] {
+        let warning = turn(id, ack).await;
+        assert!(warning["message"]
+            .as_str()
+            .unwrap()
+            .contains("not proven current"));
+    }
+    let settled = turn("next", Some("visible")).await;
+    assert_eq!(settled["prepared"], true);
+    assert!(settled.get("message").is_none());
+    drop(client);
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_scratch_preserves_prompt_and_startup_retrieval() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
