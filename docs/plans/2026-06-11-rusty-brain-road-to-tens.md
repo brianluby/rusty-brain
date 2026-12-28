@@ -1,6 +1,6 @@
 # rusty-brain — Road to Tens: Uplevel Roadmap
 
-- **Status:** June roadmap proposal, with progress recorded below. [Milestone 1 — Trustworthy memory](2026-12-24-trustworthy-memory.md) merged into `main` on 2026-12-25 ([#133](https://github.com/brianluby/rusty-brain/pull/133), `f415817`).
+- **Status:** June roadmap proposal, with progress recorded below. [Milestone 1 — Trustworthy memory](2026-12-24-trustworthy-memory.md) merged into `main` on 2026-12-25 ([#133](https://github.com/brianluby/rusty-brain/pull/133), `f415817`). Milestone 2 closed with **no change to one-hop Linear recall**. Milestone 3 priorities are proposed below.
 - **Date:** 2026-06-11
 - **Author:** Brian Luby (plan drafted with Claude, critiqued by a 6-agent panel against the 57-finding review digest)
 - **Baseline scores (2026-06-11 review, adversarially verified):** architecture 6.5 · correctness 6 · security 6 · retrieval 4.5 · teamfit 4 · claudecode 3
@@ -12,7 +12,34 @@
 
 Milestone 1 cuts across the June phases; it is not the Phase 1 retrieval gate. It covers consistent namespace backups, transactional offline recovery, the default Linear abstention threshold, safe automatic duplicate handling, retryable purge cleanup, attributable session capture and verified ranked-recall snapshots. [Local recovery](../ARCHITECTURE.md#namespace-backup-and-recovery) is not W5b.3 hub replication or proof of physical erasure.
 
-The [offline evidence](2026-12-24-trustworthy-memory.md#retrieval-regression-and-release-limits) records 4/4 required recorded cases and 3/3 required deterministic cases passing. **Five diagnostic misses remain:** unanswered deployment region and two-hop retrieval (recorded); environment selection, unknown payroll policy and topic drift (deterministic). These are retrieval checks, not a live-agent outcome score or a release. Milestone 2 is discovery only.
+The [offline evidence](2026-12-24-trustworthy-memory.md#retrieval-regression-and-release-limits) records 4/4 required recorded cases and 3/3 required deterministic cases passing. **Five diagnostic misses remain:** unanswered deployment region and two-hop retrieval (recorded); environment selection, unknown payroll policy and topic drift (deterministic). These are retrieval checks, not a live-agent outcome score or a release. At this closeout, Milestone 2 was discovery only.
+
+## Milestone 2 closeout — 2026-12-27
+
+All three changes merged. The [offline evidence and decisions](../eval/assertion-precision.md#milestone-2-closeout) close the experiments, not the five diagnostic misses (six ranked questions).
+
+- **M2.1 — Trace retrieval** ([#135](https://github.com/brianluby/rusty-brain/pull/135)). Traced and ordinary Linear agreed on all 14 phases. Two recorded facts were cut short in hook previews even though their IDs survived.
+- **M2.2 — Qualify query evidence** ([#136](https://github.com/brianluby/rusty-brain/pull/136)). Reject Joint. It got all five direct questions right but only 25/34 confirmation turns exact. Holdout recall@5 fell from 0.975 to 0.750; call and latency budgets also failed.
+- **M2.3 — Bound two-hop recall** ([#137](https://github.com/brianluby/rusty-brain/pull/137)). Reject expansion and the combined policy. Discovery reached incident 8 but did not establish support to serve or credit it. Excluded links increased storage work despite the candidate cap. Combining the trials retained Joint’s quality losses.
+
+### Open retrieval questions
+
+These are conditions for revisiting the rejected policies, not prerequisites for using explicit decision keys.
+
+1. **Can direct recall reject a wrong facet without losing a valid paraphrase?** Freeze fresh, disjoint development and confirmation pairs before testing a new rule. Verify recorded vector-only positives by actual channel; a deterministic collision is not semantic evidence. Freeze the rule before confirmation. Require exact IDs on the five direct questions and all paired controls, including healthy refusals with no credit for unsupported queries. Stop if independent controls are missing; do not tune on exposed confirmation or holdout results.
+2. **Can a correct hit convey the full fact?** Compare the same ranked IDs in the renderer and final hook frame. Require both clipped phrases to survive within 600 tokens without losing another labeled fact, warning or required ID. Check repeat suppression and stale corrections separately. This measures prepared evidence, not host use or task success.
+3. **Defer deeper traversal** until a separate storage review shows bounded edge and origin lookup work as excluded fanout grows. Test whether evidence beyond the path distinguishes relevant from unrelated continuations. Require exact `{6,7,8}` with 8 graph-only at distance two and zero false additions. Reachability alone never justifies lowering the floor.
+
+**Stop on a failed gate or incomplete evidence.** Preserve the 4/4 recorded and 3/3 deterministic required cases, existing semantic floors and all passing diagnostics. Reject substitutions and unexpected degradation. Compare each retrieval trial against stock Linear: at most 0.01 absolute loss in each of recall@5, MRR and nDCG per split (holdout aggregate only), at most 10% increase at each of p50/p95/p99, no extra embeddings and no extra backend calls for qualification (at most one bounded request for expansion). A combination must independently pass both six-case suites and both sets of limits. No runtime promotion, migration, model change or live-agent evaluation in this proposal.
+
+## Milestone 3 — Engineering knowledge (proposed)
+
+Start with **one decision lifecycle through the tools agents already use**. Query similarity alone could not reliably distinguish two environments in M2. A named choice has an explicit current holder; use that identity when the caller supplies it. These priorities are distinct from the June phases below.
+
+1. **Agent decision management.** Compare CLI, MCP and hook behavior on a production database choice. Record a keyed decision with a hashed file anchor and rationale, retry the write, explicitly replace it, inspect the predecessor and flag affected dependents. Require one current holder, visible disputes and provenance, and no mutation on stale or competing replacements or invalid anchors. Reuse [choice keys](../../openspec/specs/choice-keys/spec.md), [request receipts](../../openspec/specs/idempotent-writes/spec.md) and existing history rather than adding a second decision store or expanding the default tool list.
+2. **Evidence-backed consolidation.** Start with deterministic grouping. Keep source IDs, scope and exceptions; repeated summaries are not independent evidence. Reject stale inputs at commit and invalidate or rebuild when sources change or disappear. Derived claims must never supersede authored decisions or resolve disputes automatically.
+3. **Maintained briefs.** Assemble an on-demand view of current decisions and unresolved conflicts. Require source inspection for every claim and test freshness after supersession, deletion, a new contradiction or [anchor drift](../../openspec/specs/anchor-drift/spec.md), even with no new memory. A brief is not a new authority or an automatic prompt injection.
+4. **Temporal reasoning.** Extend explicit history only after distinguishing recording time (`list --as-of`) from event time, effective intervals and verification time. Preserve uncertainty and time zones; never present a historical answer as current guidance.
 
 ## 1. Operating principles
 

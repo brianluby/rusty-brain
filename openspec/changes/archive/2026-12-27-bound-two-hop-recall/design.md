@@ -2,7 +2,7 @@
 
 ## Context
 
-[Baseline](../trace-retrieval-evidence/design.md): actual `Admissionlock` returns 6 and 7, not 8. `rb-eval/src/coding_memory.rs:419–475` separately probes topology; that probe does not mean the engine traversed it. `rb-engine/src/engine.rs:800–836` calls the graph backend at depth one. `rb-store/src/store/core.rs:2182–2232` already computes minimum distance, but checks only the edge type during recursion. Endpoint checks in `rb-eval/src/backend.rs:185–212` and `rb-daemon/src/store_handle.rs:3023–3047` are not proof that an intermediate node was eligible. Simply raising the depth would both expand unsafe paths and leave the graph-only target below its floor.
+[Baseline](../2026-12-27-trace-retrieval-evidence/design.md): actual `Admissionlock` returns 6 and 7, not 8. `rb-eval/src/coding_memory.rs:419–475` separately probes topology; that probe does not mean the engine traversed it. `rb-engine/src/engine.rs:800–836` calls the graph backend at depth one. `rb-store/src/store/core.rs:2182–2232` already computes minimum distance, but checks only the edge type during recursion. Endpoint checks in `rb-eval/src/backend.rs:185–212` and `rb-daemon/src/store_handle.rs:3023–3047` are not proof that an intermediate node was eligible. Simply raising the depth would both expand unsafe paths and leave the graph-only target below its floor.
 
 ## Goals / Non-Goals
 
