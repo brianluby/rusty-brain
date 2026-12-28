@@ -146,9 +146,10 @@ types and migrations from source and checks the compatibility snapshot in CI.
 - **CLI:** local client and operator commands, including `init`/`import`,
   `doctor`/`stats`, and portable `export`/`backup`/JSON `restore`.
 - **MCP:** 12 existing tools remain routable over stdio; the default
-  `tools/list` advertises six of them. `RB_MCP_FULL_TOOLSET` advertises all
-  15 tools and is required for both discovery and invocation of `decision_write`,
-  `decision_get` and `decision_impact`. This opt-in is not authorization.
+  `tools/list` advertises six of them. Setting `RB_MCP_FULL_TOOLSET` to `1`
+  or `true` (case-insensitive) advertises all 15. This opt-in gates both discovery
+  and invocation of `decision_write`, `decision_get` and `decision_impact`.
+  It is not authorization.
 - **HTTP:** an optional, default-off loopback listener that mirrors the common
   wire operations for local non-MCP clients. It is not multi-host and is not an
   authentication boundary; admin and streaming operations remain unavailable

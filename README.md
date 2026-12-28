@@ -637,13 +637,15 @@ memory was `helpful`/`wrong`/`stale`, nudging its trust prior). Six more
 — `list`, `graph`, `link` (e.g. mark one memory as contradicting another),
 `delete`, `history` (bounded decision timeline plus the target's full stored
 source/evidence detail, identical to CLI JSON), and `poll_changes` (drains buffered change
-notifications) — are advertised only when `RB_MCP_FULL_TOOLSET` is set, but
-these six also work when called directly.
+notifications) — are advertised only with the full toolset, but these six
+also work when called directly.
 
 For `decision_write`, `decision_get` and `decision_impact`, set
 `RB_MCP_FULL_TOOLSET=1` in the server environment and restart it in the
-project. This enables **both** listing and invocation; remove the variable
-and restart to disable them. The installer does not auto-approve these tools.
+project. Only `1` or `true` (case-insensitive) enables **both** listing and
+invocation. If you previously used another value, switch to `1`. Unset, empty,
+`0`, `false` and other values leave the full toolset disabled after restart.
+The installer does not auto-approve these tools.
 Writes require `choice_key`, `content`, `rationale`, `file` and `request_id`;
 include `supersedes` only for replacement. Get takes `choice_key`; impact
 takes `source_id` and optionally `after` and `limit`. Successful results use

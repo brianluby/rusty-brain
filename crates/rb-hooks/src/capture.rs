@@ -12,9 +12,9 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use rb_agents::{
-    rusty_brain_operation, valid_lookup_result as valid_result, DaemonClient, KeyedCapture,
+    memory_read_tool, rusty_brain_operation, valid_lookup_result as valid_result, DaemonClient,
+    HookResult, InjectionEvent, KeyedCapture, MemoryReadTool,
 };
-use rb_agents::{HookResult, InjectionEvent};
 use rb_types::{MemoryId, MemoryType};
 
 use crate::drift;
@@ -470,25 +470,6 @@ fn injected_ids(message: &str) -> Vec<String> {
         .filter(|id| id.parse::<MemoryId>().is_ok())
         .map(str::to_string)
         .collect()
-}
-
-/// A rusty-brain lookup tool whose result is memories the agent then reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryReadTool {
-    Recall,
-    Get,
-    Context,
-    DecisionGet,
-}
-
-fn memory_read_tool(operation: &str) -> Option<MemoryReadTool> {
-    match operation {
-        "decision_get" => Some(MemoryReadTool::DecisionGet),
-        "recall" => Some(MemoryReadTool::Recall),
-        "get" => Some(MemoryReadTool::Get),
-        "context" => Some(MemoryReadTool::Context),
-        _ => None,
-    }
 }
 
 fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) -> Vec<String> {

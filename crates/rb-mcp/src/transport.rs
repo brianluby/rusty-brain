@@ -308,7 +308,7 @@ mod tests {
         }
         assert_eq!(
             tools.iter().any(|tool| tool["name"] == "history"),
-            std::env::var_os("RB_MCP_FULL_TOOLSET").is_some(),
+            crate::tools::full_toolset_enabled(),
             "history is discoverable only with the full toolset"
         );
 

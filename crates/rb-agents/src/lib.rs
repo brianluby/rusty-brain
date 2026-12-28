@@ -30,7 +30,8 @@ pub use cli::{agent_for, AgentCli, AgentId};
 pub use codex::CodexCli;
 pub use daemon::{spawn_anchor_verify, AutoStart, DaemonClient, KeyedCapture};
 pub use event::{
-    rusty_brain_operation, valid_lookup_result, HookContext, HookEvent, HookResult, InjectionEvent,
+    memory_read_tool, rusty_brain_operation, valid_lookup_result, HookContext, HookEvent,
+    HookResult, InjectionEvent, MemoryReadTool,
 };
 pub use gemini::GeminiCli;
 pub use install::{

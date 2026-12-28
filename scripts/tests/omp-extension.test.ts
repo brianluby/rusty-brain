@@ -499,7 +499,10 @@ test("lookup: decision_get preserves both JSON views without forwarding argument
     { content: [{ ...rawContent[0], status: "absent" }] },
     { content: [{ ...rawContent[0], isError: true }] },
     { details: { ...details, structuredContent: { ...current, extra: "x".repeat(262144) } } },
-    { toolName: "mcp__rusty_brain_decision_write", isError: true },
+    ...["decision_write", "decision_impact", "history"].map(operation => ({
+      toolName: "mcp__rusty_brain_" + operation, isError: true, details: undefined,
+      content: [{ type: "text", text: "private refusal" }],
+    })),
   ]) await instance.emit("tool_result", { ...event, ...extra });
   const calls = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
   expect(calls.map(call => call.tool_input)).toEqual([{}, {}]);

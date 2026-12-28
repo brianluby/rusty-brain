@@ -2580,8 +2580,11 @@ fn decision_cli_retries_guards_replacement_and_pages_direct_impact() {
     );
     assert_eq!(history["chain"][1]["id"], second["id"]);
     let detail = String::from_utf8(run(&["history", a]).stdout).unwrap();
-    assert!(detail.contains(&rb_types::content_hash(evidence)));
-    assert!(detail.contains(&rb_types::content_hash(b"two\nthree\nfour")));
+    assert!(detail.contains(&format!("file sha256:{}", rb_types::content_hash(evidence))));
+    assert!(detail.contains(&format!(
+        "range sha256:{}",
+        rb_types::content_hash(b"two\nthree\nfour")
+    )));
     assert!(!detail.contains('\x1b'));
     let b = second["id"].as_str().unwrap();
     json(&["update", b, "--confidence", "0", "--json"]);

@@ -62,10 +62,9 @@ impl AgentCli for ClaudeCodeCli {
                 tool_input: json_or_null(raw, "tool_input"),
                 tool_response: if !crate::event::valid_lookup_result(raw)
                     && raw["tool_name"].as_str().is_some_and(|name| {
-                        matches!(
-                            crate::event::rusty_brain_operation(&name.to_ascii_lowercase()),
-                            Some("get" | "recall" | "context" | "decision_get")
-                        )
+                        crate::event::rusty_brain_operation(&name.to_ascii_lowercase())
+                            .and_then(crate::event::memory_read_tool)
+                            .is_some()
                     }) {
                     Value::Null
                 } else {

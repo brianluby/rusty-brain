@@ -96,7 +96,9 @@ Decision reads and writes require the daemon user's kernel-verified UID on
 UDS and a declared CLI or MCP surface. The HTTP `/ops` endpoint, unknown
 peers and capture hooks cannot use them. `RB_MCP_FULL_TOOLSET` gates both
 advertisement and direct invocation of the three decision tools before the
-client opens a file. This is opt-in, not authentication: the declared surface
+client opens a file. Only `1` or `true` (case-insensitive) enables the full
+set. Missing, empty, `0`, `false` and unrecognized values do not enable it.
+This is opt-in, not authentication: the declared surface
 is not a verified executable, and a same-user process can also use the CLI.
 No new tool is auto-approved. Ordinary operations retain their existing policy.
 

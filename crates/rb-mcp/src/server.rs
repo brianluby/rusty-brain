@@ -133,7 +133,7 @@ async fn handle_tools_call(
             id,
             JsonRpcError::new(
                 METHOD_NOT_FOUND,
-                "decision tools require restarting MCP with RB_MCP_FULL_TOOLSET set".into(),
+                "decision tools require restarting MCP with RB_MCP_FULL_TOOLSET=1".into(),
             ),
         );
     }
@@ -666,7 +666,7 @@ mod tests {
         // W3.3: tools/list advertises only the default subset by default; the
         // heavier tools are gated behind RB_MCP_FULL_TOOLSET. Skip if a dev/CI
         // env has that override on (the unit gating test covers both paths).
-        if std::env::var_os("RB_MCP_FULL_TOOLSET").is_some() {
+        if full_toolset_enabled() {
             return;
         }
         let mut proxy = fake();
@@ -745,6 +745,26 @@ mod tests {
             assert!(error.message.contains("RB_MCP_FULL_TOOLSET"));
         }
         assert!(proxy.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_calls_without_arguments_still_work_in_both_toolsets() {
+        for full in [false, true] {
+            let mut proxy = fake();
+            for name in ["context", "list", "poll_changes"] {
+                let params = json!({"name":name});
+                let response =
+                    handle_tools_call(json!(1), &params, &mut proxy, None, &mut None, full).await;
+                let body = response.result.unwrap();
+                assert_eq!(body["isError"], false);
+                let payload = &body["structuredContent"];
+                match name {
+                    "context" => assert_eq!(payload["stable"][0]["subject"], "remembered body"),
+                    "list" => assert_eq!(payload["memories"][0]["content"], "remembered body"),
+                    _ => assert_eq!(payload["subscriber"]["status"], "disconnected"),
+                }
+            }
+        }
     }
 
     #[tokio::test]

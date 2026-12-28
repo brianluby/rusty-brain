@@ -249,6 +249,45 @@ fn decision() -> MemoryNote {
 }
 
 #[test]
+fn hook_retirement_rechecks_the_key_and_rolls_back_a_missing_archive_event() {
+    let s = SqliteStore::open_in_memory(2).unwrap();
+    let fact = note(None);
+    let ns = &fact.namespace;
+    let vector = [1.0, 0.0];
+    s.insert_memory(&fact, Some(&vector)).unwrap();
+    s.update_memory(&fact.id, &set_key(Some("runtime")))
+        .unwrap();
+    let keyed = stored(&s, &fact);
+    let before = s.last_oplog_seq().unwrap();
+    assert!(!s.archive_hook_fact(ns, &fact.id).unwrap());
+    assert_eq!(stored(&s, &fact), keyed);
+    assert_eq!(s.last_oplog_seq().unwrap(), before);
+
+    s.update_memory(&fact.id, &set_key(None)).unwrap();
+    let unkeyed = stored(&s, &fact);
+    let before = s.last_oplog_seq().unwrap();
+    s.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER skip_archive BEFORE INSERT ON memory_oplog
+         WHEN NEW.op='archive' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        s.archive_hook_fact(ns, &fact.id),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(stored(&s, &fact), unkeyed);
+    assert_eq!(s.last_oplog_seq().unwrap(), before);
+    assert_eq!(s.vector_search(ns, &vector, 1).unwrap()[0].0, fact.id);
+
+    s.conn.execute_batch("DROP TRIGGER skip_archive").unwrap();
+    assert!(s.archive_hook_fact(ns, &fact.id).unwrap());
+    assert!(stored(&s, &fact).archived_at.is_some());
+    assert!(s.vector_search(ns, &vector, 1).unwrap().is_empty());
+    assert_eq!(s.last_oplog_seq().unwrap(), before + 1);
+}
+
+#[test]
 fn decision_rolls_back_silently_skipped_receipt_evidence_or_log() {
     for target in [
         "remember_requests",

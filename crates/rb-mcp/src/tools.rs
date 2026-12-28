@@ -44,13 +44,14 @@ pub const DEFAULT_TOOLS: [&str; 6] = [
     "memory_feedback",
 ];
 
-/// True when `RB_MCP_FULL_TOOLSET` is set (to any value): advertise every tool.
+/// Decision writes require affirmative opt-in, not merely a present variable.
 pub fn full_toolset_enabled() -> bool {
-    std::env::var_os("RB_MCP_FULL_TOOLSET").is_some()
+    std::env::var("RB_MCP_FULL_TOOLSET")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 /// The tools advertised via `tools/list`: the [`DEFAULT_TOOLS`] subset by
-/// default (W3.3), or every tool when `RB_MCP_FULL_TOOLSET` is set.
+/// default (W3.3), or every tool when the full toolset is enabled.
 #[must_use]
 pub fn advertised_tool_definitions() -> Vec<ToolDef> {
     advertised_tool_definitions_for(full_toolset_enabled())

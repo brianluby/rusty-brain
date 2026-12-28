@@ -264,7 +264,15 @@ async fn mcp_decisions_require_opt_in_and_return_exact_receipts_and_refusals() {
     let write = json!({"choice_key":"Database/Production", "content":"Use PostgreSQL",
                        "rationale":"Atomic writes", "file":"src/db.rs:2", "request_id":"db.1"});
     let get = json!({"choice_key":"database/production"});
-    for full in [false, true] {
+    for (setting, full) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("false"), false),
+        (Some(""), false),
+        (Some("yes"), false),
+        (Some("TrUe"), true),
+        (Some("1"), true),
+    ] {
         let mut cmd = Command::new(cargo_bin("rusty-brain"));
         cmd.env_clear()
             .env("HOME", dir.path())
@@ -274,8 +282,8 @@ async fn mcp_decisions_require_opt_in_and_return_exact_receipts_and_refusals() {
             .env("RUSTY_BRAIN_SOCKET", &socket)
             .env("RUSTY_BRAIN_DB", dir.path().join("memory.db"))
             .current_dir(&src);
-        if full {
-            cmd.env("RB_MCP_FULL_TOOLSET", "1");
+        if let Some(value) = setting {
+            cmd.env("RB_MCP_FULL_TOOLSET", value);
         }
         let mut mcp = Reap(
             cmd.arg("mcp")
@@ -301,7 +309,11 @@ async fn mcp_decisions_require_opt_in_and_return_exact_receipts_and_refusals() {
         );
         let list = read_until_id(&rx, 2, RESPONSE_TIMEOUT);
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if full { 15 } else { 6 });
+        assert_eq!(
+            tools.len(),
+            if full { 15 } else { 6 },
+            "setting {setting:?}"
+        );
         let mut id = 2;
         let mut call = |name: &str, arguments: &Value| {
             id += 1;
@@ -328,6 +340,11 @@ async fn mcp_decisions_require_opt_in_and_return_exact_receipts_and_refusals() {
             assert!(receipt["id"].is_string() && receipt.get("replay").is_none());
             let history = call("history", receipt);
             assert_eq!(history["result"]["isError"], false, "{history}");
+            continue;
+        }
+        if setting == Some("TrUe") {
+            let lookup = call("decision_get", &get);
+            assert_eq!(lookup["result"]["structuredContent"]["status"], "absent");
             continue;
         }
         let missing = call("decision_write", &write);

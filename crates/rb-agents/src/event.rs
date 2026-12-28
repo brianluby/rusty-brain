@@ -33,6 +33,26 @@ pub fn rusty_brain_operation(name: &str) -> Option<&str> {
         .find_map(|server| name.strip_prefix(server)?.strip_prefix(['.', ':', '_']))
 }
 
+/// Lookup operations that can contribute memory IDs to the session read set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryReadTool {
+    Recall,
+    Get,
+    Context,
+    DecisionGet,
+}
+
+/// Classify the operation returned by [`rusty_brain_operation`].
+pub fn memory_read_tool(operation: &str) -> Option<MemoryReadTool> {
+    match operation {
+        "decision_get" => Some(MemoryReadTool::DecisionGet),
+        "recall" => Some(MemoryReadTool::Recall),
+        "get" => Some(MemoryReadTool::Get),
+        "context" => Some(MemoryReadTool::Context),
+        _ => None,
+    }
+}
+
 /// A failure or clipping signal at any layer vetoes lookup attribution.
 pub fn valid_lookup_result(value: &serde_json::Value) -> bool {
     ["is_error", "isError", "truncated", "isTruncated", "is_truncated", "partial"]
