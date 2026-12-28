@@ -57,8 +57,11 @@ impl AgentCli for OmpCli {
                 // Other observations retain bounded status/error fields only.
                 tool_response: match raw.get("tool_response") {
                     Some(v)
-                        if v["content"].is_array()
+                        if v["content"]
+                            .as_array()
+                            .is_some_and(|blocks| !blocks.is_empty())
                             && v["is_error"] == false
+                            && crate::event::valid_lookup_result(raw)
                             && raw["tool_input"].as_object().is_some_and(|o| o.is_empty()) =>
                     {
                         v.clone()
@@ -69,6 +72,7 @@ impl AgentCli for OmpCli {
                             && [
                                 "results",
                                 "memory",
+                                "holder",
                                 "stable",
                                 "structuredContent",
                                 "important",
@@ -222,6 +226,36 @@ mod tests {
             } else {
                 panic!("missing callback");
             }
+        }
+    }
+
+    #[test]
+    fn decision_lookup_requires_explicit_native_success_and_empty_arguments() {
+        let current: Value = serde_json::from_str(include_str!(
+            "../../rb-hooks/tests/fixtures/decision-get-v1.json"
+        ))
+        .unwrap();
+        let response = json!({"is_error":false,"content":[{"type":"text","text":current.to_string()}],"structuredContent":current});
+        for (input, result) in [
+            (json!({}), current.clone()),
+            (
+                json!({"choice_key":"database/production"}),
+                response.clone(),
+            ),
+            (json!({}), json!({"content":response["content"]})),
+            (
+                json!({}),
+                json!({"is_error":false,"content":[],"structuredContent":current}),
+            ),
+        ] {
+            let event = OmpCli.parse_input(&json!({"type":"tool_result","tool_name":"mcp__rusty_brain_decision_get","tool_input":input,"tool_response":result})).event;
+            assert!(matches!(
+                event,
+                HookEvent::PostToolUse {
+                    tool_response: Value::Null,
+                    ..
+                }
+            ));
         }
     }
 

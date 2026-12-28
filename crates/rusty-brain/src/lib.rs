@@ -8,6 +8,7 @@ pub mod anchors;
 mod backup;
 pub mod cli;
 pub mod client;
+mod decision;
 pub mod doctor;
 pub mod export;
 pub mod import;

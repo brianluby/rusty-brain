@@ -287,14 +287,11 @@ impl SqliteStore {
             let anchors = load_history_anchors(&self.conn, &target.entry.id, ns_str)?;
             if let Some(evidence) = &mut target.entry.evidence {
                 evidence.anchors = anchors;
-                evidence.source_status = if evidence.anchors.is_empty()
-                    && evidence.related_files.is_empty()
-                    && evidence.session_id.is_none()
-                {
-                    rb_types::HistorySourceStatus::Unavailable
-                } else {
-                    rb_types::HistorySourceStatus::RecordedUnverified
-                };
+                evidence.source_status = source_status(
+                    &evidence.anchors,
+                    &evidence.related_files,
+                    evidence.session_id.as_deref(),
+                );
             }
         }
         Ok(target)
@@ -613,14 +610,26 @@ fn parse_history_array(value: &str) -> Result<Vec<String>> {
     serde_json::from_str(value).map_err(|e| Error::Storage(e.to_string()))
 }
 
-fn load_history_anchors(
+pub(super) fn source_status(
+    anchors: &[rb_types::MemoryAnchor],
+    related_files: &[String],
+    session_id: Option<&str>,
+) -> rb_types::HistorySourceStatus {
+    if anchors.is_empty() && related_files.is_empty() && session_id.is_none() {
+        rb_types::HistorySourceStatus::Unavailable
+    } else {
+        rb_types::HistorySourceStatus::RecordedUnverified
+    }
+}
+
+pub(super) fn load_history_anchors(
     conn: &rusqlite::Connection,
     id: &MemoryId,
     ns_str: &str,
 ) -> Result<Vec<rb_types::MemoryAnchor>> {
     let mut stmt = conn
         .prepare(
-            "SELECT kind, path, start_line, end_line, ref
+            "SELECT kind, path, start_line, end_line, ref, file_hash, range_hash
              FROM memory_anchors WHERE memory_id = ?1 AND namespace = ?2 ORDER BY id",
         )
         .map_err(storage)?;
@@ -629,31 +638,16 @@ fn load_history_anchors(
         .map_err(storage)?;
     let mut anchors = Vec::new();
     while let Some(row) = rows.next().map_err(storage)? {
-        let kind = rb_types::parse_anchor_kind(&row.get::<_, String>(0).map_err(storage)?)?;
-        let value = row
-            .get::<_, Option<String>>(1)
-            .map_err(storage)?
-            .or(row.get::<_, Option<String>>(4).map_err(storage)?)
-            .ok_or_else(|| {
-                Error::Storage("memory_anchors row carries neither path nor ref".into())
-            })?;
-        let line = |index| -> Result<Option<u32>> {
-            row.get::<_, Option<i64>>(index)
-                .map_err(storage)?
-                .map(|value| {
-                    u32::try_from(value)
-                        .map_err(|_| Error::Storage("anchor line out of range in DB".into()))
-                })
-                .transpose()
-        };
-        anchors.push(rb_types::MemoryAnchor {
-            file_hash: None,
-            range_hash: None,
-            kind,
-            value,
-            start_line: line(2)?,
-            end_line: line(3)?,
-        });
+        let mut anchor = super::core::decode_anchor(
+            &row.get::<_, String>(0).map_err(storage)?,
+            row.get(1).map_err(storage)?,
+            row.get(2).map_err(storage)?,
+            row.get(3).map_err(storage)?,
+            row.get(4).map_err(storage)?,
+        )?;
+        anchor.file_hash = row.get(5).map_err(storage)?;
+        anchor.range_hash = row.get(6).map_err(storage)?;
+        anchors.push(anchor);
     }
     Ok(anchors)
 }
@@ -1023,6 +1017,76 @@ mod tests {
                 .source_status,
             rb_types::HistorySourceStatus::Unavailable
         );
+    }
+
+    #[test]
+    fn history_follows_ids_not_reclaimed_keys_and_preserves_all_target_evidence() {
+        let store = SqliteStore::open_in_memory(DIM).unwrap();
+        let ns = Namespace::Project("history".into());
+        let decision = |claim: &str| {
+            let mut note = MemoryNote::new(
+                ns.clone(),
+                claim.into(),
+                MemoryType::ArchitectureDecision,
+                5,
+            );
+            note.choice_key = Some("database/production".into());
+            note
+        };
+        let mut a = decision("original");
+        // Size is a wire concern. Preserve even a target too large for a frame.
+        a.context = "full rationale".repeat(80_000);
+        let mut anchor = MemoryAnchor::parse_file_spec("never-opened.rs:2-4").unwrap();
+        anchor.file_hash = Some("a".repeat(64));
+        anchor.range_hash = Some("b".repeat(64));
+        a.anchors.push(anchor);
+        store.insert_memory(&a, None).unwrap();
+        let b = decision("replacement");
+        store
+            .insert_superseding_memory(&b, None, &a.id, false)
+            .unwrap();
+        let rival = seed(&store, &ns, "alternative");
+        link(
+            &store,
+            &rival,
+            &b.id,
+            LinkType::Contradicts,
+            "incompatible migration",
+        );
+        let history = store.memory_history(&ns, &b.id, 5, 10, 10).unwrap();
+        let current = history.chain.iter().find(|e| e.is_target).unwrap();
+        assert_eq!(current.predecessors, std::slice::from_ref(&a.id));
+        assert!(current.contested);
+        let edge = &history.edges[0];
+        assert_eq!(edge.local, b.id);
+        assert_eq!(edge.other, rival);
+        assert_eq!(edge.link_type, LinkType::Contradicts);
+        assert!(!edge.outbound);
+        assert_eq!(edge.reason, "incompatible migration");
+        let previous = store
+            .memory_history(&ns, &current.predecessors[0], 5, 10, 10)
+            .unwrap();
+        let old = previous.chain.iter().find(|e| e.is_target).unwrap();
+        assert!(old.archived);
+        assert_eq!(old.superseded_by.as_ref(), Some(&b.id));
+        let evidence = old.evidence.as_ref().unwrap();
+        assert_eq!(evidence.content, "original");
+        assert_eq!(evidence.context, a.context);
+        assert_eq!(evidence.anchors, a.anchors);
+        assert_eq!(
+            evidence.source_status,
+            rb_types::HistorySourceStatus::RecordedUnverified
+        );
+
+        store.archive_memory(&b.id).unwrap();
+        let c = decision("independent");
+        store.insert_memory(&c, None).unwrap();
+        let independent = store.memory_history(&ns, &c.id, 5, 10, 10).unwrap();
+        assert_eq!(independent.chain.len(), 1);
+        assert!(independent.chain[0].predecessors.is_empty());
+        let retired = store.memory_history(&ns, &b.id, 5, 10, 10).unwrap();
+        assert!(retired.edges.is_empty());
+        assert!(retired.chain.iter().all(|e| e.id != c.id));
     }
 
     #[test]

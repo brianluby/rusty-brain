@@ -249,7 +249,8 @@ function validLookupPart(part: JsonObject): boolean {
       .every(key => part[key] === undefined || part[key] === false)
     && ["success", "complete", "content_complete"].every(key => part[key] === undefined || part[key] === true)
     && ["exitCode", "exit_code"].every(key => part[key] === undefined || part[key] === 0)
-    && part.error == null && part.abstained == null && !objectValue(part.meta)?.truncation;
+    && part.error == null && part.abstained == null && !objectValue(part.meta)?.truncation
+    && !["holder", "choice_key", "reason", "status"].some(key => key in part);
 }
 
 export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
@@ -505,18 +506,28 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
       const input = objectValue(event.input);
       if (!input) return;
       const tool = event.toolName;
-      const lookup = /^(?:mcp__(?:plugin_tools_)?rusty[-_]?brain__|mcp__rusty_brain_|rusty[-_]?brain[.:_])(recall|get|context)$/i.exec(tool);
+      const operation = /^(?:mcp__(?:plugin_tools_)?rusty[-_]?brain__|mcp__rusty_brain_|rusty[-_]?brain[.:_])(recall|get|context|decision_get|decision_write|decision_impact|history)$/i.exec(tool)?.[1].toLowerCase();
+      if (operation === "decision_write" || operation === "decision_impact" || operation === "history") return;
       let structuredContent: JsonObject | undefined;
       const call = objectValue(event)?.toolCallId;
       const tool_call_id = typeof call === "string" && /^[\w.-]{1,128}$/.test(call) ? call : undefined;
       let tool_input: JsonObject = {};
       let content: string | { type: string; text: string }[] = "";
-      if (lookup) {
+      if (operation) {
         if (event.isError !== false || !Array.isArray(event.content) || !event.content.length) return;
         const details = objectValue(objectValue(event)?.details);
         if (!validLookupPart(event as unknown as JsonObject) || (details && !validLookupPart(details))) return;
         if (details?.serverName !== undefined && (typeof details.serverName !== "string" || !/^rusty[-_]?brain$/i.test(details.serverName))) return;
-        if (details?.mcpToolName !== undefined && details.mcpToolName !== lookup[1].toLowerCase()) return;
+        if (details?.mcpToolName !== undefined && details.mcpToolName !== operation) return;
+        // OMP appends a fenced structured copy after the original text blocks.
+        if (operation === "decision_get" && details?.rawContent !== undefined) {
+          const raw = details.rawContent;
+          if (!Array.isArray(raw) || !raw.length || raw.length > event.content.length
+            || !raw.every((item, index) => {
+              const block = objectValue(item);
+              return block?.type === "text" && validLookupPart(block) && block.text === objectValue(event.content[index])?.text;
+            })) return;
+        }
         if (details && "structuredContent" in details) {
           structuredContent = objectValue(details.structuredContent);
           if (!structuredContent) return;
@@ -543,7 +554,7 @@ export default function rustyBrainOmpExtension(pi: ExtensionAPI): void {
         type: "tool_result", cwd, session_id: state.id, tool_name: tool, tool_call_id,
         tool_input, tool_response: { content, structuredContent, is_error: event.isError },
       };
-      if (lookup && Buffer.byteLength(JSON.stringify(envelope.tool_response)) > MAX_TRANSCRIPT_BYTES) return;
+      if (operation && Buffer.byteLength(JSON.stringify(envelope.tool_response)) > MAX_TRANSCRIPT_BYTES) return;
       await enqueue(state, () => invokeHook(envelope, cwd));
     } catch {
       // Never let malformed/disposed event payloads interfere with the tool result.

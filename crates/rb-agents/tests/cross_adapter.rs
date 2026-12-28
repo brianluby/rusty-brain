@@ -94,6 +94,67 @@ fn all_five_adapters_normalize_post_tool_use_event_with_cli_native_tool_name() {
 }
 
 #[test]
+fn claude_vetoes_failed_lookups_without_erasing_other_tool_errors() {
+    let agent = agent_for(AgentId::ClaudeCode);
+    let mut raw = post_tool_payload(AgentId::ClaudeCode);
+    raw["isError"] = serde_json::json!(true);
+    raw["tool_response"] = serde_json::json!({"error":"failed"});
+    for (name, lookup) in [
+        ("mcp__plugin_tools_rusty-brain__get", true),
+        ("mcp__rusty_brain_recall", true),
+        ("RustyBrain:Context", true),
+        ("rusty_brain_decision_get", true),
+        ("mcp__other_rusty_brain__get", false),
+        ("Write", false),
+    ] {
+        raw["tool_name"] = serde_json::json!(name);
+        let HookEvent::PostToolUse { tool_response, .. } = agent.parse_input(&raw).event else {
+            panic!("lost {name} event");
+        };
+        if lookup {
+            assert!(tool_response.is_null(), "{name}");
+        } else {
+            assert_eq!(tool_response, raw["tool_response"], "{name}");
+        }
+    }
+}
+
+#[test]
+fn decision_lookup_cannot_discard_outer_failures_or_truncation() {
+    use serde_json::json;
+    let current = include_str!("../../rb-hooks/tests/fixtures/decision-get-v1.json");
+    for agent in [AgentId::ClaudeCode, AgentId::Omp] {
+        let mut event = post_tool_payload(agent);
+        event["tool_name"] = json!("mcp__rusty_brain__decision_get");
+        event["tool_input"] = json!({});
+        event["tool_response"] = if agent == AgentId::Omp {
+            json!({"is_error":false,"content":[{"type":"text","text":current}]})
+        } else {
+            json!(current)
+        };
+        assert!(matches!(agent_for(agent).parse_input(&event).event,
+            HookEvent::PostToolUse {tool_response, ..} if tool_response == event["tool_response"]));
+        for (key, flag) in [
+            ("isError", json!(true)),
+            ("partial", json!(true)),
+            ("success", json!(false)),
+            ("exit_code", json!(1)),
+            ("meta", json!({"truncation":{"artifactId":"partial"}})),
+            ("holder", json!({"id":"conflicting-holder"})),
+            ("status", json!("restricted")),
+        ] {
+            event[key] = flag;
+            assert!(
+                matches!(agent_for(agent).parse_input(&event).event,
+                HookEvent::PostToolUse {tool_response, ..} if tool_response.is_null()),
+                "{agent:?}: {key}"
+            );
+            event.as_object_mut().unwrap().remove(key);
+        }
+    }
+}
+
+#[test]
 fn render_output_continue_is_true_for_all_five() {
     use rb_agents::HookResult;
     for id in [

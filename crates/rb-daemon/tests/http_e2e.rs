@@ -1003,6 +1003,29 @@ async fn invalid_namespace_header_is_400() {
 // Admin gating (peer-cred equivalence)
 // ---------------------------------------------------------------------------
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_ops_cannot_be_enabled_by_http_body_identity() {
+    use serde_json::json;
+    let daemon = RunningDaemon::start(Some(HttpListenerConfig::default())).await;
+    let addr = daemon.http_addr();
+    for mut request in [
+        json!({"op":"Decision","action":"get","choice_key":"db"}),
+        json!({"op":"Decision","action":"impact","source_id":rb_types::MemoryId::new()}),
+        json!({"op":"Decision","action":"write","choice_key":"db","content":"SQLite",
+            "rationale":"offline","request_id":"http-1",
+            "file":{"kind":"file","value":"a.rs","file_hash":"a".repeat(64)}}),
+    ] {
+        let (status, body) = post_json(addr, "/ops", &request.to_string()).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("permission_denied"));
+        request["identity"] = json!({"source":"cli"});
+        let (status, body) = post_json(addr, "/ops", &request.to_string()).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(!body.contains("SQLite"));
+    }
+    daemon.stop().await;
+}
+
 /// SECURITY: TCP loopback provides no kernel-verified peer credential, so an
 /// HTTP connection is NEVER admin (fail closed, W2.6 semantics: unreadable
 /// peer credentials are non-admin). Every admin op is denied over HTTP even

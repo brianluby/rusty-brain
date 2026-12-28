@@ -8,7 +8,15 @@
     "mcp__plugin_tools_rusty-brain__context",
     "rusty_brain.recall",
     "rusty-brain_get",
-    "RustyBrain:Context"
+    "RustyBrain:Context",
+    "mcp__rusty-brain__decision_get",
+    "mcp__rusty_brain_decision_get",
+    "mcp__rusty_brain__decision_get",
+    "mcp__plugin_tools_rustybrain__decision_get",
+    "rusty_brain.decision_get",
+    "rusty-brain_decision_get",
+    "RustyBrain:Decision_Get",
+    "rusty_brain_decision_get"
   ],
   "rejected": [
     "other-rusty_brain.get",
@@ -18,6 +26,16 @@
     "mcp__rusty_brain__get__history",
     "rustybrain_other_context",
     "rustybraincontext",
+    "mcp__rusty_brain_decision_write",
+    "mcp__rusty-brain__decision_impact",
+    "mcp__rusty_brain_history",
+    "mcp__other_rusty_brain__decision_get",
+    "mcp__rusty_brain___decision_get",
+    "mcp__rusty_brain__decision_get_more",
+    "rusty_brain_other_decision_get",
+    "rusty_brain.decision.get",
+    "rusty_brain_decision__get",
+    "decision_get",
     "recall",
     "Bash"
   ]

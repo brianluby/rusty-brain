@@ -10,6 +10,7 @@ mod anchor;
 mod anchor_observation;
 mod as_of;
 mod change;
+mod decision;
 mod embedding;
 mod error;
 mod feedback_kind;
@@ -46,6 +47,10 @@ pub use as_of::{
     member_as_of, AsOfCursor, AsOfPage, MetadataBasis, TemporalBasis, TimePrecision, AS_OF_NOTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
+pub use decision::{
+    Decision, DecisionCurrent, DecisionDependent, DecisionEvent, DecisionHolder, DecisionImpact,
+    DecisionObservation, DecisionStatus, DecisionWrite, DECISION_DEFAULT_LIMIT, DECISION_MAX_LIMIT,
+};
 pub use embedding::EmbeddingInputFingerprint;
 pub use error::{Error, Result};
 pub use feedback_kind::FeedbackKind;

@@ -6,6 +6,7 @@ mod as_of_tests;
 #[cfg(test)]
 mod choice_key_tests;
 mod core;
+mod decisions;
 mod graph_paths;
 #[cfg(test)]
 mod graph_paths_tests;

@@ -994,17 +994,18 @@ fn process_euid() -> u32 {
     }
 }
 
-/// Whether a request is a cross-namespace maintenance (admin) operation.
-/// These mutate or scan EVERY namespace, so they are gated on the
-/// kernel-verified peer identity rather than the handshake namespace.
+/// Operations that require a verified local user, not just a namespace:
+/// administrative maintenance and explicit decisions.
 ///
 /// EXHAUSTIVE on purpose (no `_` arm): a newly added `Request` variant fails
 /// to compile here until its author makes a deliberate admin/non-admin
 /// ungated, defeating the W2.6 admin boundary.
 fn is_admin_op(req: &Request) -> bool {
     match req {
-        // Cross-namespace maintenance: peer-gated.
-        Request::RunJob { .. }
+        // Decisions are namespace-scoped but require the same verified UID
+        // as maintenance, plus an explicit client surface at dispatch.
+        Request::Decision(_)
+        | Request::RunJob { .. }
         | Request::Reembed { .. }
         | Request::NamespaceRename { .. }
         | Request::Scrub
@@ -1164,6 +1165,7 @@ async fn handle_connection(
         capabilities: vec![
             rb_proto::CAP_ANCHORS.to_string(),
             CAP_HUMAN_CURATION.to_string(),
+            rb_proto::CAP_AGENT_DECISIONS.to_string(),
             rb_proto::CAP_LEGACY_QUARANTINE.to_string(),
             // Recording-time `as_of` lists (Vikunja #102): clients refuse to
             // send `as_of` to a daemon that does not advertise this.
@@ -2063,6 +2065,86 @@ fn bounded_history_response(history: rb_types::MemoryHistory) -> Result<Response
     }
 }
 
+async fn dispatch_decision<P: EmbeddingProvider>(
+    engine: &MemoryEngine<StoreHandle, P>,
+    store: &StoreHandle,
+    provenance: &rb_engine::Provenance,
+    namespace: &rb_types::Namespace,
+    mut decision: rb_types::Decision,
+) -> Result<Response> {
+    use rb_types::{Decision, WriteChannel};
+    if !matches!(
+        provenance.channel,
+        Some(WriteChannel::Cli | WriteChannel::Mcp)
+    ) {
+        return Err(Error::PermissionDenied(
+            "decisions require a local CLI or MCP connection".into(),
+        ));
+    }
+    decision.normalize()?;
+    match decision {
+        Decision::Write(write) => {
+            let key = write.request_key()?;
+            let input = RememberInput {
+                choice_key: Some(write.choice_key),
+                content: write.content,
+                context: Some(write.rationale),
+                memory_type: rb_types::MemoryType::ArchitectureDecision,
+                importance: 5,
+                keywords: Vec::new(),
+                tags: Vec::new(),
+                related_files: Vec::new(),
+                confidence: None,
+                provenance: provenance.clone(),
+                anchors: vec![write.file],
+                human_curated: false,
+                legacy_unknown: false,
+                trust_class: None,
+            };
+            let (id, replay) = engine
+                .remember_decision(input, write.supersedes, key)
+                .await?;
+            Ok(Response::Remembered { id, replay })
+        }
+        Decision::Get { choice_key } => {
+            let current = store.decision_get(namespace.clone(), choice_key).await?;
+            let response = Response::DecisionCurrent { current };
+            if !history_frame_fits(&response)? {
+                return Err(Error::InvalidArgument(
+                    "decision detail exceeds the 1 MiB wire limit; no evidence was truncated"
+                        .into(),
+                ));
+            }
+            Ok(response)
+        }
+        Decision::Impact {
+            source_id,
+            after,
+            limit,
+        } => {
+            let impact = store
+                .decision_impact(namespace.clone(), source_id, after, limit)
+                .await?;
+            let mut response = Response::DecisionImpact { impact };
+            while !history_frame_fits(&response)? {
+                let Response::DecisionImpact { impact } = &mut response else {
+                    unreachable!()
+                };
+                if impact.items.len() <= 1 {
+                    return Err(Error::InvalidArgument(
+                        "a dependent exceeds the 1 MiB wire limit".into(),
+                    ));
+                }
+                // Cursors advance past whole dependents, never individual events.
+                impact.items.truncate(impact.items.len() / 2);
+                impact.next_after = impact.items.last().map(|item| item.id.clone());
+                impact.truncated = true;
+            }
+            Ok(response)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch<P>(
     engine: &MemoryEngine<StoreHandle, P>,
@@ -2079,10 +2161,7 @@ pub(crate) async fn dispatch<P>(
 where
     P: EmbeddingProvider,
 {
-    // W2.6: cross-namespace maintenance ops are admin-gated on the
-    // kernel-verified peer identity. Everything else stays namespace-scoped by
-    // the handshake (namespace is NOT an auth boundary — see
-    // docs/THREAT_MODEL.md).
+    // Scope comes from the handshake; only the verified peer identifies the user.
     if is_admin_op(&req) && !peer.is_admin() {
         return error_to_response(Error::PermissionDenied(
             "this is an admin operation: it requires a kernel-verified peer \
@@ -2091,6 +2170,11 @@ where
         ));
     }
     match req {
+        Request::Decision(decision) => {
+            dispatch_decision(engine, job_store, provenance, namespace, decision)
+                .await
+                .unwrap_or_else(error_to_response)
+        }
         Request::Ping => Response::Pong {
             contract_version: CONTRACT_VERSION,
             // Status path (W1.0): surface the daemon-lifetime per-channel
@@ -2202,6 +2286,8 @@ where
                     "automatic hook writes cannot set human-curation intent".into(),
                 ));
             }
+            let recovering_fold = provenance.channel == Some(rb_types::WriteChannel::Hook)
+                && input.tags.iter().any(|tag| tag == "session-summary");
             let remembered = match (request_key, supersedes) {
                 (Some(key), supersedes) => {
                     engine
@@ -2220,6 +2306,22 @@ where
             };
             match remembered {
                 Ok((id, replay)) => Response::Remembered { id, replay },
+                // The hook uses a collision ID for links and its next supersede.
+                // A shared ledger ID alone cannot establish summary ownership.
+                Err(Error::RequestIdReused {request_id, memory_id:Some(id)}) if recovering_fold => {
+                    let prior = match engine.peek(id).await {
+                        Ok(prior) => prior,
+                        Err(e) => return error_to_response(e),
+                    };
+                    let memory_id = prior.filter(|n| {
+                        n.origin_channel == Some(rb_types::WriteChannel::Hook)
+                            && n.session_id.is_some() && n.session_id == provenance.session_id
+                            && n.origin_agent == provenance.origin_agent
+                            && n.choice_key.is_none() && !n.human_curated
+                            && n.tags.iter().any(|t| t == "session-summary")
+                    }).map(|n| n.id);
+                    error_to_response(Error::RequestIdReused {request_id, memory_id})
+                }
                 Err(e) => error_to_response(e),
             }
         }
@@ -2356,10 +2458,10 @@ where
             Err(e) => error_to_response(e),
         },
         Request::Delete { id } if provenance.origin_source.as_deref() == Some("hook") => {
-            match job_store.archive_unattended(namespace.clone(), id).await {
+            match job_store.guarded_archive(namespace.clone(), id, true).await {
                 Ok(true) => Response::Deleted,
                 Ok(false) => error_to_response(Error::StalePlan(
-                    "automatic archive refused: target is missing, resolved, or human-curated"
+                    "automatic archive refused: target is missing, resolved, keyed, or human-curated"
                         .into(),
                 )),
                 Err(e) => error_to_response(e),
@@ -2650,7 +2752,218 @@ mod tests {
     use super::*;
     use rb_types::Namespace;
 
-    // W2.6: admin classification covers exactly the cross-namespace ops.
+    #[tokio::test]
+    async fn decision_dispatch_requires_both_principal_and_surface_and_obeys_policy() {
+        use rb_types::{Decision, DecisionWrite};
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreHandle::start(dir.path().join("db"), 8, 1).unwrap();
+        let ns = Namespace::Project("decisions".into());
+        let mut gate = rb_types::WriteGateConfig::default();
+        gate.namespaces.push((
+            ns.clone(),
+            rb_types::WriteGatePolicy {
+                max_content_bytes: 2,
+                ..Default::default()
+            },
+        ));
+        let engine = MemoryEngine::new(
+            store.clone(),
+            rb_embed::DeterministicProvider::new(8),
+            ns.clone(),
+        )
+        .with_write_gate(gate);
+        let mut file = rb_types::MemoryAnchor::parse_file_spec("never-open.rs").unwrap();
+        file.file_hash = Some("a".repeat(64));
+        let write = Decision::Write(DecisionWrite {
+            choice_key: "Database".into(),
+            content: "private claim".into(),
+            rationale: "private rationale".into(),
+            file,
+            request_id: "unit.1".into(),
+            supersedes: None,
+        });
+        let me = Some(process_euid());
+        for (uid, source) in [
+            (None, "cli"),
+            (Some(process_euid().wrapping_add(1)), "mcp"),
+            (me, "hook"),
+            (me, "unknown"),
+            (me, "http"),
+            (me, "mcp"),
+        ] {
+            let provenance = rb_engine::Provenance {
+                origin_source: Some(source.into()),
+                channel: uds_write_channel(Some(source)),
+                ..Default::default()
+            };
+            for op in [
+                write.clone(),
+                Decision::Get {
+                    choice_key: "db".into(),
+                },
+                Decision::Impact {
+                    source_id: rb_types::MemoryId::new(),
+                    after: None,
+                    limit: 50,
+                },
+            ] {
+                let is_write = matches!(op, Decision::Write(_));
+                let response = dispatch(
+                    &engine,
+                    &store,
+                    &JobsConfig::default(),
+                    None,
+                    &provenance,
+                    &RecallChannelCounters::default(),
+                    &ns,
+                    "deterministic",
+                    PeerIdentity { uid },
+                    Request::Decision(op),
+                )
+                .await;
+                if uid == me && source == "mcp" {
+                    if is_write {
+                        assert!(
+                            matches!(response,Response::Error {kind,message} if kind=="invalid_argument" && message.contains("write-gate:") && !message.contains("private"))
+                        );
+                    } else {
+                        assert!(matches!(
+                            response,
+                            Response::DecisionCurrent { .. } | Response::DecisionImpact { .. }
+                        ));
+                    }
+                } else {
+                    assert!(
+                        matches!(response,Response::Error {kind,..} if kind=="permission_denied")
+                    );
+                }
+            }
+        }
+        assert_eq!(store.writer_ops_count(), 0);
+        store.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_wire_preserves_evidence_and_fails_closed_on_reader_and_frame_errors() {
+        use rb_types::{Decision, DecisionStatus, DecisionWrite};
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let db = dir.path().join("db");
+        let socket = dir.path().join("sock");
+        let daemon = Daemon::bind(
+            DaemonConfig {
+                socket_path: socket.clone(),
+                db_path: db.clone(),
+                read_pool_size: 1,
+                jobs_config: JobsConfig::default(),
+                request_idle_timeout: None,
+                enrich: None,
+                fusion_mode: rb_engine::FusionMode::Linear,
+                abstain_threshold: None,
+                write_gate: rb_types::WriteGateConfig::default(),
+                retention_policy: None,
+                http: None,
+            },
+            crate::SharedEmbedder::new(rb_embed::DeterministicProvider::new(8)),
+        )
+        .await
+        .unwrap();
+        let store = daemon.store.clone();
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(daemon.run(async {
+            let _ = shutdown.await;
+        }));
+        let mut client = rb_proto::Client::connect_with_identity(
+            &socket,
+            Namespace::Global,
+            Some(rb_proto::ClientIdentity {
+                source: Some("mcp".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut write = DecisionWrite {
+            choice_key: "DB primary".into(),
+            content: "SQLite".into(),
+            rationale: "single machine".into(),
+            file: rb_types::MemoryAnchor::parse_file_spec("not-on-server.rs:4").unwrap(),
+            request_id: "r-1".into(),
+            supersedes: None,
+        };
+        write.file.file_hash = Some("a".repeat(64));
+        let bad = client
+            .request(Request::Decision(Decision::Write(write.clone())))
+            .await
+            .unwrap();
+        assert!(matches!(bad,Response::Error {kind,..} if kind=="invalid_argument"));
+        write.file.range_hash = Some("b".repeat(64));
+        let stored = client
+            .request(Request::Decision(Decision::Write(write.clone())))
+            .await
+            .unwrap();
+        let Response::Remembered { id, replay: false } = stored else {
+            unreachable!("{stored:?}")
+        };
+        let before = store.writer_ops_count();
+        let lookup = Request::Decision(Decision::Get {
+            choice_key: "db_primary".into(),
+        });
+        let Response::DecisionCurrent { current } = client.request(lookup.clone()).await.unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(current.status, DecisionStatus::Available);
+        let holder = current.holder.unwrap();
+        assert_eq!(holder.id, id);
+        assert_eq!(holder.origin_channel, Some(rb_types::WriteChannel::Mcp));
+        assert_eq!(holder.origin_agent, None);
+        assert_eq!(holder.session_id, None);
+        assert_eq!(holder.trust_class, rb_types::TrustClass::AgentAttested);
+        assert!(!holder.human_curated);
+        let history = client.history(id.clone(), None).await.unwrap();
+        let evidence = history.chain[0].evidence.as_ref().unwrap();
+        assert_eq!(evidence.context, "single machine");
+        assert_eq!(evidence.anchors, [write.file]);
+        assert_eq!(
+            evidence.source_status,
+            rb_types::HistorySourceStatus::RecordedUnverified
+        );
+        let impact = Request::Decision(Decision::Impact {
+            source_id: id.clone(),
+            after: None,
+            limit: 1,
+        });
+        let Response::DecisionImpact { impact } = client.request(impact).await.unwrap() else {
+            unreachable!()
+        };
+        assert!(impact.items.is_empty() && !impact.truncated && impact.next_after.is_none());
+        assert_eq!(store.writer_ops_count(), before);
+        assert_eq!(store.pending_access_len_for_test().await, 0);
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE memories SET context=?1 WHERE memory_id=?2",
+            rusqlite::params!["x".repeat(rb_proto::MAX_FRAME_BYTES), id.to_string()],
+        )
+        .unwrap();
+        let too_large = client.request(lookup.clone()).await.unwrap();
+        assert!(
+            matches!(too_large,Response::Error{kind,message} if kind=="invalid_argument" && message.contains("1 MiB"))
+        );
+        conn.execute_batch("UPDATE memories SET context='small'; DROP TABLE anchor_observations")
+            .unwrap();
+        let failed = client.request(lookup).await.unwrap();
+        assert!(
+            matches!(failed,Response::Error{kind,message} if kind=="storage" && message=="internal error")
+        );
+        client.ping().await.unwrap();
+        drop(conn);
+        drop(client);
+        let _ = stop.send(());
+        run.await.unwrap().unwrap();
+    }
+
+    // Maintenance and explicit decision operations require same-UID admission.
     #[test]
     fn admin_ops_are_runjob_reembed_namespace_rename_and_scrub() {
         assert!(is_admin_op(&Request::RunJob {

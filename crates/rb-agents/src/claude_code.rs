@@ -60,7 +60,16 @@ impl AgentCli for ClaudeCodeCli {
                 tool_call_id: crate::event::call_id(raw, "tool_use_id"),
                 tool_name: opt_str(raw, "tool_name").unwrap_or_default(),
                 tool_input: json_or_null(raw, "tool_input"),
-                tool_response: json_or_null(raw, "tool_response"),
+                tool_response: if !crate::event::valid_lookup_result(raw)
+                    && raw["tool_name"].as_str().is_some_and(|name| {
+                        crate::event::rusty_brain_operation(&name.to_ascii_lowercase())
+                            .and_then(crate::event::memory_read_tool)
+                            .is_some()
+                    }) {
+                    Value::Null
+                } else {
+                    json_or_null(raw, "tool_response")
+                },
             },
             "Stop" => HookEvent::Stop {
                 last_assistant_message: opt_str(raw, "last_assistant_message"),

@@ -238,6 +238,215 @@ fn request_id_supersede_inherits_and_rolls_back_on_mid_handoff_failure() {
     assert_eq!(replace().unwrap().0, KeyedWrite::Replay(new.id.clone()));
 }
 
+fn decision() -> MemoryNote {
+    let mut n = note(Some(" Database/Production "));
+    n.memory_type = MemoryType::ArchitectureDecision;
+    n.context = "Need transactions".into();
+    let mut anchor = rb_types::MemoryAnchor::parse_file_spec("src/db.rs").unwrap();
+    anchor.file_hash = Some("a".repeat(64));
+    n.anchors.push(anchor);
+    n
+}
+
+#[test]
+fn hook_retirement_rechecks_the_key_and_rolls_back_a_missing_archive_event() {
+    let s = SqliteStore::open_in_memory(2).unwrap();
+    let fact = note(None);
+    let ns = &fact.namespace;
+    let vector = [1.0, 0.0];
+    s.insert_memory(&fact, Some(&vector)).unwrap();
+    s.update_memory(&fact.id, &set_key(Some("runtime")))
+        .unwrap();
+    let keyed = stored(&s, &fact);
+    let before = s.last_oplog_seq().unwrap();
+    assert!(!s.archive_hook_fact(ns, &fact.id).unwrap());
+    assert_eq!(stored(&s, &fact), keyed);
+    assert_eq!(s.last_oplog_seq().unwrap(), before);
+
+    s.update_memory(&fact.id, &set_key(None)).unwrap();
+    let unkeyed = stored(&s, &fact);
+    let before = s.last_oplog_seq().unwrap();
+    s.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER skip_archive BEFORE INSERT ON memory_oplog
+         WHEN NEW.op='archive' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        s.archive_hook_fact(ns, &fact.id),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(stored(&s, &fact), unkeyed);
+    assert_eq!(s.last_oplog_seq().unwrap(), before);
+    assert_eq!(s.vector_search(ns, &vector, 1).unwrap()[0].0, fact.id);
+
+    s.conn.execute_batch("DROP TRIGGER skip_archive").unwrap();
+    assert!(s.archive_hook_fact(ns, &fact.id).unwrap());
+    assert!(stored(&s, &fact).archived_at.is_some());
+    assert!(s.vector_search(ns, &vector, 1).unwrap().is_empty());
+    assert_eq!(s.last_oplog_seq().unwrap(), before + 1);
+}
+
+#[test]
+fn decision_rolls_back_silently_skipped_receipt_evidence_or_log() {
+    for target in [
+        "remember_requests",
+        "memory_oplog WHEN NEW.op='supersede'",
+        "memory_anchors",
+    ] {
+        let store = SqliteStore::open_in_memory(2).unwrap();
+        let old = decision();
+        let new = decision();
+        store.insert_memory(&old, None).unwrap();
+        let before = store.last_oplog_seq().unwrap();
+        store.conn.execute_batch(&format!("CREATE TEMP TRIGGER skip BEFORE INSERT ON {target} BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
+        let key = RequestKey::new("replace".into(), b"handoff").unwrap();
+        assert!(
+            matches!(
+                store.insert_decision(&new, None, Some(&old.id), &key, 100),
+                Err(Error::Storage(_))
+            ),
+            "{target}"
+        );
+        assert_eq!(store.last_oplog_seq().unwrap(), before);
+        assert!(stored(&store, &old).superseded_by.is_none());
+        assert!(store.get_memory(&new.id).unwrap().is_none());
+        assert!(store
+            .request_record(&old.namespace, &key.id, 100)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn decision_requires_the_current_eligible_local_holder_and_rolls_back_failed_transfers() {
+    let s = SqliteStore::open_in_memory(2).unwrap();
+    let first = decision();
+    let mut foreign = decision();
+    foreign.namespace = Namespace::Project("other".into());
+    let create = RequestKey::new("create".into(), b"create").unwrap();
+    let replace = RequestKey::new("replace".into(), b"replace").unwrap();
+    let next = decision();
+    let attempt =
+        |old: Option<&MemoryId>| s.insert_decision(&next, Some(&[0., 1.]), old, &replace, 124);
+    // Compare persisted rows, including relations and lineage, and the vector index.
+    let snapshot = || {
+        let rows = s
+            .list_filtered(
+                &Namespace::Global,
+                &RecallFilter {
+                    state: MemoryState::All,
+                    ..Default::default()
+                },
+                20,
+            )
+            .unwrap();
+        let mut stmt = s
+            .conn
+            .prepare("SELECT memory_id, embedding FROM memory_vectors ORDER BY memory_id")
+            .unwrap();
+        let vectors = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let counts: (i64, i64) = s.conn.query_row(
+            "SELECT (SELECT count(*) FROM memory_anchors), (SELECT count(*) FROM remember_requests)",
+            [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        (rows, vectors, counts, s.last_oplog_seq().unwrap())
+    };
+    let stale = |id: &MemoryId| {
+        let before = snapshot();
+        assert!(matches!(attempt(Some(id)), Err(Error::StalePlan(_))));
+        assert_eq!(snapshot(), before);
+    };
+    stale(&MemoryId::new());
+    for n in [&foreign, &first] {
+        let before = s.last_oplog_seq().unwrap();
+        assert_eq!(
+            s.insert_decision(n, Some(&[1., 0.]), None, &create, 123)
+                .unwrap(),
+            (KeyedWrite::Stored, Some((before + 1, None, vec![])))
+        );
+        stale(&foreign.id);
+    }
+    let before = snapshot();
+    assert!(
+        matches!(attempt(None), Err(Error::ChoiceKeyConflict { key, holder })
+        if key == "database/production" && holder == first.id)
+    );
+    assert_eq!(snapshot(), before);
+    for key in [None, Some("database/dev")] {
+        s.update_memory(&first.id, &set_key(key)).unwrap();
+        stale(&first.id);
+    }
+    s.update_memory(&first.id, &set_key(Some("database/production")))
+        .unwrap();
+    for protection in [
+        "human_curated=1",
+        "legacy_unknown=1",
+        "origin_channel='http'",
+        "confidence=0",
+    ] {
+        s.conn
+            .execute(
+                &format!("UPDATE memories SET {protection} WHERE memory_id=?1"),
+                [first.id.to_string()],
+            )
+            .unwrap();
+        stale(&first.id);
+        s.conn.execute("UPDATE memories SET human_curated=0,legacy_unknown=0,origin_channel=NULL,confidence=1 WHERE memory_id=?1", [first.id.to_string()]).unwrap();
+    }
+    s.archive_memory(&first.id).unwrap();
+    stale(&first.id);
+    let reclaimed = decision();
+    s.insert_memory(&reclaimed, Some(&[1., 0.])).unwrap();
+    stale(&first.id);
+    let before = snapshot();
+    s.conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_transfer BEFORE UPDATE OF choice_key ON memories
+        BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        attempt(Some(&reclaimed.id)),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(snapshot(), before);
+    s.conn.execute_batch("DROP TRIGGER fail_transfer").unwrap();
+    assert_eq!(
+        attempt(Some(&reclaimed.id)).unwrap(),
+        (
+            KeyedWrite::Stored,
+            Some((before.3 + 1, Some(before.3 + 2), vec![]))
+        )
+    );
+    assert_eq!(stored(&s, &reclaimed).superseded_by, Some(next.id.clone()));
+    assert_eq!(
+        stored(&s, &next).choice_key.as_deref(),
+        Some("database/production")
+    );
+    let replaced = snapshot();
+    assert_eq!(
+        attempt(Some(&reclaimed.id)).unwrap(),
+        (KeyedWrite::Replay(next.id.clone()), None)
+    );
+    let loser = RequestKey::new("loser".into(), b"different").unwrap();
+    assert!(matches!(
+        s.insert_decision(&decision(), None, Some(&reclaimed.id), &loser, 125),
+        Err(Error::StalePlan(_))
+    ));
+    assert_eq!(snapshot(), replaced);
+    assert!(s
+        .request_record(&first.namespace, &loser.id, 125)
+        .unwrap()
+        .is_none());
+}
+
 #[test]
 fn automatic_duplicates_keep_the_sole_holder_in_either_direction() {
     for reverse in [false, true] {
@@ -461,6 +670,19 @@ fn archive_and_forget_release_slots_without_erasing_history() {
             .unwrap();
         if mode == ForgetMode::Hard {
             assert!(s.get_memory(&b.id).unwrap().is_none());
+            let key = RequestKey::new("after-purge".into(), b"replacement").unwrap();
+            let candidate = note(Some("runtime"));
+            let before = s.last_oplog_seq().unwrap();
+            assert!(matches!(
+                s.insert_decision(&candidate, None, Some(&b.id), &key, 124),
+                Err(Error::StalePlan(_))
+            ));
+            assert!(s.get_memory(&candidate.id).unwrap().is_none());
+            assert!(s
+                .request_record(&b.namespace, &key.id, 124)
+                .unwrap()
+                .is_none());
+            assert_eq!(s.last_oplog_seq().unwrap(), before);
         } else {
             assert!(stored(&s, &b).archived_at.is_some());
             assert_eq!(stored(&s, &b).choice_key, b.choice_key);
