@@ -74,6 +74,27 @@ fn graph_report_separates_discovery_from_admission_and_preserves_the_oracle() {
     }
     assert_eq!(trials[0]["verdict"]["incident_exact"], false);
     assert_eq!(trials[0]["verdict"]["discovered"], true);
+    // Only development includes the 12 original topic-order probes. Neither
+    // partition has graph edges, so the combined arm must retain Joint's positives.
+    for (partition, turns, positives) in [
+        ("combined_development", 46, 38),
+        ("combined_confirmation", 34, 26),
+    ] {
+        let split = &report[partition];
+        let totals = &split["totals"];
+        for strategy in ["linear", "combined"] {
+            assert_eq!(totals[strategy]["questions"], turns);
+            assert_eq!(totals[strategy]["positives"], positives);
+        }
+        let combined = &totals["combined"];
+        assert_eq!(combined["retained"], positives);
+        assert_eq!(
+            split["passed"],
+            combined["exact"] == turns
+                && combined["backend_overruns"] == 0
+                && combined["vector_only_verified"] == combined["vector_only_controls"]
+        );
+    }
     assert_eq!(
         passed,
         [
