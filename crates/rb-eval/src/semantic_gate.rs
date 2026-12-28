@@ -13,7 +13,7 @@ use crate::runner::EvalReport;
 use serde::{Deserialize, Serialize};
 
 mod qualification;
-pub use qualification::qualification_gate;
+pub use qualification::{graph_gate, qualification_gate};
 
 const MANIFEST_RAW: &str = include_str!("../semantic_gate.json");
 const CORPUS_RAW: &str = include_str!("../fixtures/corpus.json");

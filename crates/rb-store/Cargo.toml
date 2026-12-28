@@ -28,6 +28,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }
 tempfile = { workspace = true }
 
 [lints]

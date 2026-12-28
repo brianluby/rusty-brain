@@ -1,5 +1,6 @@
 //! Development comparison only. No overrides for strategy, sources or recordings.
 use std::process::ExitCode;
+mod decision;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -8,31 +9,13 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let result = rb_eval::evidence::qualification_report().await;
-    finish(result, std::io::stdout().lock())
-}
-
-fn finish(
-    result: anyhow::Result<(bool, impl serde::Serialize)>,
-    mut output: impl std::io::Write,
-) -> ExitCode {
-    match result.and_then(|(passed, report)| {
-        let json = serde_json::to_string_pretty(&report)?;
-        writeln!(output, "{json}")?;
-        Ok(passed)
-    }) {
-        Ok(passed) => ExitCode::from(u8::from(!passed)),
-        Err(_) => {
-            eprintln!(
-                "query-qualification: invalid inputs, incomplete comparison or output failure"
-            );
-            ExitCode::from(2)
-        }
-    }
+    decision::finish("query-qualification", result, std::io::stdout().lock())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use decision::finish;
 
     #[test]
     fn status_distinguishes_promotion_rejection_and_incomplete_execution() {
@@ -40,7 +23,7 @@ mod tests {
             let mut output = Vec::new();
             let report = serde_json::json!({"passed": passed});
             assert_eq!(
-                finish(Ok((passed, &report)), &mut output),
+                finish("query-qualification", Ok((passed, &report)), &mut output),
                 ExitCode::from(status)
             );
             assert_eq!(
@@ -50,10 +33,16 @@ mod tests {
         }
         let mut output = Vec::new();
         let incomplete: anyhow::Result<(bool, serde_json::Value)> = Err(anyhow::anyhow!("private"));
-        assert_eq!(finish(incomplete, &mut output), ExitCode::from(2));
+        assert_eq!(
+            finish("query-qualification", incomplete, &mut output),
+            ExitCode::from(2)
+        );
         assert!(output.is_empty());
         // A completed comparison is not a usable report if the sink fails.
         let mut full = &mut [][..];
-        assert_eq!(finish(Ok((true, true)), &mut full), ExitCode::from(2));
+        assert_eq!(
+            finish("query-qualification", Ok((true, true)), &mut full),
+            ExitCode::from(2)
+        );
     }
 }

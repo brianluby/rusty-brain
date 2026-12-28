@@ -325,9 +325,7 @@ impl Case<'static> {
             namespace,
         )
         .with_fixed_now("2026-01-01T00:00:00Z".parse()?);
-        if let TrialStrategy::Qualification(policy) = arm.requested {
-            engine = engine.with_qualification(policy);
-        }
+        engine = arm.requested.configure(engine);
         let mut allowed = Vec::with_capacity(self.memories.len());
         for (index, m) in self.memories.iter().enumerate() {
             // Match each policy to its own chatter. Leave cross-topic chatter alone.
@@ -391,9 +389,10 @@ impl Case<'static> {
             let substitutions = engine.embedder().substitution_count();
             let after = engine.backend().operation_counts();
             let credits = after.1 - before.1;
-            let executed = TrialStrategy::from_dispatch(
+            let executed = TrialStrategy::from_graph_dispatch(
                 out.executed_fusion,
                 out.executed_qualification,
+                out.executed_graph,
                 trace.linear_executed,
             );
             arm.requested.verify(executed)?;
@@ -404,6 +403,8 @@ impl Case<'static> {
                     && !out.degraded
                     && credits == out.results.len()
                     && trace.excluded_count == 0
+                    && trace.expansion.is_none()
+                    && out.snapshot.is_some()
                     && trace.discovered_count == allowed.len()
                     && trace.candidates.len() == allowed.len(),
                 "incomplete or degraded trial"
@@ -485,6 +486,28 @@ impl Case<'static> {
 /// Run one frozen partition. The original two-topic ordering probe is a
 /// development diagnostic only; confirmation never reuses its subjects.
 pub async fn compare(confirmation: bool) -> Result<ContrastReport> {
+    compare_arms(confirmation, false).await
+}
+
+/// These partitions have no authored paths: even one added request here is
+/// a regression. Recheck Joint's original controls, not just its five wins.
+pub(crate) async fn combined(confirmation: bool) -> Result<serde_json::Value> {
+    let report = compare_arms(confirmation, true).await?;
+    let mut counts = serde_json::Map::new();
+    for arm in &report.arms {
+        let key = match arm.requested {
+            TrialStrategy::Base(Strategy::InstrumentedLinear) => "linear",
+            TrialStrategy::Combined => "combined",
+            _ => anyhow::bail!("wrong contrast strategy"),
+        };
+        counts.insert(key.into(), serde_json::to_value(&arm.totals)?);
+    }
+    Ok(
+        serde_json::json!({"fixture_sha256": report.fixture_sha256, "passed": report.passed, "totals": counts}),
+    )
+}
+
+async fn compare_arms(confirmation: bool, combined: bool) -> Result<ContrastReport> {
     let source = if confirmation {
         CONFIRMATION
     } else {
@@ -517,9 +540,16 @@ pub async fn compare(confirmation: bool) -> Result<ContrastReport> {
         .context("missing paraphrase control")?;
     let recording = recording(recorded).context("blocked: unavailable golden recording")?;
     let mut arms: Vec<Arm> = Vec::new();
-    let joint = TrialStrategy::Qualification(Qualification::Joint);
+    let (selected, candidates): (_, &[_]) = if combined {
+        (TrialStrategy::Combined, &[TrialStrategy::Combined])
+    } else {
+        (
+            TrialStrategy::Qualification(Qualification::Joint),
+            &QUALIFICATION_ARMS.map(TrialStrategy::Qualification),
+        )
+    };
     for requested in std::iter::once(TrialStrategy::Base(Strategy::InstrumentedLinear))
-        .chain(QUALIFICATION_ARMS.map(TrialStrategy::Qualification))
+        .chain(candidates.iter().copied())
     {
         let mut arm = Arm {
             requested,
@@ -571,10 +601,10 @@ pub async fn compare(confirmation: bool) -> Result<ContrastReport> {
                 }
             }
         }
-        arm.summarize(arms.first(), arms.iter().find(|a| a.requested == joint))?;
+        arm.summarize(arms.first(), arms.iter().find(|a| a.requested == selected))?;
         arms.push(arm);
     }
-    let passed = arms.iter().any(|a| a.requested == joint && a.passed);
+    let passed = arms.iter().any(|a| a.requested == selected && a.passed);
     Ok(ContrastReport {
         confirmation,
         fixture_sha256: source.1,

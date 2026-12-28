@@ -92,6 +92,57 @@ async fn an_empty_set_alone_cannot_certify_an_executed_refusal() {
 }
 
 #[tokio::test]
+async fn topology_alone_cannot_certify_the_recorded_resolution() {
+    use rb_engine::GraphTrial;
+    let baseline = replay(TrialStrategy::Base(Strategy::InstrumentedLinear))
+        .await
+        .unwrap();
+    let case = |run: &Run| {
+        run.phases
+            .iter()
+            .position(|p| p.observed.case == "controlled-two-hop-incident")
+            .unwrap()
+    };
+    let i = case(&baseline);
+    let before = &baseline.phases[i];
+    let probe = before.observed.probe.as_ref().unwrap();
+    assert!(probe.topology_passed && probe.authored_hops == Some(2));
+    let ids = [6, 7, 8].map(|n| format!("12470000-0000-4000-8000-{n:012}"));
+    assert_eq!(before.observed.assertion.expected_ids, ids);
+    assert_eq!(before.observed.assertion.returned_ids, ids[..2]);
+    assert!(!graph::incident_exact(before));
+
+    let mut discovery = replay(TrialStrategy::Graph(GraphTrial::Discover))
+        .await
+        .unwrap();
+    let phase = &discovery.phases[i];
+    assert!(phase.observed.hits == before.observed.hits);
+    assert_eq!(phase.observed.operations.credits, 2);
+    assert_eq!(
+        phase.observed.operations.backend,
+        before.observed.operations.backend + 1
+    );
+    assert!(phase.not_retrieved.is_empty());
+    let trace = phase.trace.as_ref().unwrap().expansion.as_ref().unwrap();
+    assert_eq!(trace.candidates.len(), 1);
+    let target = &trace.candidates[0];
+    assert_eq!(target.id.to_string(), ids[2]);
+    assert_eq!(target.graph_hops, 2);
+    assert!(!target.served && !target.credited);
+    assert!((target.score - 0.136).abs() < 1e-6 && (target.floor - 0.144).abs() < 1e-6);
+    assert!(!graph::incident_exact(phase));
+    let trace = discovery.phases[i]
+        .trace
+        .as_mut()
+        .unwrap()
+        .expansion
+        .as_mut()
+        .unwrap();
+    trace.candidates[0].credited = true;
+    assert!(discovery.validate().is_err());
+}
+
+#[tokio::test]
 async fn nonbaseline_policy_never_runs_as_linear() {
     for unsupported in [
         TrialStrategy::Base(Strategy::Graph),

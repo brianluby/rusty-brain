@@ -19,8 +19,37 @@ pub struct RecallTrace {
     /// Empty-channel reason probe; its hits are not retrieval candidates.
     pub filter_excluded_direct: bool,
     pub withheld: bool,
+    /// Separate from the original channel union. Absent when no read ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionTrace>,
     /// First-seen order. An absent fixture ID was not retrieved.
     pub candidates: Vec<CandidateTrace>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ExpansionTrace {
+    pub examined: usize,
+    pub vm_steps: usize,
+    pub truncated: bool,
+    /// Multiple independently supported endpoints; none can be admitted.
+    pub ambiguous: bool,
+    pub failed: bool,
+    pub excluded_count: usize,
+    pub candidates: Vec<ExpansionCandidate>,
+}
+
+/// Only graph-only, previously unseen endpoints can enter this trace.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExpansionCandidate {
+    pub id: MemoryId,
+    pub score: f32,
+    pub floor: f32,
+    pub graph_hops: u8,
+    /// Content support, before the ambiguity veto. Discovery and truncated
+    /// windows do not evaluate support and report false.
+    pub supported: bool,
+    pub served: bool,
+    pub credited: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -87,6 +116,15 @@ impl<'a> Recorder<'a> {
         if self.index.contains_key(seed) {
             self.report.graph_seed = Some(seed.clone());
         }
+    }
+
+    pub fn expansion(&mut self, mut expansion: ExpansionTrace) {
+        let count = expansion.candidates.len();
+        expansion
+            .candidates
+            .retain(|c| self.index.contains_key(&c.id));
+        expansion.excluded_count = count - expansion.candidates.len();
+        self.report.expansion = Some(expansion);
     }
 
     pub fn candidate(&mut self, id: &MemoryId) -> Option<&mut CandidateTrace> {

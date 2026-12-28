@@ -1,6 +1,6 @@
 //! Evaluation arms shared by the development replays and semantic gate.
 
-use rb_engine::Qualification;
+use rb_engine::{GraphTrial, Qualification};
 use rb_search::FusionMode;
 use serde::Serialize;
 
@@ -19,6 +19,8 @@ pub enum Strategy {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TrialStrategy {
     Qualification(Qualification),
+    Graph(GraphTrial),
+    Combined,
     #[serde(untagged)]
     Base(Strategy),
 }
@@ -57,15 +59,36 @@ impl Strategy {
 }
 
 impl TrialStrategy {
-    pub(crate) fn from_dispatch(
+    pub(crate) fn configure<B: rb_engine::MemoryBackend, P: rb_embed::EmbeddingProvider>(
+        self,
+        engine: rb_engine::MemoryEngine<B, P>,
+    ) -> rb_engine::MemoryEngine<B, P> {
+        match self {
+            Self::Base(_) => engine,
+            Self::Qualification(arm) => engine.with_qualification(arm),
+            Self::Graph(mode) => engine.with_graph_trial(mode),
+            Self::Combined => engine
+                .with_qualification(Qualification::Joint)
+                .with_graph_trial(GraphTrial::Admit),
+        }
+    }
+
+    /// Reject unsupported combinations rather than silently certifying a
+    /// different strategy (including plain Linear) under the requested name.
+    pub(crate) fn from_graph_dispatch(
         fusion: FusionMode,
-        executed: Option<Qualification>,
+        qualification: Option<Qualification>,
+        graph: Option<GraphTrial>,
         instrumented: bool,
     ) -> Option<Self> {
-        match (fusion, executed) {
-            (FusionMode::Linear, Some(arm)) => Some(Self::Qualification(arm)),
-            (_, None) => Strategy::from_execution(fusion, instrumented).map(Self::Base),
-            (FusionMode::Rrf, Some(_)) => None,
+        match (fusion, qualification, graph) {
+            (_, None, None) => Strategy::from_execution(fusion, instrumented).map(Self::Base),
+            (FusionMode::Linear, Some(arm), None) => Some(Self::Qualification(arm)),
+            (FusionMode::Linear, None, Some(mode)) => Some(Self::Graph(mode)),
+            (FusionMode::Linear, Some(Qualification::Joint), Some(GraphTrial::Admit)) => {
+                Some(Self::Combined)
+            }
+            _ => None,
         }
     }
 
@@ -108,9 +131,10 @@ mod tests {
             )))
             .is_err());
         assert!(joint
-            .verify(TrialStrategy::from_dispatch(
+            .verify(TrialStrategy::from_graph_dispatch(
                 FusionMode::Rrf,
                 Some(rb_engine::Qualification::Joint),
+                None,
                 false,
             ))
             .is_err());
@@ -118,6 +142,32 @@ mod tests {
             assert!(arm.verify(Some(Linear)).is_err());
             assert!(arm.verify(Some(arm)).is_err());
         }
+    }
+
+    #[test]
+    fn graph_receipts_do_not_certify_discovery_or_fallback_as_admission() {
+        use rb_engine::{
+            GraphTrial::{Admit, Discover},
+            Qualification::Joint,
+        };
+        let actual = |q, g| TrialStrategy::from_graph_dispatch(FusionMode::Linear, q, g, true);
+        let graph = TrialStrategy::Graph(Admit);
+        assert!(graph.verify(actual(None, Some(Admit))).is_ok());
+        assert!(graph.verify(actual(None, Some(Discover))).is_err());
+        assert!(graph.verify(actual(None, None)).is_err());
+        assert!(graph.verify(actual(Some(Joint), Some(Admit))).is_err());
+        assert!(TrialStrategy::Combined
+            .verify(actual(Some(Joint), Some(Admit)))
+            .is_ok());
+        assert!(TrialStrategy::Combined
+            .verify(actual(Some(Joint), None))
+            .is_err());
+        assert!(TrialStrategy::Combined
+            .verify(actual(Some(Joint), Some(Discover)))
+            .is_err());
+        assert!(
+            TrialStrategy::from_graph_dispatch(FusionMode::Rrf, None, Some(Admit), true).is_none()
+        );
     }
 
     #[test]

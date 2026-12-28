@@ -285,6 +285,71 @@ One local debug run, same pinned clock, strict all-MiniLM-L6-v2 replay and `sema
 
 All six quality losses exceeded 0.01. Holdout recall also fell below 0.80. Each measured percentile exceeded its paired 10% allowance. Reject the policy even without the latency evidence. A revised rule requires fresh independent confirmation, **not** tuning against these exposed controls.
 
+## Milestone 2.3: bounded graph evidence
+
+**Decision: reject promotion.** The extension found the missing incident but did not establish independent support for serving it. Excluded links also increased storage work. Keep one-hop production Linear, the original `coding-memory` verdict and the separate graph browser unchanged.
+
+```sh
+cargo run --offline --locked -q -p rb-eval --bin bounded-graph > graph.json
+cargo test --offline --locked -p rb-store --lib provenance_fanout_measures_one_hop_and_added_work_separately -- --nocapture
+cargo test --offline --locked -p rb-eval --test semantic_gate graph_gate_diagnostic -- --ignored --exact --nocapture
+```
+
+The first command takes no arguments. Exit 1 with a complete report means rejection, 2 means invalid inputs, incomplete comparison or output error. Exit 0 would mean the gates passed, not authorization to deploy. Inputs are the hash-locked M2.1 replays, frozen M2.2 contrasts and aggregate-only semantic splits. `baseline` is traced Linear checked against ordinary Linear. `graph: discover` only observes, `graph: admit` tests independent support, and `combined` applies the same rule after M2.2 Joint. First-pass candidates and `trace.expansion` are separate. No selection from holdout results.
+
+### What the path established
+
+Both directed references must be present at the opening generation in one SQLite read, with a matching latest link event. Generated hints, ambiguous similarity or unknown reasons and provenance links cannot establish a path. All three nodes must pass the active, scoped request including contest selection. The trial removes raw outgoing links from its result notes; it does not change production payloads. A changed generation prevents certification and discards the pending addition before access credit. The daemon tests use its actual read pool and buffered writer, not a new public switch.
+
+After ordinary admission, at most four served bridges contribute eight ordered references each. Excluded nodes consume their position, not a replacement. The frozen lexical experiment requires at least two distinct meaningful terms on the seed, the last requested term on the target and a separate topic shared by bridge and target. When paths converge, any eligible bridge can supply that topic; the endpoint is hydrated, ranked and credited at most once. Competing supported endpoints or a potentially incomplete window prevent admission. Discovery and truncated windows do not assess support. This is a narrow hypothesis for noun phrases, not general entailment.
+
+The recorded `Admissionlock` query supplies only a subject. All trials actually discovered 8 at distance two without FTS or vector attribution. Its measured score was **0.136**, ordinary floor **0.144**. None served or credited 8; `{6,7}` still fails `{6,7,8}`. All preserved `{4,5}` (5 graph-only at one hop) and `{2,3}` (both direct), 4/4 recorded and 3/3 deterministic required cases. No new diagnostic failures, duplicate IDs or lost dispute markers. One explicit history phase stayed unchanged.
+
+| 13 ranked questions | Exact | Missing / extra IDs | Backend calls | Embeddings | Credits |
+|---|---:|---:|---:|---:|---:|
+| Linear | 7 | 1 / 10 | 128 | 13 | 29 |
+| Discovery | 7 | 1 / 10 | 131 | 13 | 29 |
+| Admission | 7 | 1 / 10 | 131 | 13 | 29 |
+| Combined | 12 | 1 / 0 | 125 | 13 | 19 |
+
+Each trial made three path requests, examining one qualifying reference in total. Combined kept Joint's two healthy refusals but repeated its contrast failures: 38/46 exact development, 25/34 confirmation, 11/15 extra IDs respectively. No paths exist in these contrasts. All three swapped storage turns still exceeded the call budget.
+
+### Controlled fanout and work
+
+Local debug run, four warm-ups and 100 timed recalls per arm, rotating start order, fresh in-memory stores per arm. Deterministic vector only on the seed; weak eligible keyword matches fill the 16-candidate window without filling the four output slots. These are capacity controls, not natural semantic hits. The positive used a requested rollback and a shared canary topic. The additional hit was credited only on admission. All 11 scenarios passed their behavioral controls, with zero false additions, missing dependency warnings or durable credit mismatches. A 64-reference bridge charged eight, reported truncation and added nothing. Each measured path cost one extra backend operation (10 → 11), no extra embedding. The 10% latency ceiling applies separately to p50, p95 and p99.
+
+| Traced recall, µs (p50 / p95 / p99) | Sparse | Same graph + 128 provenance links | 64 references |
+|---|---|---|---|
+| Linear | 598 / 633 / 776 | 831 / 883 / 918 | 676 / 750 / 793 |
+| Discovery | 733 / 786 / 874 | 966 / 1090 / 1179 | 972 / 1028 / 1140 |
+| Admission | 743 / 821 / 948 | 970 / 1050 / 1123 | 975 / 1021 / 1141 |
+| Combined | 772 / 828 / 933 | 1005 / 1064 / 1257 | 1009 / 1053 / 1084 |
+
+The sparse and provenance-heavy windows returned the same one ranking edge but consumed 104 and 744 SQLite VM steps. The separate store probe inserts provenance **after** the reference on both sources, exercising the history lookup too. `EXPLAIN QUERY PLAN` shows a keyed first edge, a source-only primary-key range for the window and `idx_oplog_memory_seq` for link history. Neither source scan hits its limit. Key counts below are counted full ranges, not VM steps or a hardware row counter. The one-hop column measures only the existing walk, not all baseline hydration.
+
+| Excluded links per source | Link keys per source | One-hop VM steps (1 statement) | Added read VM steps (12 statements) | Window VM steps within added read |
+|---:|---:|---:|---:|---:|
+| 0 | 1 | 98 | 501 | 103 |
+| 32 | 33 | 226 | 2037 | 935 |
+| 512 | 513 | 2146 | 25077 | 13415 |
+
+The cap bounds candidates, **not indexed work**. A future storage change would need a separate review covering both directed-edge filtering and origin lookup. No migration here.
+
+### Matched semantic replay
+
+Same locked 205-memory replay, fresh stores per pair, no per-query holdout output, substitutions, embedding errors, unverified queries or degradation. Equal embeddings (277 golden, 225 holdout including ingest). No graph-only increase in aggregate backend calls; combined added one on golden. These splits do not establish graph reachability. Combined failed the 0.01 maximum quality-loss bound on all three metrics in both splits and the 0.80 holdout recall floor. Timings are descriptive, not service percentiles.
+
+| Split / arm | Recall@5 | MRR | nDCG@5 | p50 / p95 / p99 µs |
+|---|---:|---:|---:|---|
+| Golden 72 / Linear | 0.962963 | 0.983796 | 0.953734 | 1867 / 1980 / 2355 |
+| Golden / Admission | 0.962963 | 0.983796 | 0.953734 | 1833 / 1958 / 2235 |
+| Holdout 20 / Linear | 0.975000 | 0.950000 | 0.949753 | 1906 / 2109 / 2218 |
+| Holdout / Admission | 0.975000 | 0.950000 | 0.949753 | 1915 / 2118 / 2165 |
+| Golden 72 / Linear | 0.962963 | 0.983796 | 0.953734 | 1867 / 2107 / 2226 |
+| Golden / Combined | 0.821759 | 0.972222 | 0.887413 | 2220 / 2344 / 2423 |
+| Holdout 20 / Linear | 0.975000 | 0.950000 | 0.949753 | 1867 / 2105 / 2128 |
+| Holdout / Combined | 0.750000 | 0.825000 | 0.792905 | 2263 / 2555 / 2576 |
+
 ## Run offline
 
 From the repository root (with the locked Rust dependencies already cached):

@@ -201,6 +201,13 @@ impl MemoryBackend for SqliteBackend {
         store.vector_search_filtered(&ns, &embedding, limit, &filter)
     }
 
+    async fn graph_paths(
+        &self,
+        request: rb_types::GraphRequest,
+    ) -> rb_types::Result<rb_types::GraphBatch> {
+        self.lock()?.graph_paths(&request)
+    }
+
     async fn graph(
         &self,
         ns: Namespace,
@@ -265,6 +272,10 @@ impl MemoryBackend for SqliteBackend {
     async fn add_link(&self, link: MemoryLink) -> rb_types::Result<()> {
         let store = self.lock()?;
         store.add_link(&link)
+    }
+
+    async fn add_generated_link(&self, link: MemoryLink) -> rb_types::Result<()> {
+        self.lock()?.add_generated_link(&link)
     }
 
     async fn record_access(&self, id: MemoryId) -> rb_types::Result<()> {
@@ -351,6 +362,103 @@ pub fn eval_namespace() -> Namespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn graph_trials_never_attribute_a_broken_path_to_a_direct_or_hidden_hit(
+    ) -> anyhow::Result<()> {
+        use rb_engine::{GraphTrial, MemoryEngine};
+        use rb_types::{LinkType, MemoryType};
+        let now = "2026-01-01T00:00:00Z".parse()?;
+        for edge in 0..2 {
+            for fault in [
+                "missing",
+                "reversed",
+                "generated",
+                "legacy",
+                "provenance",
+                "supersedes",
+            ] {
+                let engine = MemoryEngine::new(
+                    SqliteBackend::in_memory(EVAL_DIM)?,
+                    rb_embed::DeterministicProvider::new(EVAL_DIM),
+                    eval_namespace(),
+                )
+                .with_graph_trial(GraphTrial::Admit)
+                .with_fixed_now(now);
+                let db = engine.backend();
+                let mut ids = Vec::new();
+                for text in [
+                    "Cache eviction cache eviction",
+                    "Incident triage",
+                    "Incident resolution",
+                    "Cache eviction response",
+                ] {
+                    let mut note =
+                        MemoryNote::new(eval_namespace(), text.into(), MemoryType::Insight, 7);
+                    note.created_at = now;
+                    ids.push(note.id.clone());
+                    db.write(note, None).await?;
+                }
+                for (i, target) in [(0, 1), (1, 2), (1, 3)] {
+                    let change = if edge == i { fault } else { "intact" };
+                    if change == "missing" {
+                        continue;
+                    }
+                    let (from, to) = if change == "reversed" {
+                        (target, i)
+                    } else {
+                        (i, target)
+                    };
+                    let link = MemoryLink {
+                        source_id: ids[from].clone(),
+                        target_id: ids[to].clone(),
+                        strength: 1.0,
+                        created_at: now,
+                        link_type: match change {
+                            "provenance" => LinkType::DerivedFrom,
+                            "supersedes" => LinkType::Supersedes,
+                            _ => LinkType::References,
+                        },
+                        reason: if matches!(change, "generated" | "legacy") {
+                            "similar"
+                        } else {
+                            "investigation"
+                        }
+                        .into(),
+                    };
+                    if change == "generated" {
+                        db.add_generated_link(link).await?;
+                    } else {
+                        db.add_link(link).await?;
+                    }
+                }
+                let (out, trace) = engine
+                    .recall_traced("cache eviction", 5, &Default::default(), &ids)
+                    .await?;
+                assert_eq!(trace.graph_seed.as_ref(), Some(&ids[0]));
+                assert!(out.snapshot.is_some());
+                assert!(
+                    trace
+                        .expansion
+                        .is_none_or(|e| !e.failed && e.candidates.is_empty()),
+                    "edge {edge}: {fault}"
+                );
+                assert!(out
+                    .results
+                    .iter()
+                    .any(|r| r.memory.id == ids[3] && r.channels.fts && !r.channels.graph));
+                assert!(!out.results.iter().any(|r| r.memory.id == ids[2]));
+                assert_eq!(
+                    db.get(eval_namespace(), ids[2].clone())
+                        .await?
+                        .unwrap()
+                        .access_count,
+                    0
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recall_audit_omits_busy_samples_and_recovers_after_release() {

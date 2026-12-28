@@ -3,6 +3,9 @@
 use super::*;
 use crate::error::storage_err;
 
+/// Unicode White_Space for SQLite trim(X,Y), matching Rust's str::trim.
+pub(super) const WHITESPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
 /// Read one `meta` value; `None` when the key was never seeded.
 pub(crate) fn meta_value(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
