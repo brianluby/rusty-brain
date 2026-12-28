@@ -108,6 +108,20 @@ pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()>
     );
 
     match cli.command {
+        Command::Decision { command } => {
+            let request = crate::decision::prepare(command).await?;
+            let mut daemon = client::connect_or_start(
+                &socket_path,
+                &db_path,
+                namespace,
+                std::env::current_exe()?,
+                Some(client::client_identity("cli")),
+                startup_timeout,
+            )
+            .await
+            .context("connecting to daemon")?;
+            crate::decision::execute(&mut daemon, request, cli.json).await
+        }
         Command::Serve {
             jobs_config,
             accept_model_change,
@@ -308,6 +322,9 @@ async fn run_client(
         Command::Serve { .. } => anyhow::bail!("internal: serve must be handled before run_client"),
         Command::Mcp => anyhow::bail!("internal: mcp must be handled before run_client"),
         Command::Doctor => anyhow::bail!("internal: doctor must be handled before run_client"),
+        Command::Decision { .. } => {
+            anyhow::bail!("internal: decision must be prepared before connecting")
+        }
         Command::Init {
             yes,
             dry_run,

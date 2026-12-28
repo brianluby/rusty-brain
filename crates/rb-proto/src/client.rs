@@ -35,6 +35,7 @@ pub struct Client<S = UnixStream> {
     /// i.e. it evaluates typed code anchors instead of silently dropping
     /// (`Remember.anchors`) or ignoring (pre-filter daemons) them.
     supports_anchors: bool,
+    supports_decisions: bool,
     /// Whether the daemon accepts durable curation intent on write requests.
     supports_human_curation: bool,
     supports_legacy_quarantine: bool,
@@ -143,6 +144,11 @@ where
             state: ConnectionState::Idle,
             supports_anchors,
             supports_human_curation,
+            supports_decisions: supports_anchors
+                && ack
+                    .capabilities
+                    .iter()
+                    .any(|c| c == crate::CAP_AGENT_DECISIONS),
             supports_legacy_quarantine: ack
                 .capabilities
                 .iter()
@@ -288,6 +294,11 @@ where
         if !matches!(self.state, ConnectionState::Idle) {
             return Err(Error::Io(
                 "connection has an unfinished request, is streaming, or is broken".into(),
+            ));
+        }
+        if matches!(req, Request::Decision(_)) && !self.supports_decisions {
+            return Err(Error::InvalidArgument(
+                "daemon lacks agent_decisions or anchors; upgrade and restart the daemon".into(),
             ));
         }
         if matches!(
@@ -1472,6 +1483,7 @@ mod wrapper_tests {
                 Err(_) => break, // client closed
             };
             let resp = match req {
+                Request::Decision(_) => panic!("decision sent to incompatible peer"),
                 Request::HashedAnchors { .. } => Response::HashedAnchors { anchors: vec![] },
                 Request::ReportAnchorObservations { observations, .. } => {
                     Response::AnchorObservationsRecorded {
@@ -2288,6 +2300,35 @@ mod wrapper_tests {
         assert!(!page.truncated);
         drop(c);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn decisions_require_both_capabilities_before_any_bytes_are_sent() {
+        for caps in [
+            vec![],
+            vec![crate::CAP_ANCHORS.into()],
+            vec![crate::CAP_AGENT_DECISIONS.into()],
+        ] {
+            let (_dir, path) = socket_path();
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = tokio::spawn(serve_with_capabilities(listener, MemoryId::new(), caps));
+            let mut c = connect(&path).await;
+            let req = Request::Decision(rb_types::Decision::Get {
+                choice_key: "db".into(),
+            });
+            for err in [
+                c.send_request(&req).await.unwrap_err(),
+                c.request(req).await.unwrap_err(),
+            ] {
+                assert!(matches!(err, Error::InvalidArgument(msg) if msg.contains("upgrade")));
+            }
+            assert!(matches!(
+                c.request(Request::Ping).await.unwrap(),
+                Response::Pong { .. }
+            ));
+            drop(c);
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -28,11 +28,9 @@ fn memory_type_enum() -> Value {
     ])
 }
 
-/// The default tools advertised to the model (W3.3 token economy). The rest —
-/// `list`, `graph`, `link`, `delete`, `history`, `poll_changes` — are gated
-/// behind `RB_MCP_FULL_TOOLSET` so the per-turn `tools/list` the model pays for
-/// stays small. (All tools remain ROUTABLE if called; gating only trims the
-/// advertised set.)
+/// The default tools advertised to the model (W3.3 token economy). Other legacy
+/// tools remain directly callable. Decision tools require `RB_MCP_FULL_TOOLSET`
+/// for both discovery and invocation.
 ///
 /// Single source of truth for the default advertised set: the installer's
 /// `permissions.allow` allowlist (rb-install) is drift-tested against this, so
@@ -47,7 +45,7 @@ pub const DEFAULT_TOOLS: [&str; 6] = [
 ];
 
 /// True when `RB_MCP_FULL_TOOLSET` is set (to any value): advertise every tool.
-fn full_toolset_enabled() -> bool {
+pub fn full_toolset_enabled() -> bool {
     std::env::var_os("RB_MCP_FULL_TOOLSET").is_some()
 }
 
@@ -65,7 +63,7 @@ fn advertised_tool_definitions_for(full: bool) -> Vec<ToolDef> {
     if full {
         tool_definitions()
     } else {
-        tool_definitions()
+        legacy_tool_definitions()
             .into_iter()
             .filter(|t| DEFAULT_TOOLS.contains(&t.name))
             .collect()
@@ -74,6 +72,56 @@ fn advertised_tool_definitions_for(full: bool) -> Vec<ToolDef> {
 
 /// All tool definitions. Pure: no IO, deterministic ordering.
 pub fn tool_definitions() -> Vec<ToolDef> {
+    let mut tools = legacy_tool_definitions();
+    tools.extend([
+        ToolDef {
+            name: "decision_write",
+            description: "Create a named decision in a vacant slot or replace its expected current holder. \
+                          Retry with the same request_id and identical evidence. The receipt (id, replay) \
+                          does not establish current ownership; use decision_get.",
+            input_schema: json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "choice_key": { "type": "string", "description": "Stable key such as database/production." },
+                    "content": { "type": "string", "minLength": 1, "description": "The decision." },
+                    "rationale": { "type": "string", "minLength": 1, "description": "Why it was made." },
+                    "file": { "type": "string", "description": "Project-relative PATH[:LINE[-END]] to hash locally (5 MiB max)." },
+                    "request_id": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]+$", "maxLength": rb_types::REQUEST_ID_MAX_LEN },
+                    "supersedes": { "type": "string", "format": "uuid", "description": "Expected current holder; omit only to create." }
+                },
+                "required": ["choice_key", "content", "rationale", "file", "request_id"]
+            }),
+        },
+        ToolDef {
+            name: "decision_get",
+            description: "Look up one exact decision key. An available holder is not an endorsement: \
+                          hashes are recorded evidence only. If contested, inspect history by id for disputes.",
+            input_schema: json!({
+                "type": "object", "additionalProperties": false,
+                "properties": { "choice_key": { "type": "string" } },
+                "required": ["choice_key"]
+            }),
+        },
+        ToolDef {
+            name: "decision_impact",
+            description: "Inspect pending direct dependents of a source UUID without resolving warnings. \
+                          Continue with next_after when truncated.",
+            input_schema: json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "source_id": { "type": "string", "format": "uuid" },
+                    "after": { "type": "string", "format": "uuid", "description": "Exclusive dependent cursor." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": rb_types::DECISION_MAX_LIMIT,
+                               "default": rb_types::DECISION_DEFAULT_LIMIT }
+                },
+                "required": ["source_id"]
+            }),
+        },
+    ]);
+    tools
+}
+
+fn legacy_tool_definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "remember",
@@ -333,7 +381,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn exposes_exactly_the_twelve_tools() {
+    fn full_toolset_includes_legacy_and_decision_tools() {
         let names: BTreeSet<&str> = tool_definitions().iter().map(|t| t.name).collect();
         let expected: BTreeSet<&str> = [
             "remember",
@@ -348,15 +396,39 @@ mod tests {
             "memory_feedback",
             "poll_changes",
             "history",
+            "decision_write",
+            "decision_get",
+            "decision_impact",
         ]
         .into_iter()
         .collect();
-        assert_eq!(
-            names, expected,
-            "tool set must be the 8 spine tools + link + memory_feedback + \
-             poll_changes + history"
-        );
-        assert_eq!(tool_definitions().len(), 12);
+        assert_eq!(names, expected);
+        assert_eq!(tool_definitions().len(), expected.len());
+    }
+
+    #[test]
+    fn decision_schemas_only_offer_explicit_intent() {
+        let full = advertised_tool_definitions_for(true);
+        for (name, required, optional) in [
+            (
+                "decision_write",
+                vec!["choice_key", "content", "rationale", "file", "request_id"],
+                vec!["supersedes"],
+            ),
+            ("decision_get", vec!["choice_key"], vec![]),
+            ("decision_impact", vec!["source_id"], vec!["after", "limit"]),
+        ] {
+            let schema = &full.iter().find(|t| t.name == name).unwrap().input_schema;
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["required"], json!(required));
+            let fields: BTreeSet<_> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(fields, required.into_iter().chain(optional).collect());
+        }
     }
 
     #[test]

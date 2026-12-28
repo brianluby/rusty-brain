@@ -118,8 +118,8 @@ Implemented and test-covered (correctness is the primary coverage; see [Testing]
   active `contradicts` link (best-effort, never fails recall).
 - **A single-writer daemon** over SQLite WAL with a concurrent read pool, change
   notifications via an in-process broadcast, and auto-start from any client command.
-- **An MCP server** exposing **12 MCP tools** over stdio (six advertised by
-  default; all 12 remain directly routable).
+- **An MCP server** with 15 tools over stdio: six advertised by default,
+  six additional direct-call routes, and three opt-in decision tools.
 - **A CLI** for direct use and scripting.
 - **Activation and operations commands**: bounded project `init`/`import`,
   read-only `status`/`stats` plus `doctor`, and portable
@@ -359,6 +359,53 @@ in the project and in global with different content. It does not read other
 projects. `--namespace global` names a **project** called `global`, not the
 global namespace; the comparison opens the global connection itself.
 
+**Evidence-backed decisions.** Use `decision get` for the exact current
+holder in this namespace, not a similarity search. A holder can be an ordinary
+keyed note. `absent` means the slot is vacant. `restricted` means occupied but
+not usable as guidance. For an `available` holder check `contested`,
+`dependency_review`, confidence, origin, and recorded evidence before relying
+on it. `history ID` shows the requested version's full rationale, stored
+anchor hashes and bounded lineage. Neither lookup verifies the files today.
+
+Example in a project with at least four lines in `db.rs` (uses `jq` to read
+the first receipt):
+
+```bash
+A=$(rusty-brain decision write Database/Production 'Use PostgreSQL' \
+  --rationale 'Needs transactions' --file db.rs:2-4 --request-id db-a --json | jq -er .id)
+rusty-brain decision get database/production --json
+rusty-brain decision write database/production 'Use SQLite' \
+  --rationale 'Single process' --file db.rs --request-id db-b --supersedes "$A" --json
+# A different request naming the old holder now fails with stale_plan:
+rusty-brain decision write database/production 'Use SQLite' \
+  --rationale 'Single process' --file db.rs --request-id db-stale --supersedes "$A" --json
+rusty-brain decision impact "$A" --limit 1 --json
+rusty-brain choices --choice-key database/production --json
+rusty-brain history "$A" --json
+```
+
+Use one regular file up to 5 MiB under the worktree root (current directory
+outside Git), without symlinks. Lines are inclusive and require UTF-8. A
+missing file or range fails the write. Unlike a generic supersede, replacement
+requires the expected UUID **and** matching key at commit, and cannot override
+curated, quarantined or low-confidence holders. On conflict, read the current
+holder again; don't clear its key to force a replacement.
+
+After a lost reply, retry with the same request ID, arguments and file bytes.
+The namespace's 30-day ledger is shared with `remember`. A replay identifies
+the original write, not the current owner. Changed evidence requires a new
+request after inspection. `decision impact` lists pending direct dependents of
+the **source UUID**, even after retirement. It includes snoozed warnings and
+never resolves them. Follow `next_after` with `--after` (default 50, maximum
+500 dependents per page); restart pagination if the relationships change.
+
+Restart the daemon and MCP host after upgrading. Decisions require both
+`agent_decisions` and `anchors` on protocol v5. Older v5 peers still handle
+ordinary operations; new decision calls refuse an old daemon. Rust consumers
+matching `Request` or `Response` exhaustively need to cover `Decision` and
+`DecisionCurrent`/`DecisionImpact`. No migration is needed. Downgrading the
+client does not undo a committed decision.
+
 **Content-hashed anchors.** A `--file` anchor (and every file anchor the
 session-end hook attaches to a summary) carries the SHA-256 of the file as it
 was at capture, plus a hash of the anchored lines for `PATH:START-END`. Paths
@@ -583,15 +630,25 @@ MCP-capable agent at it as a stdio server, for example:
 }
 ```
 
-It implements twelve tools. By default `tools/list` advertises the six-tool
+It implements fifteen tools. By default `tools/list` advertises the six-tool
 token-economy subset the model pays for every turn: `remember`, `recall`,
 `get`, `context`, `update`, and `memory_feedback` (report whether a recalled
-memory was `helpful`/`wrong`/`stale`, nudging its trust prior). The remaining
-six — `list`, `graph`, `link` (e.g. mark one memory as contradicting another),
+memory was `helpful`/`wrong`/`stale`, nudging its trust prior). Six more
+— `list`, `graph`, `link` (e.g. mark one memory as contradicting another),
 `delete`, `history` (bounded decision timeline plus the target's full stored
 source/evidence detail, identical to CLI JSON), and `poll_changes` (drains buffered change
-notifications) — are advertised only when `RB_MCP_FULL_TOOLSET` is set, though
-every tool stays routable when called directly.
+notifications) — are advertised only when `RB_MCP_FULL_TOOLSET` is set, but
+these six also work when called directly.
+
+For `decision_write`, `decision_get` and `decision_impact`, set
+`RB_MCP_FULL_TOOLSET=1` in the server environment and restart it in the
+project. This enables **both** listing and invocation; remove the variable
+and restart to disable them. The installer does not auto-approve these tools.
+Writes require `choice_key`, `content`, `rationale`, `file` and `request_id`;
+include `supersedes` only for replacement. Get takes `choice_key`; impact
+takes `source_id` and optionally `after` and `limit`. Successful results use
+the same JSON as the CLI in both text and structured content. The host may
+still require approval before use.
 
 ### Loopback HTTP API (optional, off by default)
 
@@ -790,7 +847,7 @@ shipped runtime components.
 | `rb-engine` | Per-request orchestration: enrich → embed → store → link → recall. |
 | `rb-enrich` | Opt-in LLM enrichment and semantic linking (heuristic offline by default). |
 | `rb-daemon` | Single-writer service: writer thread, read pool, socket listener, change broadcast, namespace isolation. |
-| `rb-mcp` | MCP stdio adapter (the 12 tools; six advertised by default). |
+| `rb-mcp` | MCP stdio adapter (15 tools; six advertised by default). |
 | `rb-redact` | Shared secret-redaction pass (rules + entropy sweep) for capture and `scrub`. |
 | `rb-tokens` | Shared token counting used by prompt and MCP tool-budget guards. |
 | `rusty-brain` | The `rusty-brain` binary: `serve`, `mcp`, and client subcommands. |
@@ -809,10 +866,9 @@ policy enforced by CI. An installed tool is not a clean verdict: investigate
 any findings instead of adding blanket exceptions.
 
 When changing the MCP registry, review overview tool counts manually: the runtime
-tests `exposes_exactly_the_twelve_tools` and
-`advertised_default_set_is_the_token_economy_subset` guard the exact routable and
-default-advertised sets, not documentation wording. The current surface is 12
-routable tools, six advertised by default. Workspace/PRD prose is reviewed against
+tests `full_toolset_includes_legacy_and_decision_tools` and
+`advertised_default_set_is_the_token_economy_subset` guard the full and
+default-advertised sets, not documentation wording. Workspace/PRD prose is reviewed against
 the manifest and delivery evidence rather than pinned by source-text assertions.
 
 Optional local compiler caching: `brew install sccache`, then merge the following

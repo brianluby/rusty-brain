@@ -157,7 +157,7 @@ pub enum ReadChannel {
     /// The hooks put it into the agent's context at session start or prompt
     /// submission.
     Injected,
-    /// The agent looked it up with a rusty-brain recall, get or context tool.
+    /// A supported Rusty Brain lookup returned this memory to the agent.
     Recalled,
 }
 

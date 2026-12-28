@@ -55,7 +55,7 @@ agent / CLI / hooks (same user) ──UDS──▶ daemon ──▶ SQLite file
    and never bypasses namespace, trust or recall eligibility checks.
    - **Admin ops** (`RunJob`, `Reembed`, `NamespaceRename`, `Scrub` — the
      cross-namespace maintenance surface) require the peer uid to equal the
-     daemon's effective uid; everything else stays namespace-scoped. The check
+     daemon's effective uid. Namespace-scoped decisions also require this check. It
      fails closed: unreadable peer credentials are non-admin. Root gets no
      special grant (root does not need one; it can read the DB file directly).
    - In the normal single-user deployment the socket's `0600` mode already
@@ -89,6 +89,31 @@ History/source inspection returns only namespace-visible stored reference data i
 one read snapshot. It never fetches cited paths/URLs/transcripts or upgrades their
 trust, verifies their content, or infers freshness from a recorded pointer.
 
+
+## Named decisions
+
+Decision reads and writes require the daemon user's kernel-verified UID on
+UDS and a declared CLI or MCP surface. The HTTP `/ops` endpoint, unknown
+peers and capture hooks cannot use them. `RB_MCP_FULL_TOOLSET` gates both
+advertisement and direct invocation of the three decision tools before the
+client opens a file. This is opt-in, not authentication: the declared surface
+is not a verified executable, and a same-user process can also use the CLI.
+No new tool is auto-approved. Ordinary operations retain their existing policy.
+
+A decision is an agent-attested claim, not human confirmation. The MCP host
+keeps its startup directory handle so a replacement checkout at the old path
+cannot supply evidence for the session. The client opens a single regular
+project file without following symlinks, caps reads
+at 5 MiB plus a size probe, and sends the relative locator and hashes, not
+file contents. The daemon checks the shape, not the client's honesty, and
+never resolves that locator. Hashes may reveal matches to known content;
+recorded hashes and drift observations don't establish present validity.
+Authored claims and rationales are stored text: keep secrets out of both.
+
+A replacement checks current ownership, not a lease or an unchanged-content
+guarantee. Replays identify an earlier write, even after retirement or purge.
+Use exact lookup for current status and explicit history for audit. Impact
+is read-only and returns IDs and event metadata, never deleted source text.
 
 ## The write path (Vikunja #69: write gate + channel trust tags)
 
@@ -242,7 +267,8 @@ connection carries nothing. Two consequences, both handled fail-closed:
 1. **HTTP is NEVER admin.** Every HTTP request dispatches as an
    untrusted peer (`PeerIdentity::untrusted()`, uid absent), which the W2.6
    gate treats exactly like a UDS peer whose credentials could not be read:
-   `RunJob`/`Reembed`/`NamespaceRename`/`Scrub`/hard-execute `Forget` return
+   `RunJob`/`Reembed`/`NamespaceRename`/`Scrub`/`RetryCleanup`, hard-execute
+   `Forget` and `Decision` return
    `permission_denied`. The HTTP surface is strictly MORE gated than UDS,
    never differently gated (pinned by
    `admin_ops_over_http_are_denied` in `crates/rb-daemon/tests/http_e2e.rs`).

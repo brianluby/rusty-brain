@@ -141,6 +141,11 @@ enum SupersedeMode {
     PlannedDuplicate(f32),
 }
 
+enum Receipt {
+    Remember(Option<rb_types::RequestKey>),
+    Decision(rb_types::RequestKey),
+}
+
 enum WriteCommand {
     Insert {
         note: Box<MemoryNote>,
@@ -158,12 +163,12 @@ enum WriteCommand {
         recorded_now: bool,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// Settle hook suppression and optional request-id replay in the insert transaction.
+    /// Settle hook suppression, guarded decisions and request-id replay under the same lock.
     InsertWithReceipt {
         note: Box<MemoryNote>,
         embedding: Option<Vec<f32>>,
         supersedes: Option<(MemoryId, bool)>,
-        key: Option<rb_types::RequestKey>,
+        receipt: Receipt,
         reply: oneshot::Sender<Result<rb_types::KeyedWrite>>,
     },
     /// Store client-reported anchor observations (openspec `anchor-drift`).
@@ -191,6 +196,7 @@ enum WriteCommand {
     ArchiveUnattended {
         namespace: Namespace,
         id: MemoryId,
+        hook: bool,
         reply: oneshot::Sender<Result<bool>>,
     },
     AddLink {
@@ -768,6 +774,30 @@ impl StoreHandle {
         Ok(stats)
     }
 
+    /// Inspect the exact slot without recording an access or enqueueing a write.
+    pub async fn decision_get(
+        &self,
+        namespace: Namespace,
+        key: String,
+    ) -> Result<rb_types::DecisionCurrent> {
+        self.with_read(move |store| store.decision_get(&namespace, &key))
+            .await
+    }
+
+    /// Inspect one page of pending direct dependents in a single read snapshot.
+    pub async fn decision_impact(
+        &self,
+        namespace: Namespace,
+        source_id: MemoryId,
+        after: Option<MemoryId>,
+        limit: usize,
+    ) -> Result<rb_types::DecisionImpact> {
+        self.with_read(move |store| {
+            store.decision_impact(&namespace, &source_id, after.as_ref(), limit)
+        })
+        .await
+    }
+
     /// Decision-history timeline for one memory (PRD 2026-07-02). Goes
     /// through the bounded read pool — the history path issues zero writer
     /// ops (W1.8) by construction. `depth` bounds the chain walk per
@@ -1006,6 +1036,24 @@ impl StoreHandle {
         self.send_write(cmd, rx).await
     }
 
+    async fn insert_with_receipt(
+        &self,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<(MemoryId, bool)>,
+        receipt: Receipt,
+    ) -> Result<rb_types::KeyedWrite> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::InsertWithReceipt {
+            note: Box::new(note),
+            embedding,
+            supersedes,
+            receipt,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     async fn send_write<T>(
         &self,
         cmd: WriteCommand,
@@ -1221,10 +1269,20 @@ impl StoreHandle {
     /// Archive an uncurated row from an unattended review policy.
     /// The store rechecks namespace and curation in the archive transaction.
     pub async fn archive_unattended(&self, namespace: Namespace, id: MemoryId) -> Result<bool> {
+        self.guarded_archive(namespace, id, false).await
+    }
+
+    pub(crate) async fn guarded_archive(
+        &self,
+        namespace: Namespace,
+        id: MemoryId,
+        hook: bool,
+    ) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
         let cmd = WriteCommand::ArchiveUnattended {
             namespace,
             id,
+            hook,
             reply,
         };
         self.send_write(cmd, rx).await
@@ -2010,7 +2068,7 @@ fn writer_loop(
                 note,
                 embedding,
                 supersedes,
-                key,
+                receipt,
                 reply,
             } => {
                 let namespace = note.namespace.clone();
@@ -2023,15 +2081,24 @@ fn writer_loop(
                     embedding_model.as_deref(),
                     |s| {
                         let supersedes = supersedes.as_ref().map(|(old, allow)| (old, *allow));
-                        written = Some(match key {
-                            Some(key) => s.insert_memory_keyed(
+                        written = Some(match receipt {
+                            Receipt::Decision(key) => s.insert_decision(
+                                &note,
+                                embedding.as_deref(),
+                                supersedes.map(|(id, _)| id),
+                                &key,
+                                chrono::Utc::now().timestamp(),
+                            )?,
+                            Receipt::Remember(Some(key)) => s.insert_memory_keyed(
                                 &note,
                                 embedding.as_deref(),
                                 supersedes,
                                 &key,
                                 chrono::Utc::now().timestamp(),
                             )?,
-                            None => s.insert_hook(&note, embedding.as_deref(), supersedes)?,
+                            Receipt::Remember(None) => {
+                                s.insert_hook(&note, embedding.as_deref(), supersedes)?
+                            }
                         });
                         Ok(())
                     },
@@ -2205,6 +2272,7 @@ fn writer_loop(
             WriteCommand::ArchiveUnattended {
                 namespace,
                 id,
+                hook,
                 reply,
             } => {
                 let mut archived = None;
@@ -2214,7 +2282,11 @@ fn writer_loop(
                     embedding_dim,
                     embedding_model.as_deref(),
                     |s| {
-                        archived = Some(s.archive_unattended(&namespace, &id)?);
+                        archived = Some(if hook {
+                            s.archive_hook_fact(&namespace, &id)?
+                        } else {
+                            s.archive_unattended(&namespace, &id)?
+                        });
                         Ok(())
                     },
                 );
@@ -2978,15 +3050,24 @@ impl MemoryBackend for StoreHandle {
         supersedes: Option<(MemoryId, bool)>,
         key: Option<rb_types::RequestKey>,
     ) -> Result<rb_types::KeyedWrite> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::InsertWithReceipt {
-            note: Box::new(note),
+        self.insert_with_receipt(note, embedding, supersedes, Receipt::Remember(key))
+            .await
+    }
+
+    async fn write_decision(
+        &self,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<MemoryId>,
+        key: rb_types::RequestKey,
+    ) -> Result<rb_types::KeyedWrite> {
+        self.insert_with_receipt(
+            note,
             embedding,
-            supersedes,
-            key,
-            reply,
-        };
-        self.send_write(cmd, rx).await
+            supersedes.map(|id| (id, false)),
+            Receipt::Decision(key),
+        )
+        .await
     }
 
     async fn get(&self, ns: Namespace, id: MemoryId) -> Result<Option<MemoryNote>> {
@@ -3842,7 +3923,7 @@ mod tests {
                 note: Box::new(incoming.clone()),
                 embedding: Some(vec![1.; DIM]),
                 supersedes: None,
-                key: Some(key.clone()),
+                receipt: Receipt::Remember(Some(key.clone())),
                 reply,
             })
             .await
@@ -3977,6 +4058,92 @@ mod tests {
         assert_eq!(archived_events.len(), 1);
         assert_eq!(archived_events[0].id, b_id);
         assert_eq!(archived_events[0].seq, expected_seq);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_races_publish_only_committed_positions_and_reads_issue_no_writes() {
+        use rb_types::{KeyedWrite, RequestKey};
+        let dir = tempfile::tempdir().unwrap();
+        let writer = StoreHandle::start(dir.path().join("race.db"), DIM, 2).unwrap();
+        let peer = writer.clone();
+        let ns = Namespace::Project("production".into());
+        let decision = |text| {
+            let mut n = note(&ns, text);
+            n.memory_type = MemoryType::ArchitectureDecision;
+            n.choice_key = Some("runtime".into());
+            n
+        };
+        let a = decision("initial");
+        let id = a.id.clone();
+        let key = |s: &str| RequestKey::new(s.into(), s.as_bytes()).unwrap();
+        writer
+            .write_decision(a, None, None, key("initial"))
+            .await
+            .unwrap();
+        let mut events = writer.subscribe();
+        let b = decision("winner");
+        let (first, second) = tokio::join!(
+            writer.write_decision(b, None, Some(id.clone()), key("change")),
+            peer.write_decision(decision("winner"), None, Some(id.clone()), key("change")),
+        );
+        let winner = writer
+            .get(ns.clone(), id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_by
+            .unwrap();
+        assert!(matches!((first.unwrap(), second.unwrap()),
+            (KeyedWrite::Stored, KeyedWrite::Replay(replay)) |
+            (KeyedWrite::Replay(replay), KeyedWrite::Stored) if replay == winner));
+        assert!(matches!(
+            peer.write_decision(decision("loser"), None, Some(id.clone()), key("stale"))
+                .await,
+            Err(Error::StalePlan(_))
+        ));
+        assert!(
+            matches!(writer.write_decision(decision("conflict"), None, None, key("conflict")).await,
+            Err(Error::ChoiceKeyConflict { holder, .. }) if holder == winner)
+        );
+        let ops = writer.writer_ops_count();
+        let current = writer
+            .decision_get(ns.clone(), "runtime".into())
+            .await
+            .unwrap();
+        assert_eq!(current.holder.unwrap().id, winner);
+        assert!(peer
+            .decision_impact(ns.clone(), id.clone(), None, 5)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+        assert_eq!(writer.writer_ops_count(), ops);
+        assert_eq!(
+            writer
+                .get(ns.clone(), id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded_by,
+            Some(winner.clone())
+        );
+        for (expected, kind) in [(winner, ChangeKind::Created), (id, ChangeKind::Archived)] {
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.id, expected);
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.namespace, ns);
+            let position = writer
+                .with_read(move |store| store.latest_oplog_seq_for(&expected))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.seq, Some(position));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        writer.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

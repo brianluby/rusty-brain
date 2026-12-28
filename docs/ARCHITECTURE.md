@@ -145,9 +145,10 @@ types and migrations from source and checks the compatibility snapshot in CI.
 
 - **CLI:** local client and operator commands, including `init`/`import`,
   `doctor`/`stats`, and portable `export`/`backup`/JSON `restore`.
-- **MCP:** 12 routable tools over stdio; the default `tools/list` advertises a
-  six-tool token-economy subset, with the other six gated by
-  `RB_MCP_FULL_TOOLSET`.
+- **MCP:** 12 existing tools remain routable over stdio; the default
+  `tools/list` advertises six of them. `RB_MCP_FULL_TOOLSET` advertises all
+  15 tools and is required for both discovery and invocation of `decision_write`,
+  `decision_get` and `decision_impact`. This opt-in is not authorization.
 - **HTTP:** an optional, default-off loopback listener that mirrors the common
   wire operations for local non-MCP clients. It is not multi-host and is not an
   authentication boundary; admin and streaming operations remain unavailable
@@ -161,6 +162,11 @@ custom backend or a direct crate consumer:
 - Replace `MemoryBackend::write_keyed` with `write_with_receipt`. `Some(key)`
   requires atomic ledger handling; `None` is an unkeyed capture. A collapsed
   write returns `KeyedWrite::Collapsed` with the actual survivor, not a replay.
+- Handle `Request::Decision`, `Response::DecisionCurrent` and
+  `Response::DecisionImpact` in exhaustive Rust matches. On the v5 wire,
+  clients require `agent_decisions` and anchor support. They do not downgrade
+  a decision to an ordinary remember or an unhashed write. Custom backends
+  without an atomic `MemoryBackend::write_decision` implementation refuse it.
 - Use `rb_types::WalCheckpointOutcome` instead of `rb_proto::ScrubCheckpoint`
   or `rb_store::WalCheckpointOutcome`. The serialized `busy`, `log_frames`
   and `checkpointed_frames` fields are unchanged.
@@ -178,6 +184,26 @@ Reads are served from a pool of separate connections over SQLite WAL, so they ne
 block the writer or each other. After each committed write, the daemon publishes a
 small change event on an in-process broadcast channel, which is how the CLI's
 `subscribe` command and the MCP `poll_changes` tool learn about cross-agent activity.
+
+Decision writes use this same writer, not a separate decision database. A
+verified local CLI or MCP client supplies a normalized key, claim, rationale,
+hashed file evidence and request ID. The daemon applies ordinary write policy,
+provenance and embedding to an architecture decision without granting human
+curation. A known receipt avoids composition. Under the immediate transaction,
+the writer checks the namespace's 30-day receipt again **before** inspecting
+ownership. A matching retry returns the original UUID even after retirement or
+purge, without extending expiry. Changed arguments or a different operation
+under that ID are refused.
+
+Creation requires a vacant key. Replacement requires the expected UUID to
+still hold that key in the same namespace and rejects curated, quarantined or
+confidence-exhausted holders. A dispute alone does not release the key.
+Unlike a best-effort session fold, a stale replacement never stores a separate
+note. Insertion, archival, the successor pointer, key transfer and receipt
+commit together; only a successful first write publishes changes at their
+committed log positions. Exact lookup and direct impact inspection each use
+a read-pool snapshot, not ranked recall or an access bump. A receipt is not
+proof of current ownership.
 
 ```mermaid
 flowchart LR

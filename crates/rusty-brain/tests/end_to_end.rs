@@ -2449,6 +2449,176 @@ fn dependency_review_runs_through_the_documented_commands() {
 }
 
 #[test]
+fn decision_cli_retries_guards_replacement_and_pages_direct_impact() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/rb.sock");
+    let db = dir.path().join("rb.db");
+    let exe = cargo_bin("rusty-brain");
+    let command = || {
+        let mut cmd = Command::new(&exe);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_DB", &db)
+            .env("RUSTY_BRAIN_NAMESPACE", "decisions")
+            .current_dir(dir.path());
+        cmd
+    };
+    let _reap = Reap(
+        command()
+            .arg("serve")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+    let run = |args: &[&str]| command().args(args).output().unwrap();
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let key = "database/production";
+    let create = [
+        "decision",
+        "write",
+        "Database/Production",
+        "Use PostgreSQL",
+        "--rationale",
+        "Needs\x1b[31m transactions",
+        "--file",
+        "db.rs:2-4",
+        "--request-id",
+        "db-a",
+        "--json",
+    ];
+    assert!(!run(&create).status.success());
+    assert_eq!(
+        json(&["decision", "get", key, "--json"])["status"],
+        "absent"
+    );
+    let evidence = b"one\ntwo\nthree\nfour\n";
+    std::fs::write(dir.path().join("db.rs"), evidence).unwrap();
+    let first = json(&create);
+    let a = first["id"].as_str().unwrap();
+    assert_eq!(first["replay"], false);
+    let replay = serde_json::json!({"id":a,"replay":true});
+    assert_eq!(json(&create), replay);
+    let mut changed = create;
+    changed[5] = "Different rationale";
+    let rejected = run(&changed);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("request_id_reused"));
+    let mut dependents = Vec::new();
+    for claim in ["Deploy the billing service", "Migrate the reporting tables"] {
+        let note = json(&["remember", claim, "--json"]);
+        let id = note["id"].as_str().unwrap();
+        assert!(run(&["link", id, a, "--type", "derived_from"])
+            .status
+            .success());
+        dependents.push(id.to_owned());
+    }
+    let rival = json(&["remember", "Use a document database", "--json"]);
+    assert!(run(&[
+        "link",
+        rival["id"].as_str().unwrap(),
+        a,
+        "--type",
+        "contradicts"
+    ])
+    .status
+    .success());
+    let current = json(&["decision", "get", key, "--json"]);
+    assert_eq!(current["holder"]["id"], a);
+    assert_eq!(current["holder"]["context"], create[5]);
+    assert_eq!(current["holder"]["contested"], true);
+    let human = String::from_utf8(run(&["decision", "get", key]).stdout).unwrap();
+    assert!(
+        human.contains("contested") && human.contains("history") && human.contains("unverified")
+    );
+    assert!(!human.contains('\x1b'));
+    let mut replace = [
+        "decision",
+        "write",
+        key,
+        "Use SQLite",
+        "--rationale",
+        "Single process",
+        "--file",
+        "db.rs",
+        "--request-id",
+        "db-b",
+        "--supersedes",
+        a,
+        "--json",
+    ];
+    let second = json(&replace);
+    assert_eq!(json(&replace)["replay"], true);
+    replace[9] = "db-stale";
+    let stale = run(&replace);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale_plan"));
+    assert_eq!(json(&create), replay);
+    assert_eq!(
+        json(&["decision", "get", key, "--json"])["holder"]["id"],
+        second["id"]
+    );
+    assert_eq!(
+        json(&["choices", "--choice-key", key, "--json"])[0]["id"],
+        second["id"]
+    );
+    let history = json(&["history", a, "--json"]);
+    assert_eq!(
+        history["chain"][0]["evidence"]["anchors"][0]["file_hash"],
+        rb_types::content_hash(evidence)
+    );
+    assert_eq!(history["chain"][1]["id"], second["id"]);
+    let detail = String::from_utf8(run(&["history", a]).stdout).unwrap();
+    assert!(detail.contains(&rb_types::content_hash(evidence)));
+    assert!(detail.contains(&rb_types::content_hash(b"two\nthree\nfour")));
+    assert!(!detail.contains('\x1b'));
+    let b = second["id"].as_str().unwrap();
+    json(&["update", b, "--confidence", "0", "--json"]);
+    let restricted = json(&["decision", "get", key, "--json"]);
+    assert_eq!(restricted["status"], "restricted");
+    assert!(restricted["holder"].is_null());
+    let text = String::from_utf8(run(&["decision", "get", key]).stdout).unwrap();
+    assert!(text.contains("restricted"));
+    for output in [text, restricted.to_string()] {
+        assert!(!output.contains("Use SQLite") && !output.contains("Single process"));
+    }
+    let mut again = create;
+    again[9] = "db-occupied";
+    let conflict = run(&again);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("choice_key_conflict"));
+    dependents.sort();
+    let page = json(&["decision", "impact", a, "--limit", "1", "--json"]);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["items"][0]["id"], dependents[0]);
+    let last = json(&[
+        "decision",
+        "impact",
+        a,
+        "--after",
+        page["next_after"].as_str().unwrap(),
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(last["items"][0]["id"], dependents[1]);
+    assert_eq!(last["truncated"], false);
+    assert!(!run(&["decision", "impact", a, "--limit", "0"])
+        .status
+        .success());
+}
+#[test]
 fn choice_keys_filter_update_and_show_supersedes_oldest_first() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime/rb.sock");

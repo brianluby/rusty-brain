@@ -241,6 +241,189 @@ fn mcp_remember_then_recall_round_trips() {
 pub mod recall_fixture;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_decisions_require_opt_in_and_return_exact_receipts_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, daemon) = recall_fixture::bind(&dir).await;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(daemon.run(async {
+        let _ = stopped.await;
+    }));
+    let repo = dir.path().join("project");
+    let src = repo.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    assert!(Command::new("git")
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    let file = src.join("db.rs");
+    let write = json!({"choice_key":"Database/Production", "content":"Use PostgreSQL",
+                       "rationale":"Atomic writes", "file":"src/db.rs:2", "request_id":"db.1"});
+    let get = json!({"choice_key":"database/production"});
+    for full in [false, true] {
+        let mut cmd = Command::new(cargo_bin("rusty-brain"));
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("RUSTY_BRAIN_NAMESPACE", "decisions")
+            .env("RUSTY_BRAIN_SOCKET", &socket)
+            .env("RUSTY_BRAIN_DB", dir.path().join("memory.db"))
+            .current_dir(&src);
+        if full {
+            cmd.env("RB_MCP_FULL_TOOLSET", "1");
+        }
+        let mut mcp = Reap(
+            cmd.arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = mcp.0.stdin.take().unwrap();
+        let rx = spawn_line_reader(mcp.0.stdout.take().unwrap());
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}),
+        );
+        assert!(read_until_id(&rx, 1, RESPONSE_TIMEOUT)["result"].is_object());
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        );
+        send(
+            &mut stdin,
+            &json!({"jsonrpc":"2.0","method":"tools/list","id":2}),
+        );
+        let list = read_until_id(&rx, 2, RESPONSE_TIMEOUT);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), if full { 15 } else { 6 });
+        let mut id = 2;
+        let mut call = |name: &str, arguments: &Value| {
+            id += 1;
+            send(
+                &mut stdin,
+                &json!({"jsonrpc":"2.0","method":"tools/call","id":id,"params":{ "name":name, "arguments":arguments }}),
+            );
+            read_until_id(&rx, id, RESPONSE_TIMEOUT)
+        };
+        let impact = json!({"source_id":rb_types::MemoryId::new()});
+        for (name, args) in [
+            ("decision_write", &write),
+            ("decision_get", &get),
+            ("decision_impact", &impact),
+        ] {
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), full);
+            if !full {
+                assert_eq!(call(name, args)["error"]["code"], -32601);
+            }
+        }
+        if !full {
+            let note = call("remember", &json!({"content":"ordinary note"}));
+            let receipt = &note["result"]["structuredContent"];
+            assert!(receipt["id"].is_string() && receipt.get("replay").is_none());
+            let history = call("history", receipt);
+            assert_eq!(history["result"]["isError"], false, "{history}");
+            continue;
+        }
+        let missing = call("decision_write", &write);
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+        assert!(!missing.to_string().contains("Use PostgreSQL"));
+        std::fs::write(&file, "private evidence\nabc").unwrap();
+        let mut oversized = write.clone();
+        oversized["content"] = json!("x".repeat(rb_proto::MAX_FRAME_BYTES));
+        let rejection = call("decision_write", &oversized);
+        assert_eq!(rejection["error"]["code"], -32602);
+        assert!(rejection["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("frame"));
+        let mut result = |name: &str, args: &Value, error: bool| {
+            let frame = call(name, args);
+            assert_eq!(frame["result"]["isError"], error, "{frame}");
+            let body: Value =
+                serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(body, frame["result"]["structuredContent"]);
+            assert!(!body.to_string().contains("private evidence"));
+            body
+        };
+        assert_eq!(result("decision_get", &get, false)["status"], "absent");
+        let first = result("decision_write", &write, false);
+        let a = &first["id"];
+        assert!(a.is_string());
+        assert_eq!(first, json!({"id":a,"replay":false}));
+        // A new directory under the old project path must not redirect a retry.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&repo, &moved).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&file, "other project\nother evidence").unwrap();
+        assert_eq!(
+            result("decision_write", &write, false),
+            json!({"id":a,"replay":true})
+        );
+        let current = result("decision_get", &get, false);
+        assert_eq!(current["status"], "available");
+        let holder = &current["holder"];
+        assert_eq!(holder["id"], *a);
+        assert_eq!(holder["choice_key"], "database/production");
+        assert_eq!(holder["context"], "Atomic writes");
+        assert_eq!(holder["content"], "Use PostgreSQL");
+        assert_eq!(holder["origin_channel"], "Mcp");
+        assert_eq!(holder["memory_type"], "ArchitectureDecision");
+        assert_eq!(
+            holder["anchors"][0]["range_hash"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            result("decision_impact", &json!({"source_id":a}), false),
+            json!({"source_id":a,"items":[],"truncated":false,"next_after":null})
+        );
+        std::fs::write(moved.join("src/db.rs"), "changed\nabc").unwrap();
+        assert_eq!(
+            result("decision_write", &write, true)["error"]["kind"],
+            "request_id_reused"
+        );
+        let mut replacement = write.clone();
+        replacement["request_id"] = json!("db.2");
+        let conflict = result("decision_write", &replacement, true);
+        assert_eq!(conflict["error"]["kind"], "choice_key_conflict");
+        assert!(conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(a.as_str().unwrap()));
+        replacement["supersedes"] = a.clone();
+        replacement["content"] = json!("Use SQLite");
+        let b = result("decision_write", &replacement, false);
+        assert_ne!(b["id"], *a);
+        replacement["request_id"] = json!("db.3");
+        assert_eq!(
+            result("decision_write", &replacement, true)["error"]["kind"],
+            "stale_plan"
+        );
+        assert_eq!(result("decision_get", &get, false)["holder"]["id"], b["id"]);
+        result("update", &json!({"id":b["id"],"confidence":0}), false);
+        let restricted = result("decision_get", &get, false);
+        assert_eq!(restricted["status"], "restricted");
+        assert!(restricted["holder"].is_null() && restricted["reason"].is_string());
+        assert!(!restricted.to_string().contains("SQLite"));
+        assert!(!restricted.to_string().contains("Atomic writes"));
+        let mut occupied = write.clone();
+        occupied["request_id"] = json!("db.4");
+        assert_eq!(
+            result("decision_write", &occupied, true)["error"]["kind"],
+            "choice_key_conflict"
+        );
+    }
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recall_delivery_agrees_across_cli_and_mcp() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, daemon) = recall_fixture::bind(&dir).await;

@@ -57,18 +57,24 @@ pub(crate) fn append_oplog(
     memory_id: &MemoryId,
     details: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
+    let inserted = conn
+        .execute(
+            "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
          SELECT ?1, ?2, ?3, namespace, ?4, ?5 FROM memories WHERE memory_id = ?3",
-        rusqlite::params![
-            site_id,
-            op,
-            memory_id.to_string(),
-            chrono::Utc::now().timestamp(),
-            details
-        ],
-    )
-    .map_err(|e| Error::Storage(e.to_string()))?;
+            rusqlite::params![
+                site_id,
+                op,
+                memory_id.to_string(),
+                chrono::Utc::now().timestamp(),
+                details
+            ],
+        )
+        .map_err(storage_err)?;
+    if inserted != 1 {
+        return Err(Error::Storage(
+            "mutation did not record its operation".into(),
+        ));
+    }
     Ok(())
 }
 /// Archive one memory (soft delete) with an oplog `details` payload: sets

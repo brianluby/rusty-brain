@@ -657,6 +657,29 @@ impl SqliteStore {
         })
     }
 
+    /// Resolve only the live slot in this namespace. The caller holds the snapshot
+    /// (or writer transaction) and hydrates any additional evidence it needs.
+    pub(super) fn choice_holder(
+        &self,
+        ns: &Namespace,
+        normalized_key: &str,
+    ) -> Result<Option<MemoryNote>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT * FROM memories WHERE namespace = ?1 AND choice_key = ?2
+             AND archived_at IS NULL AND superseded_by IS NULL",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(rusqlite::params![ns.as_db_string(), normalized_key])
+            .map_err(storage_err)?;
+        rows.next()
+            .map_err(storage_err)?
+            .map(row_to_bare_note)
+            .transpose()
+    }
+
     /// Transaction body of [`Self::insert_superseding_memory`]; the caller
     /// owns the transaction and has already validated `note`.
     pub(crate) fn insert_superseding_tx_body(
@@ -667,7 +690,6 @@ impl SqliteStore {
         allow_curated_supersede: bool,
         recorded_now: bool,
     ) -> Result<(u64, Option<u64>)> {
-        let now = chrono::Utc::now();
         let old_note = self.get_memory(old)?;
         if let Some(old_note) = &old_note {
             if old_note.namespace != note.namespace {
@@ -679,8 +701,27 @@ impl SqliteStore {
                 )));
             }
         }
-        let current = old_note.filter(|n| n.archived_at.is_none() && n.superseded_by.is_none());
-        let transfer = current.as_ref().and_then(|n| n.choice_key.as_deref());
+        let current = old_note.as_ref().filter(|n| is_current(n));
+        if note.origin_source.as_deref() == Some("hook")
+            && current.is_some_and(|n| n.choice_key.is_some())
+        {
+            return Err(Error::StalePlan(
+                "automatic capture cannot replace a choice holder".into(),
+            ));
+        }
+        self.insert_replacement_tx_body(note, embedding, current, recorded_now)
+    }
+
+    /// The caller has resolved the predecessor (if any) under this write lock.
+    pub(super) fn insert_replacement_tx_body(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        current: Option<&MemoryNote>,
+        recorded_now: bool,
+    ) -> Result<(u64, Option<u64>)> {
+        let now = chrono::Utc::now();
+        let transfer = current.and_then(|n| n.choice_key.as_deref());
         let mut replacement = if recorded_now {
             Cow::Owned(recorded_at(note, now))
         } else {
@@ -706,9 +747,9 @@ impl SqliteStore {
         let created_seq = self
             .latest_oplog_seq_for(&note.id)?
             .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
-        if current.is_none() {
+        let Some(old) = current.map(|n| &n.id) else {
             return Ok((created_seq, None));
-        }
+        };
         self.supersede_in_tx_at(old, &note.id, now.timestamp(), transfer)?;
         let archived_seq = self
             .latest_oplog_seq_for(old)?
@@ -1011,7 +1052,8 @@ impl SqliteStore {
                 continue;
             }
             let is_file = anchor.kind == rb_types::AnchorKind::File;
-            self.conn
+            let inserted = self
+                .conn
                 .execute(
                     "INSERT INTO memory_anchors
                             (memory_id, namespace, kind, path, start_line, end_line, ref,
@@ -1029,7 +1071,10 @@ impl SqliteStore {
                         anchor.range_hash.as_deref(),
                     ],
                 )
-                .map_err(|e| Error::Storage(e.to_string()))?;
+                .map_err(storage_err)?;
+            if inserted != 1 {
+                return Err(Error::Storage("write did not record its anchor".into()));
+            }
         }
 
         if let Some(emb) = embedding {
@@ -1327,7 +1372,10 @@ pub(crate) fn decode_anchor(
 /// links and anchors in later statements could return a note assembled from
 /// two database states. A deferred transaction pins the snapshot at the first
 /// read; inside an enclosing transaction the reads already share one.
-fn in_read_snapshot<T>(conn: &rusqlite::Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn in_read_snapshot<T>(
+    conn: &rusqlite::Connection,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     if !conn.is_autocommit() {
         return read();
     }

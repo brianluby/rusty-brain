@@ -29,6 +29,11 @@ const SESSION_PROVENANCE_SCORE_MULTIPLIER: f32 = 0.4;
 /// relevance floor (scaled with the session ranking prior where applicable).
 const DURABLE_KEYWORD_SCORE_FLOOR: f32 = 0.15;
 
+enum ReceiptIntent {
+    Remember(Option<(MemoryId, bool)>, Option<rb_types::RequestKey>),
+    Decision(Option<MemoryId>, rb_types::RequestKey),
+}
+
 /// Input to `remember`. Mirrors the proto `Request::Remember` payload, plus
 /// the connection-scoped provenance the daemon resolves at handshake (W0.5).
 pub struct RememberInput {
@@ -362,34 +367,54 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
         supersedes: Option<(MemoryId, bool)>,
         key: rb_types::RequestKey,
     ) -> rb_types::Result<(MemoryId, bool)> {
-        // Fast path: a known id is answered before any enrichment or
-        // embedding work. The store re-checks inside the write transaction,
-        // which is what makes two concurrent first uses safe.
-        if let Some(record) = self
-            .backend
-            .request_record(self.namespace.clone(), key.id.clone())
-            .await?
-        {
-            return Ok((record.replay(&key)?, true));
-        }
-        self.remember_with_receipt(input, supersedes, Some(key))
+        self.remember_with_receipt(input, ReceiptIntent::Remember(supersedes, Some(key)))
+            .await
+    }
+
+    /// Store a daemon-validated decision only if the key's current holder matches.
+    /// A replay identifies the original result, not necessarily today's holder.
+    pub async fn remember_decision(
+        &self,
+        input: RememberInput,
+        supersedes: Option<MemoryId>,
+        key: rb_types::RequestKey,
+    ) -> rb_types::Result<(MemoryId, bool)> {
+        self.remember_with_receipt(input, ReceiptIntent::Decision(supersedes, key))
             .await
     }
 
     async fn remember_with_receipt(
         &self,
         input: RememberInput,
-        supersedes: Option<(MemoryId, bool)>,
-        key: Option<rb_types::RequestKey>,
+        intent: ReceiptIntent,
     ) -> rb_types::Result<(MemoryId, bool)> {
+        // Avoid enrichment and embedding on known replays. The writer checks
+        // again under lock in case two first uses arrived together.
+        if let ReceiptIntent::Remember(_, Some(key)) | ReceiptIntent::Decision(_, key) = &intent {
+            if let Some(record) = self
+                .backend
+                .request_record(self.namespace.clone(), key.id.clone())
+                .await?
+            {
+                return Ok((record.replay(key)?, true));
+            }
+        }
         let (note, embedding) = self.compose_note(input).await?;
         let id = note.id.clone();
         let embedding_for_links = embedding.clone();
-        match self
-            .backend
-            .write_with_receipt(note, embedding, supersedes, key)
-            .await?
-        {
+        let outcome = match intent {
+            ReceiptIntent::Remember(supersedes, key) => {
+                self.backend
+                    .write_with_receipt(note, embedding, supersedes, key)
+                    .await?
+            }
+            ReceiptIntent::Decision(supersedes, key) => {
+                self.backend
+                    .write_decision(note, embedding, supersedes, key)
+                    .await?
+            }
+        };
+        match outcome {
             rb_types::KeyedWrite::Replay(original) => Ok((original, true)),
             rb_types::KeyedWrite::Collapsed(survivor) => Ok((survivor, false)),
             rb_types::KeyedWrite::Stored => {
@@ -410,7 +435,7 @@ impl<B: MemoryBackend, P: EmbeddingProvider> MemoryEngine<B, P> {
     ) -> rb_types::Result<MemoryId> {
         if self.fixed_now.is_none() && input.provenance.origin_source.as_deref() == Some("hook") {
             return self
-                .remember_with_receipt(input, supersedes, None)
+                .remember_with_receipt(input, ReceiptIntent::Remember(supersedes, None))
                 .await
                 .map(|(id, _)| id);
         }
@@ -2531,6 +2556,26 @@ mod tests {
             vec![ids[0].clone()],
             "anchor + min-importance must compose (only note 0 satisfies both)"
         );
+    }
+
+    #[tokio::test]
+    async fn unsupported_decision_backend_never_falls_back_to_an_ordinary_write() {
+        let eng = engine();
+        let mut decision = input("Use Postgres", 5);
+        decision.choice_key = Some("database/production".into());
+        decision.memory_type = MemoryType::ArchitectureDecision;
+        decision.context = Some("Requires transactions".into());
+        let mut file = rb_types::MemoryAnchor::parse_file_spec("src/db.rs").unwrap();
+        file.file_hash = Some("a".repeat(64));
+        decision.anchors.push(file);
+        let key = rb_types::RequestKey::new("create".into(), b"decision").unwrap();
+        assert!(matches!(eng.remember_decision(decision, None, key).await,
+            Err(rb_types::Error::InvalidArgument(m)) if m.contains("decision")));
+        assert!(eng
+            .list(&rb_types::RecallFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

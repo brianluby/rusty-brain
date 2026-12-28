@@ -94,6 +94,28 @@ fn all_five_adapters_normalize_post_tool_use_event_with_cli_native_tool_name() {
 }
 
 #[test]
+fn decision_lookup_cannot_discard_outer_failures_or_truncation() {
+    use serde_json::json;
+    let current = include_str!("../../rb-hooks/tests/fixtures/decision-get-v1.json");
+    for agent in [AgentId::ClaudeCode, AgentId::Omp] {
+        let mut event = post_tool_payload(agent);
+        event["tool_name"] = json!("mcp__rusty_brain__decision_get");
+        event["tool_input"] = json!({});
+        event["tool_response"] = if agent == AgentId::Omp {
+            json!({"is_error":false,"content":[{"type":"text","text":current}]})
+        } else {
+            json!(current)
+        };
+        for (key, flag) in [("isError", true), ("partial", true), ("success", false)] {
+            event[key] = json!(flag);
+            assert!(!matches!(agent_for(agent).parse_input(&event).event,
+                HookEvent::PostToolUse {tool_response, ..} if !tool_response.is_null()));
+            event.as_object_mut().unwrap().remove(key);
+        }
+    }
+}
+
+#[test]
 fn render_output_continue_is_true_for_all_five() {
     use rb_agents::HookResult;
     for id in [

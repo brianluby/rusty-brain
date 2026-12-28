@@ -482,6 +482,33 @@ test("lookup: OMP 19.8.14 producer names, structured result and mismatched metad
   expect(outputs.every(o => Array.isArray(o.content) && o.content.length === 2)).toBe(true);
 });
 
+test("lookup: decision_get preserves both JSON views without forwarding arguments or conflicts", async () => {
+  const current = await Bun.file(new URL("../../crates/rb-hooks/tests/fixtures/decision-get-v1.json", import.meta.url)).json();
+  const instance = host();
+  const rawContent = [{ type: "text", text: JSON.stringify(current) }];
+  const content = [...rawContent, { type: "text", text: "```json\n" + JSON.stringify(current, null, 2) + "\n```" }];
+  const details = { serverName: "rusty_brain", mcpToolName: "decision_get", rawContent, structuredContent: current };
+  const event = { toolName: "mcp__rusty_brain_decision_get", input: { choice_key: "Database/Production" }, content, details, isError: false };
+  await instance.emit("tool_result", event);
+  await instance.emit("tool_result", { ...event, details: undefined, content: rawContent });
+  for (const extra of [
+    { isError: true }, { partial: true }, { details: { ...details, mcpToolName: "get" } },
+    { details: { ...details, serverName: "other" } }, { details: { ...details, truncated: true } },
+    { details: { ...details, rawContent: [{ type: "text", text: "{}" }] } },
+    { status: "restricted" }, { details: { ...details, holder: null } },
+    { content: [{ ...rawContent[0], status: "absent" }] },
+    { content: [{ ...rawContent[0], isError: true }] },
+    { details: { ...details, structuredContent: { ...current, extra: "x".repeat(262144) } } },
+    { toolName: "mcp__rusty_brain_decision_write", isError: true },
+  ]) await instance.emit("tool_result", { ...event, ...extra });
+  const calls = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(calls.map(call => call.tool_input)).toEqual([{}, {}]);
+  expect(calls.map(call => call.tool_response)).toEqual([
+    { content, structuredContent: current, is_error: false },
+    { content: rawContent, is_error: false },
+  ]);
+});
+
 test("lookup: share the exact Rust namespace and operation matrix", async () => {
   const names = await Bun.file(new URL("../../crates/rb-hooks/tests/fixtures/lookup-names-v1.json", import.meta.url)).json() as { accepted: string[]; rejected: string[] };
   const instance = host();

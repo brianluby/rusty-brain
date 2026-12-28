@@ -506,12 +506,16 @@ superseded, archived or marked wrong, the summary comes up in
 - **Injected:** whole memory entries in prepared context. Fetched entries
   cut by the token budget are not counted. Preparation is not evidence of
   host acknowledgement, attention, or causal use.
-- **Recalled:** every memory returned by a rusty-brain `recall`, `get` or
-  `context` tool call, when the harness reports tool results to hooks. A
-  harness that does not simply contributes no recalled entries; the read set
-  is a lower bound, never a guess. OMP forwards only complete, successful
-  lookup text blocks (256 KiB cap) to the local hook, without query arguments.
-  No inference from shell text, requested IDs, failures or quoted IDs.
+- **Recalled:** records returned by `recall`, `get`, `context` or an available
+  `decision_get`, when the harness reports successful results to hooks. A
+  harness that does not report them contributes no recalled entries. OMP
+  forwards bounded text blocks and any structured view to the local hook,
+  without query arguments. The 256 KiB lookup cap applies to the complete
+  response, not to each view separately. No inference from shell text,
+  requested IDs, failures or quoted IDs.
+- **Selection:** scratch keeps up to 500 distinct IDs. An explicit lookup
+  upgrades an injected ID to recalled; later injections never downgrade it.
+  Recalled entries take priority, then the most recently surfaced.
 - **At session end:** the summary is linked to at most 50 of them, recalled
   before injected and the most recently surfaced first. A memory that can no
   longer be linked (archived since, for one) is skipped. The summary's text is
@@ -543,4 +547,38 @@ superseded, archived or marked wrong, the summary comes up in
   summary ID and read-order counter for a settled fold until the 30-day
   request-ID window expires. The counter keeps concurrent reads ordered
   without retaining old read IDs, commands or delivery data.
+
+### Following a named decision across sessions
+
+Restart the MCP server with `RB_MCP_FULL_TOOLSET=1` to use `decision_get`,
+`decision_write` and `decision_impact`. Host approval may still be required.
+Reinstall the project-local OMP extension after upgrading the hooks. The CLI
+also supports `rusty-brain decision get database/production`, but shell output
+is not a reported MCP lookup.
+
+Claude Code's `PostToolUse` JSON text and OMP's `tool_result` text blocks
+(with or without a structured view) can attribute `decision_get`. Only the
+`available` holder's UUID counts, even when `contested` is true. The result
+and holder must agree on the normalized key and every reported JSON view
+must agree. Missing, restricted, malformed, oversized, truncated or conflicting
+results count as no read. Neither receipts (including replays), conflicts,
+`history` nor `decision_impact` identify a decision the session read. These
+callbacks alone create no summary, confirmation, curation or keyed write.
+
+For example, if a lookup returns **A** for `database/production` and the
+session does substantive work, its summary **S** can link to **A** with
+`derived_from`. A transcript `Correction:` may create a separate, unkeyed
+fact; it neither disputes nor replaces **A** automatically. Record a dispute
+explicitly with `link` and inspect its direction and reason in `history(A)`.
+To replace **A**, supply its UUID as `supersedes` with a new request ID,
+claim, rationale and file evidence. If another writer wins, re-read the key
+rather than retrying as a create. After **B** replaces **A**, a fresh lookup
+returns **B**, `history(A)` preserves **A**'s rationale and recorded hashes,
+and `decision_impact(A)` can show **S** pending review. **S** still points
+to **A**, never automatically to **B**. Recorded hashes do not establish
+freshness, and an agent-authored decision remains agent-attested.
+
+The offline Claude and OMP lifecycle fixtures exercise opposite CLI/MCP
+writer roles with disposable stores. These are synthetic callbacks, not
+proof of host delivery, model attention or use.
 

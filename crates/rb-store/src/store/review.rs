@@ -90,6 +90,14 @@ pub(super) const DEPENDENCY_EVENT_PREDICATE: &str = concat!(
                    END"
 );
 
+pub(super) fn dependency_event_kind(op: &str) -> rb_types::DependencyEventKind {
+    match op {
+        "supersede" => rb_types::DependencyEventKind::Superseded,
+        "archive" | "purge" => rb_types::DependencyEventKind::Archived,
+        _ => rb_types::DependencyEventKind::MarkedWrong,
+    }
+}
+
 fn pending_purge_sql(alias: &str, since_param: Option<usize>) -> String {
     let since = since_param
         .map(|p| format!(" AND p.purge_seq > ?{p}"))
@@ -661,11 +669,7 @@ impl SqliteStore {
         let mut out: Vec<rb_types::DependencyEvent> = Vec::new();
         for row in rows {
             let (dependency, op, at, summary, seq) = row.map_err(storage_err)?;
-            let event = match op.as_str() {
-                "supersede" => rb_types::DependencyEventKind::Superseded,
-                "archive" | "purge" => rb_types::DependencyEventKind::Archived,
-                _ => rb_types::DependencyEventKind::MarkedWrong,
-            };
+            let event = dependency_event_kind(&op);
             let dependency = parse_id(&dependency)?;
             // One line per dependency and kind: a later event replaces an
             // earlier one of the same kind (repeated wrong feedback).
@@ -3625,6 +3629,521 @@ mod review_tests {
             effects.committed,
             vec![(id.clone(), store.latest_oplog_seq_for(id).unwrap().unwrap())]
         );
+    }
+
+    #[test]
+    fn decision_get_is_exact_scoped_and_read_only_even_for_generic_notes() {
+        use rb_types::{AnchorStatus, DecisionStatus, HistorySourceStatus, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let key = "database/production";
+        let keyed = |m: &mut MemoryNote| m.choice_key = Some(key.into());
+        let foreign = insert(&store, &Namespace::Global, "global production", keyed);
+        insert(&store, &ns(), "production in development", |m| {
+            m.choice_key = Some("database/development".into());
+        });
+        plain(&store, "database/production");
+        let old = insert(&store, &ns(), "retired production", keyed);
+        store.archive_memory(&old).unwrap();
+        let absent = store.decision_get(&ns(), " Database/Production ").unwrap();
+        assert_eq!(absent.status, DecisionStatus::Absent);
+        assert_eq!(absent.choice_key, key);
+        assert!(absent.holder.is_none() && absent.reason.is_none());
+        assert!(matches!(
+            store.decision_get(&ns(), "?"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let anchor = hashed("not-on-disk.rs", 'a');
+        let id = insert(&store, &ns(), "use postgres", |m| {
+            keyed(m);
+            m.anchors.push(anchor.clone());
+            m.context = "needs row locks".into();
+            m.human_curated = true;
+            m.confidence = 0.75;
+        });
+        contradict(&store, &foreign, &id);
+        link(&store, &id, &foreign, LinkType::Extends);
+        store
+            .record_feedback(&foreign, rb_types::FeedbackKind::Wrong, None)
+            .unwrap();
+        let clean = store.decision_get(&ns(), key).unwrap().holder.unwrap();
+        assert!(!clean.contested && !clean.dependency_review);
+        assert!(clean.observations.is_empty());
+        let evidence = plain(&store, "original plan");
+        link(&store, &id, &evidence, LinkType::Implements);
+        store.archive_memory(&evidence).unwrap();
+        contradict(&store, &id, &plain(&store, "use sqlite"));
+        observe(&store, &id, &anchor, AnchorStatus::Missing, None);
+        let changed = observe(&store, &id, &anchor, AnchorStatus::Changed, Some('b'));
+        store.conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        let current = store.decision_get(&ns(), "Database/Production").unwrap();
+        assert_eq!(current.status, DecisionStatus::Available);
+        assert_eq!(current.choice_key, key);
+        assert!(current.reason.is_none());
+        assert!(!serde_json::to_string(&current)
+            .unwrap()
+            .contains(&foreign.to_string()));
+        let holder = current.holder.unwrap();
+        assert_eq!(holder.id, id);
+        assert_eq!(holder.choice_key, key);
+        assert_eq!(holder.memory_type, MemoryType::Insight);
+        assert_eq!(holder.content, "use postgres");
+        assert_eq!(holder.context, "needs row locks");
+        assert!((holder.confidence - 0.75).abs() < f32::EPSILON);
+        assert!(holder.human_curated && holder.contested && holder.dependency_review);
+        assert!(holder.origin_user.is_none() && holder.origin_host.is_none());
+        assert!(holder.origin_agent.is_none() && holder.origin_source.is_none());
+        assert!(holder.origin_channel.is_none() && holder.session_id.is_none());
+        assert_eq!(holder.anchors, [anchor]);
+        assert_eq!(
+            holder.source_status,
+            HistorySourceStatus::RecordedUnverified
+        );
+        assert_eq!(holder.observations.len(), 1);
+        let observation = &holder.observations[0];
+        assert_eq!(observation.observation, changed);
+        assert_eq!(observation.observed_at, 1_800_000_000);
+        assert_eq!(observation.state.head_commit.as_deref(), Some("head"));
+        assert!(observation.state.worktree_clean);
+        let stored = store.get_memory(&id).unwrap().unwrap();
+        assert_eq!(holder.trust_class, stored.trust_class);
+        assert_eq!(stored.access_count, 0);
+        assert!(stored.last_accessed_at.is_none());
+    }
+
+    #[test]
+    fn decision_get_withholds_ineligible_claims_without_releasing_the_slot() {
+        use rb_types::{DecisionStatus, WriteChannel};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        for key in ["http", "legacy-http", "unknown", "exhausted", "eligible"] {
+            let id = insert(&store, &ns(), "secret claim", |m| {
+                m.choice_key = Some(key.into());
+                match key {
+                    "http" => m.origin_channel = Some(WriteChannel::Http),
+                    "legacy-http" => m.origin_source = Some("http".into()),
+                    "unknown" => m.legacy_unknown = true,
+                    "exhausted" => m.confidence = rb_types::RECALL_CONFIDENCE_FLOOR,
+                    _ => m.confidence = rb_types::RECALL_MIN_ELIGIBLE_CONFIDENCE,
+                }
+            });
+            let current = store.decision_get(&ns(), key).unwrap();
+            if key == "eligible" {
+                assert_eq!(
+                    current.holder.unwrap().source_status,
+                    rb_types::HistorySourceStatus::Unavailable
+                );
+            } else {
+                assert_eq!(current.status, DecisionStatus::Restricted);
+                assert!(current.holder.is_none());
+                let reason = current.reason.unwrap();
+                assert!(!reason.is_empty() && !reason.contains("secret claim"));
+                let mut other = MemoryNote::new(ns(), "replacement".into(), MemoryType::Insight, 5);
+                other.choice_key = Some(key.into());
+                assert!(
+                    matches!(store.insert_memory(&other, None), Err(Error::ChoiceKeyConflict { holder, .. }) if holder == id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decision_get_pins_holder_and_annotations_across_a_wal_replacement() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("decisions.db");
+        let mut reader = SqliteStore::open(&db, 8).unwrap();
+        let mut writer = Some(SqliteStore::open(&db, 8).unwrap());
+        let original = insert(&reader, &ns(), "original", |m| {
+            m.choice_key = Some("db".into())
+        });
+        contradict(&reader, &plain(&reader, "contender"), &original);
+        let replacement = MemoryNote::new(ns(), "replacement".into(), MemoryType::Insight, 5);
+        let old_id = original.clone();
+        reader
+            .conn
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        if sql.contains("memory_anchors") || sql.contains("memory_links") {
+                            if let Some(writer) = writer.take() {
+                                writer
+                                    .insert_superseding_memory(&replacement, None, &old_id, false)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        let before = reader.decision_get(&ns(), "db").unwrap().holder.unwrap();
+        assert_eq!(before.id, original);
+        assert!(before.contested);
+        let after = reader.decision_get(&ns(), "db").unwrap().holder.unwrap();
+        assert_eq!(after.content, "replacement");
+        assert!(!after.contested);
+    }
+
+    #[test]
+    fn decision_get_rejects_broken_annotations_instead_of_claiming_clean_evidence() {
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let anchor = hashed("local.rs", 'a');
+        let id = insert(&store, &ns(), "holder", |m| {
+            m.choice_key = Some("db".into());
+            m.anchors.push(anchor.clone());
+        });
+        observe(&store, &id, &anchor, rb_types::AnchorStatus::Missing, None);
+        plain(&store, "other");
+        for fault in [
+            "UPDATE memory_anchors SET namespace='global', path='foreign.rs'",
+            "UPDATE memory_anchors SET memory_id=(SELECT memory_id FROM memories WHERE content='other')",
+            "DROP TABLE anchor_observations",
+            "DROP TABLE review_state",
+            "DROP TABLE memory_links",
+        ] {
+            store.conn.execute_batch("SAVEPOINT fault").unwrap();
+            store.conn.execute_batch(fault).unwrap();
+            assert!(matches!(store.decision_get(&ns(), "db"), Err(Error::Storage(_))), "{fault}");
+            store.conn.execute_batch("ROLLBACK TO fault; RELEASE fault").unwrap();
+        }
+    }
+
+    #[test]
+    fn decision_impact_filters_before_paging_and_keeps_each_dependent_whole() {
+        use rb_types::{DependencyEventKind, FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "retiring source");
+        let next = plain(&store, "successor");
+        let foreign = insert(&store, &Namespace::Global, "foreign", |_| {});
+        let mut expected = Vec::new();
+        for kind in [
+            LinkType::Implements,
+            LinkType::Extends,
+            LinkType::DerivedFrom,
+        ] {
+            let id = plain(&store, "dependent");
+            link(&store, &id, &source, kind);
+            expected.push(id);
+        }
+        let parallel = plain(&store, "parallel links");
+        link(&store, &parallel, &source, LinkType::Extends);
+        link(&store, &parallel, &source, LinkType::DerivedFrom);
+        expected.push(parallel);
+        link(
+            &store,
+            &plain(&store, "indirect"),
+            &expected[1],
+            LinkType::Extends,
+        );
+        link(
+            &store,
+            &plain(&store, "not a dependency"),
+            &source,
+            LinkType::References,
+        );
+        link(&store, &foreign, &source, LinkType::Extends);
+        let retired = plain(&store, "retired");
+        link(&store, &retired, &source, LinkType::Implements);
+        store.archive_memory(&retired).unwrap();
+        for _ in 0..2 {
+            store
+                .record_feedback(&source, FeedbackKind::Wrong, None)
+                .unwrap();
+        }
+        let wrong = store.latest_oplog_seq_for(&source).unwrap().unwrap();
+        store.supersede(&source, &next).unwrap();
+        let superseded = store.latest_oplog_seq_for(&source).unwrap().unwrap();
+        store.conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        expected.sort_by_key(MemoryId::as_uuid);
+        let mut after = None;
+        for (i, id) in expected.iter().enumerate() {
+            let page = store
+                .decision_impact(&ns(), &source, after.as_ref(), 1)
+                .unwrap();
+            assert_eq!(page.source_id, source);
+            assert_eq!(page.items.len(), 1);
+            let item = &page.items[0];
+            assert_eq!(&item.id, id);
+            assert!(!item.snoozed);
+            assert_eq!(
+                item.events
+                    .iter()
+                    .map(|e| (e.event, e.seq, e.purged))
+                    .collect::<Vec<_>>(),
+                [
+                    (DependencyEventKind::MarkedWrong, wrong, false),
+                    (DependencyEventKind::Superseded, superseded, false),
+                ]
+            );
+            let more = i + 1 < expected.len();
+            assert_eq!(page.truncated, more);
+            assert_eq!(page.next_after.as_ref(), more.then_some(id));
+            after = page.next_after;
+        }
+        assert_eq!(
+            store
+                .decision_impact(&ns(), &source, None, expected.len())
+                .unwrap()
+                .next_after,
+            None
+        );
+        for (scope, id) in [
+            (Namespace::Global, &source),
+            (ns(), &next),
+            (ns(), &MemoryId::new()),
+        ] {
+            let empty = store.decision_impact(&scope, id, None, 1).unwrap();
+            assert!(empty.items.is_empty() && !empty.truncated && empty.next_after.is_none());
+        }
+        for limit in [0, 501] {
+            assert!(matches!(
+                store.decision_impact(&ns(), &source, None, limit),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn decision_impact_obeys_link_order_snooze_and_the_exact_review_watermark() {
+        use rb_types::{FeedbackKind, LinkType};
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "plan");
+        let dependent = plain(&store, "summary");
+        let read = || {
+            store
+                .decision_impact(&ns(), &source, None, 50)
+                .unwrap()
+                .items
+        };
+        let wrong = || {
+            store
+                .record_feedback(&source, FeedbackKind::Wrong, None)
+                .unwrap()
+        };
+        wrong();
+        link(&store, &dependent, &source, LinkType::DerivedFrom);
+        store
+            .record_feedback(&source, FeedbackKind::Helpful, None)
+            .unwrap();
+        assert!(read().is_empty());
+        wrong();
+        let shown = dependency_items(&store).remove(0);
+        let now = chrono::Utc::now();
+        store
+            .snooze_review_item(&ns(), &shown.key, 1, "{}", now)
+            .unwrap();
+        let snoozed = read();
+        assert_eq!(snoozed[0].id, dependent);
+        assert!(snoozed[0].snoozed);
+        assert_eq!(Some(snoozed[0].events[0].seq), shown.reviewed_seq());
+        assert_eq!(snoozed[0].events[0].at, shown.dependencies[0].at);
+        assert!(dependency_items(&store).is_empty());
+        store
+            .record_review_resolution_up_to(&ns(), &shown.key, "{}", now, shown.reviewed_seq())
+            .unwrap();
+        assert!(read().is_empty());
+        wrong();
+        let newer = read();
+        assert!(!newer[0].snoozed);
+        assert!(newer[0].events[0].seq > snoozed[0].events[0].seq);
+        assert_eq!(newer[0].events.len(), 1);
+        assert_eq!(read(), newer);
+    }
+
+    #[test]
+    fn decision_impact_finds_the_hidden_twenty_first_event_under_queue_pressure() {
+        use rb_types::LinkType;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        for _ in 0..3 {
+            contradict(&store, &plain(&store, "unrelated"), &plain(&store, "rival"));
+        }
+        let id = plain(&store, "busy summary");
+        for _ in 0..20 {
+            let other = plain(&store, "other source");
+            link(&store, &id, &other, LinkType::Extends);
+            store.archive_memory(&other).unwrap();
+        }
+        let source = plain(&store, "requested source");
+        link(&store, &id, &source, LinkType::Extends);
+        store.archive_memory(&source).unwrap();
+        let queue_page = queue(
+            &store,
+            &ReviewQueueParams {
+                limit: 3,
+                ..with_evidence()
+            },
+        );
+        assert!(queue_page
+            .items
+            .iter()
+            .all(|item| item.reason == ReviewReason::Contradiction));
+        let shown = dependency_items(&store).remove(0);
+        assert_eq!(shown.more_dependencies, 1);
+        assert!(shown.dependencies.iter().all(|e| e.id != source));
+        let page = store.decision_impact(&ns(), &source, None, 1).unwrap();
+        assert_eq!(page.items[0].id, id);
+        assert_eq!(
+            page.items[0].events[0].event,
+            rb_types::DependencyEventKind::Archived
+        );
+        assert!(!page.items[0].events[0].purged);
+        assert!(!page.truncated);
+        store
+            .record_review_resolution_up_to(
+                &ns(),
+                &shown.key,
+                "{}",
+                chrono::Utc::now(),
+                shown.reviewed_seq(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.decision_impact(&ns(), &source, None, 1).unwrap(),
+            page
+        );
+    }
+
+    #[test]
+    fn decision_impact_purge_respects_live_scope_snooze_and_resolution() {
+        use rb_types::LinkType;
+        let store = SqliteStore::open_in_memory(8).unwrap();
+        let source = plain(&store, "forgotten secret");
+        let dependent = plain(&store, "private summary");
+        link(&store, &dependent, &source, LinkType::Extends);
+        link(&store, &dependent, &source, LinkType::Implements);
+        let foreign = insert(&store, &Namespace::Global, "global summary", |_| {});
+        link(&store, &foreign, &source, LinkType::DerivedFrom);
+        purge(&store, &source);
+        let item = dependency_items(&store).remove(0);
+        let now = chrono::Utc::now();
+        let renamed = Namespace::Project("renamed".into());
+        store.rename_namespace(&ns(), &renamed, false).unwrap();
+        store
+            .snooze_review_item(&renamed, &item.key, 1, "{}", now)
+            .unwrap();
+        for scope in [ns(), Namespace::Global] {
+            assert!(store
+                .decision_impact(&scope, &source, None, 1)
+                .unwrap()
+                .items
+                .is_empty());
+        }
+        let page = store.decision_impact(&renamed, &source, None, 1).unwrap();
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(!json.contains("forgotten secret") && !json.contains("private summary"));
+        assert!(!page.truncated && page.items[0].snoozed);
+        assert_eq!(page.items[0].id, dependent);
+        assert_eq!(page.items[0].events.len(), 1);
+        let event = &page.items[0].events[0];
+        assert!(event.purged);
+        assert_eq!(event.event, rb_types::DependencyEventKind::Archived);
+        assert_eq!(Some(event.seq), item.reviewed_seq());
+        assert_eq!(event.at, item.dependencies[0].at);
+        // Scoped markers, not surviving oplog rows, drive review after hard purge.
+        store
+            .conn
+            .execute("DELETE FROM memory_oplog WHERE op='purge'", [])
+            .unwrap();
+        assert_eq!(
+            store.decision_impact(&renamed, &source, None, 1).unwrap(),
+            page
+        );
+        store
+            .record_review_resolution_up_to(&renamed, &item.key, "{}", now, item.reviewed_seq())
+            .unwrap();
+        assert!(store
+            .decision_impact(&renamed, &source, None, 1)
+            .unwrap()
+            .items
+            .is_empty());
+    }
+
+    #[test]
+    fn decision_impact_plan_under_fanout_and_unrelated_pressure() {
+        use rb_types::LinkType;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+        let mut store = SqliteStore::open_in_memory(8).unwrap();
+        let source = insert(&store, &ns(), "requested", |m| {
+            m.choice_key = Some("db".into())
+        });
+        let other = plain(&store, "noise");
+        for _ in 0..256 {
+            link(
+                &store,
+                &plain(&store, "direct"),
+                &source,
+                LinkType::DerivedFrom,
+            );
+            link(
+                &store,
+                &plain(&store, "unrelated"),
+                &other,
+                LinkType::Implements,
+            );
+        }
+        let captured = Arc::new(Mutex::new(String::new()));
+        let holder_query = captured.clone();
+        store
+            .conn
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(stmt, sql) = event {
+                        if sql.contains("choice_key") {
+                            *holder_query.lock().unwrap() = stmt.expanded_sql().unwrap();
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            store.decision_get(&ns(), "db").unwrap().holder.unwrap().id,
+            source
+        );
+        let query = captured.lock().unwrap().clone();
+        let plan: String = store
+            .conn
+            .query_row(&format!("EXPLAIN QUERY PLAN {query}"), [], |r| r.get(3))
+            .unwrap();
+        eprintln!("holder: {plan}");
+        assert!(plan.contains("SEARCH") && plan.contains("namespace=? AND choice_key=?"));
+        store.archive_memory(&other).unwrap();
+        store.archive_memory(&source).unwrap();
+        let sql = super::super::decisions::impact_sql();
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .raw_query()
+            .mapped(|r| r.get::<_, String>(3))
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        eprintln!("impact: {plan:?}");
+        assert!(plan
+            .iter()
+            .any(|step| step.contains("SEARCH l USING") && step.contains("target_id=?")));
+        assert!(!plan
+            .iter()
+            .any(|step| step.starts_with("SCAN memory_oplog") || step.starts_with("SCAN l ")));
+        for purged in [false, true] {
+            if purged {
+                purge(&store, &other);
+                purge(&store, &source);
+            }
+            let start = std::time::Instant::now();
+            let page = store.decision_impact(&ns(), &source, None, 50).unwrap();
+            eprintln!(
+                "impact fanout=256 unrelated=256 purged={purged} page=50 elapsed={:?}",
+                start.elapsed()
+            );
+            assert_eq!(page.items.len(), 50);
+            assert!(page.truncated && page.next_after.as_ref() == Some(&page.items[49].id));
+            assert!(page
+                .items
+                .iter()
+                .all(|item| item.events[0].purged == purged));
+        }
     }
 
     #[test]

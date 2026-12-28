@@ -360,6 +360,12 @@ pub enum Command {
         dry_run: bool,
     },
 
+    /// Record, inspect or trace a named decision in this namespace.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
+
     /// Store a new memory.
     Remember {
         /// Memory content (the body to remember). Required UNLESS `--batch` is
@@ -820,6 +826,35 @@ pub enum Command {
     Namespace {
         #[command(subcommand)]
         command: NamespaceCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DecisionCommand {
+    /// Create a decision, or replace only the specified current holder.
+    Write {
+        key: String,
+        claim: String,
+        #[arg(long)]
+        rationale: String,
+        /// Project-relative path, optionally with an inclusive :START-END range.
+        #[arg(long)]
+        file: String,
+        /// Reuse only for an identical retry with unchanged evidence.
+        #[arg(long)]
+        request_id: String,
+        #[arg(long, value_name = "UUID")]
+        supersedes: Option<rb_types::MemoryId>,
+    },
+    /// Inspect the exact current holder and its recorded evidence.
+    Get { key: String },
+    /// List pending direct dependents of one decision version.
+    Impact {
+        source_uuid: rb_types::MemoryId,
+        #[arg(long, value_name = "UUID")]
+        after: Option<rb_types::MemoryId>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
 }
 

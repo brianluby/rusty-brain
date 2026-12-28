@@ -7,14 +7,19 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rb_proto::{Request, Response};
 use rb_tokens::context::render_preparation;
-use rb_types::{FeedbackKind, MemoryId, MemoryNote, MemoryType, MemoryUpdates, ProjectContext};
+use rb_types::{
+    Decision, DecisionWrite, FeedbackKind, MemoryId, MemoryNote, MemoryType, MemoryUpdates,
+    ProjectContext,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::str::FromStr;
 
 /// The daemon-facing capability the adapter needs: send one `Request`, get one
 /// `Response`. Implemented by `rb_proto::Client` (via a thin wrapper in the bin)
 /// and by an in-memory fake in tests. Mirrors `Client::request`: a daemon-side
-/// error is `Ok(Response::Error { .. })`; only transport failures are `Err`.
+/// error is `Ok(Response::Error { .. })`; local validation and transport failures are `Err`.
+/// The host must hash decision file locators before forwarding the request.
 #[async_trait]
 pub trait DaemonProxy: Send {
     /// Forward one request to the daemon and return its response.
@@ -249,6 +254,37 @@ fn parse_filter(args: &Value) -> Result<rb_types::RecallFilter, ToolError> {
 /// Unknown tools fail with `METHOD_NOT_FOUND`; bad arguments with `INVALID_PARAMS`.
 pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
     match name {
+        "decision_write" if args.is_object() => {
+            let write = DecisionWrite::<String>::deserialize(args)
+                .map_err(|_| invalid("expected choice_key, content, rationale, file, request_id and optional supersedes UUID"))?
+                .parse_file().map_err(|e| invalid(e.to_string()))?;
+            Ok(Request::Decision(Decision::Write(write)))
+        }
+        "decision_write" => Err(invalid("decision_write requires an arguments object")),
+        "decision_get" | "decision_impact" => {
+            // The tool selects the tagged action; never accept it from arguments.
+            let mut fields = args
+                .as_object()
+                .filter(|fields| !fields.contains_key("action"))
+                .ok_or_else(|| invalid("expected an arguments object without action"))?
+                .clone();
+            fields.insert(
+                "action".into(),
+                json!(if name == "decision_get" {
+                    "get"
+                } else {
+                    "impact"
+                }),
+            );
+            let mut decision: Decision =
+                serde_json::from_value(Value::Object(fields)).map_err(|_| {
+                    invalid(format!(
+                        "invalid {name} arguments; check required fields and UUIDs"
+                    ))
+                })?;
+            decision.normalize().map_err(|e| invalid(e.to_string()))?;
+            Ok(Request::Decision(decision))
+        }
         "remember" => {
             let content = require_str(args, "content")?.to_owned();
             let memory_type = parse_type(args, "type")?.unwrap_or(MemoryType::Insight);
@@ -363,7 +399,7 @@ pub fn build_request(name: &str, args: &Value) -> Result<Request, ToolError> {
             id: parse_id(args)?,
         }),
         // Full-toolset-gated (PRD 2026-07-02 decision history): not in the
-        // default advertised set, but ROUTABLE like every gated tool.
+        // default advertised set, but still routable like other legacy tools.
         "history" => Ok(Request::History {
             id: parse_id(args)?,
             // The daemon clamps to its safety cap; opt_u8's 0..=255 range is
@@ -546,6 +582,8 @@ pub(crate) fn context_to_content(context: &ProjectContext, notice: Option<&str>)
 
 pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
     match resp {
+        Response::DecisionCurrent { current } => ToolContent::json(json!(current), false),
+        Response::DecisionImpact { impact } => ToolContent::json(json!(impact), false),
         Response::Remembered { id, .. } => {
             ToolContent::json(json!({ "id": id.to_string() }), false)
         }
@@ -812,6 +850,88 @@ mod tests {
         m.legacy_unknown = false;
         let unverified = memory_md_line(&m, chrono::Utc::now());
         assert!(unverified.contains("unverified origin") && !unverified.contains("quarantined"));
+    }
+
+    #[test]
+    fn decision_routing_normalizes_closed_requests_without_reading_files() {
+        let id = MemoryId::new();
+        let write = build_request("decision_write", &json!({
+            "choice_key":"Database/Production", "content":"Use PostgreSQL", "rationale":"Transactions",
+            "file":"./src/missing.rs:2-4", "request_id":"db.1", "supersedes": id,
+        })).unwrap();
+        let wire = json!(write);
+        assert_eq!(wire["action"], "write");
+        assert_eq!(wire["choice_key"], "database/production");
+        assert_eq!(wire["supersedes"], json!(id));
+        assert_eq!(
+            wire["file"],
+            json!({"kind":"file","value":"src/missing.rs","start_line":2,"end_line":4})
+        );
+        let get = build_request("decision_get", &json!({"choice_key":"DB_Name"})).unwrap();
+        assert_eq!(
+            json!(get),
+            json!({"op":"Decision","action":"get","choice_key":"db-name"})
+        );
+        let page = build_request("decision_impact", &json!({"source_id":id})).unwrap();
+        assert_eq!(json!(page)["limit"], 50);
+        let cursor = MemoryId::new();
+        let page = build_request(
+            "decision_impact",
+            &json!({"source_id":id,"after":cursor,"limit":500}),
+        )
+        .unwrap();
+        assert_eq!(
+            json!(page),
+            json!({"op":"Decision","action":"impact","source_id":id,"after":cursor,"limit":500})
+        );
+    }
+
+    #[test]
+    fn decision_invalid_arguments_never_downgrade_intent_or_echo_claims() {
+        let id = MemoryId::new();
+        let write = json!({"choice_key":"db", "content":"private claim", "rationale":"why",
+                           "file":"db.rs", "request_id":"db:1"});
+        for (field, value) in [
+            ("supersedes", Value::Null),
+            ("supersedes", json!("broken")),
+            ("file", json!({"value":"db.rs"})),
+            ("file", json!("db.rs:3-1")),
+            ("content", json!("  ")),
+            ("rationale", json!("\t")),
+            ("request_id", json!("not valid")),
+            ("allow_curated_supersede", json!(true)),
+            ("human_curated", json!(true)),
+            ("origin_user", json!("private claim")),
+        ] {
+            let mut args = write.clone();
+            args[field] = value;
+            let err = build_request("decision_write", &args).unwrap_err();
+            assert_eq!(err.code, INVALID_PARAMS, "{field}");
+            assert!(!err.message.contains("private claim"));
+        }
+        for (name, args) in [
+            (
+                "decision_write",
+                json!(["db", "claim", "why", "db.rs", "id"]),
+            ),
+            ("decision_get", json!({"choice_key":"!"})),
+            (
+                "decision_get",
+                json!({"choice_key":"db", "namespace":"other"}),
+            ),
+            ("decision_get", json!({"action":"impact", "source_id": id})),
+            ("decision_impact", json!({"source_id":id, "after":null})),
+            ("decision_impact", json!({"source_id":id, "after":"broken"})),
+            ("decision_impact", json!({"source_id":id, "limit":0})),
+            ("decision_impact", json!({"source_id":id, "limit":501})),
+            ("decision_impact", json!({"source_id":id, "apply": true})),
+        ] {
+            assert_eq!(
+                build_request(name, &args).unwrap_err().code,
+                INVALID_PARAMS,
+                "{args}"
+            );
+        }
     }
 
     #[test]

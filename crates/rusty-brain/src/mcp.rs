@@ -11,8 +11,10 @@
 
 use crate::client::{connect_or_start, LOCAL_STARTUP_DEADLINE};
 use async_trait::async_trait;
+use rb_config::anchor_verify::DecisionRoot;
 use rb_mcp::{serve_stdio_with_buffer, ChangeBuffer, DaemonProxy};
 use rb_proto::{Client, Request, Response, SubscribeItem};
+use rb_types::Decision;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +46,7 @@ pub struct ClientProxy {
     namespace: rb_types::Namespace,
     self_exe: PathBuf,
     startup_timeout: Duration,
+    decision_root: Option<Arc<DecisionRoot>>,
 }
 
 /// Which phase of a request round-trip failed. See the retry rule on
@@ -89,6 +92,7 @@ fn retry_safe_after_send(request: &Request) -> bool {
             | Request::Get { .. }
             | Request::List { .. }
             | Request::Graph { .. }
+            | Request::Decision(Decision::Get { .. } | Decision::Impact { .. })
             | Request::Context
     )
 }
@@ -110,6 +114,7 @@ impl ClientProxy {
             namespace,
             self_exe,
             startup_timeout,
+            decision_root: None,
         }
     }
 
@@ -167,21 +172,31 @@ impl ClientProxy {
 
 #[async_trait]
 impl DaemonProxy for ClientProxy {
-    // The adapter already built a well-formed Request; forward it verbatim via
-    // the raw send/recv methods (not the typed wrappers) so the daemon's
+    // Materialize decision evidence once, then use raw send/recv so the daemon's
     // Response::Error stays a Response (surfaced as an isError tool result),
     // and local rejections or transport failures become Err.
     //
     // Local argument rejection writes no frame and leaves the connection reusable.
     // RETRY RULE (see rb_proto::Client::send_request / recv_response): a transport
-    // SEND failure means the daemon never received the frame — Unix-socket writes
-    // fail immediately once the peer has closed, which is exactly the daemon's
-    // idle-timeout case — so one reconnect+retry is safe for EVERY op,
-    // including Remember. A RECV failure after a successful send is ambiguous
+    // SEND failure (commonly an idle timeout) gets one reconnect with the
+    // original request, including the same decision receipt key and hashes.
+    // A RECV failure after a successful send is ambiguous
     // for mutating ops (the daemon may have committed and only the response was
     // lost), so only read-only ops are retried; mutating ops return the error
     // and the NEXT call rebuilds the connection lazily.
-    async fn call(&mut self, request: Request) -> rb_types::Result<Response> {
+    async fn call(&mut self, mut request: Request) -> rb_types::Result<Response> {
+        if let Request::Decision(Decision::Write(mut write)) = request {
+            let root = self.decision_root.clone().ok_or_else(|| {
+                rb_types::Error::InvalidArgument(
+                    "decision evidence project root unavailable".into(),
+                )
+            })?;
+            let file = write.file;
+            write.file = tokio::task::spawn_blocking(move || root.hash(file))
+                .await
+                .map_err(|_| rb_types::Error::Io("decision evidence task failed".into()))??;
+            request = Request::Decision(Decision::Write(write));
+        }
         let failure = {
             let client = self.ensure_connected().await?;
             // Anchor-capability gate (typed code anchors): this raw path
@@ -252,6 +267,19 @@ pub async fn run_mcp(
 ) -> anyhow::Result<()> {
     let self_exe =
         std::env::current_exe().map_err(|e| anyhow::anyhow!("locating own executable: {e}"))?;
+    let decision_root = if rb_mcp::tools::full_toolset_enabled() {
+        tokio::task::spawn_blocking(|| {
+            let cwd = std::env::current_dir().ok()?;
+            let root = rb_config::anchor_verify::project_root(&cwd, Duration::from_secs(2));
+            if !cwd.starts_with(&root) {
+                return None;
+            }
+            DecisionRoot::open(&root).ok().map(Arc::new)
+        })
+        .await?
+    } else {
+        None
+    };
     let client = connect_or_start(
         socket_path,
         db_path,
@@ -287,7 +315,7 @@ pub async fn run_mcp(
         .await;
     });
 
-    let proxy = ClientProxy::new(
+    let mut proxy = ClientProxy::new(
         client,
         socket_path.to_path_buf(),
         db_path.to_path_buf(),
@@ -295,6 +323,7 @@ pub async fn run_mcp(
         self_exe,
         startup_timeout,
     );
+    proxy.decision_root = decision_root;
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     serve_stdio_with_buffer(stdin, stdout, proxy, buffer)
@@ -478,6 +507,14 @@ mod tests {
             std::env::current_exe().unwrap(),
             Duration::from_secs(5),
         );
+        let rejection = proxy
+            .call(Request::Decision(Decision::Get {
+                choice_key: "db".into(),
+            }))
+            .await;
+        assert!(
+            matches!(rejection, Err(rb_types::Error::InvalidArgument(msg)) if msg.contains("upgrade"))
+        );
         for human_curated in [false, true] {
             let result = proxy
                 .call(Request::Update {
@@ -496,6 +533,138 @@ mod tests {
         let _ = server.await;
         assert!(matches!(response, Ok(Response::Pong { .. })));
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    async fn decision_peer(
+        listener: &tokio::net::UnixListener,
+        legacy: bool,
+    ) -> tokio::net::UnixStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_json(&mut stream).await.unwrap();
+        let mut capabilities = vec![rb_proto::CAP_ANCHORS];
+        if !legacy {
+            capabilities.push(rb_proto::CAP_AGENT_DECISIONS);
+        }
+        write_json(
+            &mut stream,
+            serde_json::json!({
+                "contract_version":rb_proto::CONTRACT_VERSION, "ok":true, "message":null,
+                "capabilities":capabilities,
+            }),
+        )
+        .await;
+        stream
+    }
+
+    async fn expect_ping(stream: &mut tokio::net::UnixStream) {
+        assert_eq!(read_json(stream).await.unwrap()["op"], "Ping");
+        write_json(stream, serde_json::json!({
+            "result":"Pong", "contract_version":rb_proto::CONTRACT_VERSION, "recall_channels":null
+        })).await;
+    }
+
+    fn decision_write(content: &str) -> Request {
+        rb_mcp::build_request(
+            "decision_write",
+            &serde_json::json!({
+                "choice_key":"database/production", "request_id":"db:1", "file":"db.rs:1",
+                "content":content, "rationale":"Transactional writes"
+            }),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn decision_write_reuses_hashed_frame_on_send_failure_but_not_a_lost_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let socket = dir.path().join("reconnect.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let file = root.join("db.rs");
+        std::fs::write(&file, "abc").unwrap();
+        let peer = tokio::spawn(async move {
+            let mut initial = decision_peer(&listener, false).await;
+            // The oversized request must leave this connection usable.
+            expect_ping(&mut initial).await;
+            drop(initial);
+            let mut retry = decision_peer(&listener, false).await;
+            std::fs::remove_file(file).unwrap();
+            let frame = read_json(&mut retry).await.unwrap();
+            assert_eq!(frame["op"], "Decision");
+            assert_eq!(frame["request_id"], "db:1");
+            let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert_eq!(frame["file"]["file_hash"], digest);
+            assert_eq!(frame["file"]["range_hash"], digest);
+            assert!(!frame.to_string().contains("\"abc\""));
+            drop(retry); // committed, response lost
+            expect_ping(&mut decision_peer(&listener, false).await).await;
+        });
+        let mut proxy = ClientProxy {
+            client: Some(
+                Client::connect(&socket, rb_types::Namespace::Global)
+                    .await
+                    .unwrap(),
+            ),
+            socket_path: socket,
+            db_path: dir.path().join("unused.db"),
+            namespace: rb_types::Namespace::Global,
+            self_exe: std::env::current_exe().unwrap(),
+            startup_timeout: Duration::from_secs(2),
+            decision_root: Some(Arc::new(DecisionRoot::open(&root).unwrap())),
+        };
+        let oversized = proxy
+            .call(decision_write(&"x".repeat(rb_proto::MAX_FRAME_BYTES)))
+            .await;
+        assert!(
+            matches!(oversized, Err(rb_types::Error::InvalidArgument(msg)) if msg.contains("frame"))
+        );
+        assert!(matches!(
+            proxy.call(Request::Ping).await,
+            Ok(Response::Pong { .. })
+        ));
+        let err = proxy.call(decision_write("PostgreSQL")).await.unwrap_err();
+        assert!(matches!(err, rb_types::Error::Io(_)), "{err}");
+        assert!(proxy.client.is_none(), "lost reply invalidates the stream");
+        assert!(matches!(
+            proxy.call(Request::Ping).await,
+            Ok(Response::Pong { .. })
+        ));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn decision_read_rechecks_capability_on_reconnect_without_breaking_legacy_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("read.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let peer = tokio::spawn(async move {
+            let mut stream = decision_peer(&listener, false).await;
+            assert_eq!(read_json(&mut stream).await.unwrap()["action"], "get");
+            drop(stream);
+            expect_ping(&mut decision_peer(&listener, true).await).await;
+        });
+        let mut proxy = ClientProxy::new(
+            Client::connect(&socket, rb_types::Namespace::Global)
+                .await
+                .unwrap(),
+            socket,
+            dir.path().join("unused.db"),
+            rb_types::Namespace::Global,
+            std::env::current_exe().unwrap(),
+            Duration::from_secs(2),
+        );
+        let err = proxy
+            .call(Request::Decision(rb_types::Decision::Get {
+                choice_key: "db".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, rb_types::Error::InvalidArgument(msg) if msg.contains("upgrade")));
+        assert!(matches!(
+            proxy.call(Request::Ping).await,
+            Ok(Response::Pong { .. })
+        ));
+        peer.await.unwrap();
     }
 
     #[tokio::test]
@@ -521,6 +690,7 @@ mod tests {
             namespace: rb_types::Namespace::Global,
             self_exe: std::env::current_exe().unwrap(),
             startup_timeout: Duration::from_millis(100),
+            decision_root: None,
         };
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(3), proxy.call(Request::Ping)).await;
@@ -551,6 +721,14 @@ mod tests {
                 filter: rb_types::RecallFilter::default(),
             },
             Request::Get { id: id() },
+            Request::Decision(rb_types::Decision::Get {
+                choice_key: "db".into(),
+            }),
+            Request::Decision(rb_types::Decision::Impact {
+                source_id: id(),
+                after: None,
+                limit: 50,
+            }),
             Request::List {
                 min_importance: None,
                 limit: 10,
@@ -562,6 +740,7 @@ mod tests {
             assert!(retry_safe_after_send(&req), "read-only must retry: {req:?}");
         }
         for req in [
+            decision_write("PostgreSQL"),
             Request::Remember {
                 choice_key: None,
                 request_id: None,

@@ -18,6 +18,36 @@ pub(crate) fn call_id(raw: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Split a lowercased host tool name at the server boundary, not at the last
+/// underscore: both the server name and the operation can contain underscores.
+pub fn rusty_brain_operation(name: &str) -> Option<&str> {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((server, op)) = rest.split_once("__") {
+            let server = server.strip_prefix("plugin_tools_").unwrap_or(server);
+            return matches!(server, "rusty-brain" | "rusty_brain" | "rustybrain").then_some(op);
+        }
+        return rest.strip_prefix("rusty_brain_");
+    }
+    ["rusty-brain", "rusty_brain", "rustybrain"]
+        .into_iter()
+        .find_map(|server| name.strip_prefix(server)?.strip_prefix(['.', ':', '_']))
+}
+
+/// A failure or clipping signal at any layer vetoes lookup attribution.
+pub fn valid_lookup_result(value: &serde_json::Value) -> bool {
+    ["is_error", "isError", "truncated", "isTruncated", "is_truncated", "partial"]
+        .iter().all(|key| value.get(key).is_none_or(|flag| flag == false))
+        && ["success", "complete", "content_complete"]
+            .iter().all(|key| value.get(key).is_none_or(|flag| flag == true))
+        && ["exitCode", "exit_code"]
+            .iter().all(|key| value.get(key).is_none_or(|code| code == 0))
+        && ["error", "abstained"]
+            .iter().all(|key| value.get(key).is_none_or(serde_json::Value::is_null))
+        && value["meta"]["truncation"].is_null()
+        // A wrapper cannot also claim to be a current decision projection.
+        && ["holder", "choice_key", "reason", "status"].iter().all(|key| value.get(key).is_none())
+}
+
 /// A captured hook event, normalized across every supported CLI. Unknown or
 /// unparseable events MUST map to [`HookEvent::Other`] (never an error/panic).
 #[derive(Debug, Clone, PartialEq, Eq)]

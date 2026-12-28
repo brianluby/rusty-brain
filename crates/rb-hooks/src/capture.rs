@@ -11,7 +11,9 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use rb_agents::{DaemonClient, KeyedCapture};
+use rb_agents::{
+    rusty_brain_operation, valid_lookup_result as valid_result, DaemonClient, KeyedCapture,
+};
 use rb_agents::{HookResult, InjectionEvent};
 use rb_types::{MemoryId, MemoryType};
 
@@ -400,13 +402,18 @@ pub async fn post_tool_use(
     // Read set (openspec `session-read-set`): the memories a rusty-brain
     // lookup returned to the agent. Ids only. A harness that does not report
     // tool results to hooks simply contributes nothing here.
-    if let Some(operation) = memory_read_tool(tool_name) {
-        scratch.record_reads(
-            scratch::ReadChannel::Recalled,
-            tool_result_memory_ids(operation, tool_response),
-        );
-        // Neither failed nor successful lookup bodies belong in scratch.
-        return continue_only();
+    if let Some(operation) = rusty_brain_operation(&tool_name.to_ascii_lowercase()) {
+        if let Some(read) = memory_read_tool(operation) {
+            scratch.record_reads(
+                scratch::ReadChannel::Recalled,
+                tool_result_memory_ids(read, tool_response),
+            );
+            return continue_only();
+        }
+        // A receipt, conflict or inspection is not session activity, even on error.
+        if matches!(operation, "decision_write" | "decision_impact" | "history") {
+            return continue_only();
+        }
     }
     // Redact BEFORE persisting so no secret ever reaches the scratch file, and
     // batch the whole event into ONE scratch write round — a multi-file
@@ -471,28 +478,12 @@ enum MemoryReadTool {
     Recall,
     Get,
     Context,
+    DecisionGet,
 }
 
-/// Recognise a rusty-brain recall, get or context tool under any harness's
-/// naming (`mcp__rusty-brain__recall`, `rusty_brain.get`, a plugin-prefixed
-/// variant). Anything else, including rusty-brain's write tools, is `None`.
-fn memory_read_tool(tool_name: &str) -> Option<MemoryReadTool> {
-    let name = tool_name.to_ascii_lowercase();
-    let (server, operation) = if let Some(operation) = name
-        .strip_prefix("mcp__rusty_brain_")
-        .filter(|op| !op.starts_with('_'))
-    {
-        ("rusty_brain", operation)
-    } else if let Some(rest) = name.strip_prefix("mcp__") {
-        let (server, op) = rest.split_once("__")?;
-        (server.strip_prefix("plugin_tools_").unwrap_or(server), op)
-    } else {
-        name.rsplit_once(['.', ':', '_'])?
-    };
-    if !matches!(server, "rusty-brain" | "rusty_brain" | "rustybrain") {
-        return None;
-    }
+fn memory_read_tool(operation: &str) -> Option<MemoryReadTool> {
     match operation {
+        "decision_get" => Some(MemoryReadTool::DecisionGet),
         "recall" => Some(MemoryReadTool::Recall),
         "get" => Some(MemoryReadTool::Get),
         "context" => Some(MemoryReadTool::Context),
@@ -502,10 +493,17 @@ fn memory_read_tool(tool_name: &str) -> Option<MemoryReadTool> {
 
 fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) -> Vec<String> {
     // Validate the entire response before making the one scratch update.
+    if !serde_json::to_vec(value).is_ok_and(|v| v.len() <= 256 * 1024) {
+        return Vec::new();
+    }
+    if operation == MemoryReadTool::DecisionGet {
+        return decision_read(value)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+    }
     let mut ids = Vec::new();
-    if !serde_json::to_vec(value).is_ok_and(|v| v.len() <= 256 * 1024)
-        || !decode_result(operation, value, &mut ids, 0)
-    {
+    if !decode_result(operation, value, &mut ids, 0) {
         return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
@@ -515,26 +513,84 @@ fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) 
         .collect()
 }
 
-fn valid_result(value: &serde_json::Value) -> bool {
-    [
-        "is_error",
-        "isError",
-        "truncated",
-        "isTruncated",
-        "is_truncated",
-        "partial",
-    ]
-    .iter()
-    .all(|key| value.get(key).is_none_or(|flag| flag == false))
-        && ["success", "complete", "content_complete"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(|flag| flag == true))
-        && ["exitCode", "exit_code"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(|code| code == 0))
-        && ["error", "abstained"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(serde_json::Value::is_null))
+/// Claude supplies JSON text; OMP may also supply a structured view and a
+/// fenced copy. They must describe exactly one complete current projection.
+fn decision_read(value: &serde_json::Value) -> Option<MemoryId> {
+    use rb_types::{DecisionCurrent, DecisionStatus};
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    fn text_view(text: &str) -> Option<DecisionCurrent> {
+        let text = text.trim();
+        let json = match text.strip_prefix("```json\n") {
+            Some(body) => body.strip_suffix("\n```")?,
+            None => text,
+        };
+        // Struct deserialization also accepts positional arrays. Only an object
+        // names the returned fields; decode it directly to detect duplicate IDs.
+        if !json.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(json).ok()
+    }
+
+    fn structured_view(view: &Value) -> Option<DecisionCurrent> {
+        view.as_object()?;
+        DecisionCurrent::deserialize(view).ok()
+    }
+
+    fn block_view(block: &Value) -> Option<DecisionCurrent> {
+        if block.get("structuredContent").is_some() || block.get("content").is_some() {
+            return None;
+        }
+        text_view(text_block(block)?.as_str()?)
+    }
+
+    let current = if let Some(text) = value.as_str() {
+        text_view(text)?
+    } else if value.get("holder").is_some() {
+        structured_view(value)?
+    } else if value.get("text").is_some() {
+        block_view(value)?
+    } else {
+        if !valid_result(value)
+            || ["memory", "results", "stable", "important", "recent"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+        {
+            return None;
+        }
+        let mut view = match value.get("structuredContent") {
+            Some(structured) => Some(structured_view(structured)?),
+            None => None,
+        };
+        if let Some(content) = value
+            .get("content")
+            .or_else(|| value.is_array().then_some(value))
+        {
+            let blocks = content.as_array()?;
+            if blocks.is_empty() {
+                return None;
+            }
+            for block in blocks {
+                let parsed = block_view(block)?;
+                if let Some(expected) = &view {
+                    if *expected != parsed {
+                        return None;
+                    }
+                } else {
+                    view = Some(parsed);
+                }
+            }
+        }
+        view?
+    };
+    let holder = current.holder?;
+    (current.status == DecisionStatus::Available
+        && current.reason.is_none()
+        && current.choice_key == holder.choice_key
+        && rb_types::normalize_choice_key(&current.choice_key).ok()? == current.choice_key)
+        .then_some(holder.id)
 }
 
 fn decode_result(
@@ -621,6 +677,7 @@ fn decode_result(
         true
     };
     match operation {
+        MemoryReadTool::DecisionGet => false, // validated as a single projection by decision_read
         MemoryReadTool::Get => value.get("memory").is_some_and(add),
         MemoryReadTool::Recall => value["results"].as_array().is_some_and(|rows| {
             rows.iter()
@@ -662,7 +719,7 @@ fn correction_notice(notice: &str) -> Option<()> {
 fn rendered_ids(operation: MemoryReadTool, text: &str, ids: &mut Vec<MemoryId>) -> Option<()> {
     use rb_tokens::context::{DETAIL_POINTER, UNTRUSTED_PREAMBLE};
     match operation {
-        MemoryReadTool::Get => return None,
+        MemoryReadTool::Get | MemoryReadTool::DecisionGet => return None,
         MemoryReadTool::Context => {
             let preparation = text.trim().strip_prefix(UNTRUSTED_PREAMBLE.trim_start())?;
             let (notice, body) =
@@ -5908,7 +5965,9 @@ mod tests {
         for key in ["accepted", "rejected"] {
             for name in names[key].as_array().unwrap() {
                 assert_eq!(
-                    memory_read_tool(name.as_str().unwrap()).is_some(),
+                    rusty_brain_operation(&name.as_str().unwrap().to_ascii_lowercase())
+                        .and_then(memory_read_tool)
+                        .is_some(),
                     key == "accepted",
                     "{name}"
                 );
@@ -5930,6 +5989,216 @@ mod tests {
         ] {
             assert!(tool_result_memory_ids(MemoryReadTool::Context, &partial.into()).is_empty());
         }
+    }
+
+    const DECISION_GET: &str = include_str!("../tests/fixtures/decision-get-v1.json");
+
+    #[tokio::test]
+    async fn decision_lookup_adapters_recall_only_the_disputed_holder_without_creating_activity() {
+        use rb_agents::AgentId;
+        use serde_json::json;
+        let current: serde_json::Value = serde_json::from_str(DECISION_GET).unwrap();
+        let id = "f0cce436-d97f-4efe-abc1-63bee3cf4e12";
+        let decoy = "2b928ff4-0c67-4e18-ab96-ef20271ff702";
+        let block = json!({"type":"text","text":current.to_string()});
+        let fenced = json!({"type":"text","text":format!("```json\n{DECISION_GET}\n```")});
+        for (agent, event) in [
+            (
+                AgentId::ClaudeCode,
+                json!({"hook_event_name":"PostToolUse","tool_name":"mcp__rusty-brain__decision_get","tool_use_id":decoy,"tool_input":{"choice_key":"Database/Production"},"tool_response":DECISION_GET}),
+            ),
+            (
+                AgentId::Omp,
+                json!({"type":"tool_result","tool_name":"mcp__rusty_brain_decision_get","tool_input":{},"tool_response":{"is_error":false,"content":[block,fenced],"structuredContent":current}}),
+            ),
+            (
+                AgentId::Omp,
+                json!({"type":"tool_result","tool_name":"rusty_brain_decision_get","tool_input":{},"tool_response":{"is_error":false,"content":[block]}}),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let scratch = scratch_at(tmp.path());
+            scratch.record_reads(scratch::ReadChannel::Injected, [id.to_string()]);
+            let ctx = rb_agents::agent_for(agent).parse_input(&event);
+            crate::dispatch::dispatch(agent, None, Some(&scratch), &ctx).await;
+            let data = scratch.read();
+            assert_eq!(data.read_clock, 2, "one read per result, {agent:?}");
+            assert_eq!(read_ids(&scratch, scratch::ReadChannel::Recalled), [id]);
+            assert!(build_session_summary(&data, &TranscriptDigest::default()).is_none());
+            let raw = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
+            for private in [
+                decoy,
+                "database/production",
+                "PostgreSQL",
+                "migration constraints",
+                "src/db.rs",
+            ] {
+                assert!(!raw.contains(private));
+            }
+            // Even after newer injections fill scratch, recalled IDs lead the bounded selection.
+            scratch.record_reads(
+                scratch::ReadChannel::Injected,
+                std::iter::once(id.to_string())
+                    .chain((0..500).map(|_| MemoryId::new().to_string())),
+            );
+            let data = scratch.read();
+            assert_eq!(data.read_set.len(), 500);
+            let targets = data.link_targets();
+            assert_eq!(targets.len(), 50);
+            assert_eq!(targets[0], id);
+        }
+    }
+
+    #[test]
+    fn decision_lookup_accepts_a_generic_holder_and_requires_an_object() {
+        use serde_json::{json, Value};
+        let mut current: Value = serde_json::from_str(DECISION_GET).unwrap();
+        current["holder"]["memory_type"] = json!("Insight");
+        current["holder"]["contested"] = json!(false);
+        current["holder"]["context"] = json!("");
+        let id = "f0cce436-d97f-4efe-abc1-63bee3cf4e12";
+        let operation = MemoryReadTool::DecisionGet;
+        assert_eq!(tool_result_memory_ids(operation, &current), [id]);
+        assert_eq!(
+            tool_result_memory_ids(operation, &json!({"structuredContent":current})),
+            [id]
+        );
+        let sequence = json!(["available", "database/production", current["holder"], null]);
+        // All values are valid and in wire declaration order, but no field is named.
+        let h = &current["holder"];
+        current["holder"] = json!([
+            h["id"],
+            h["choice_key"],
+            h["memory_type"],
+            h["content"],
+            h["context"],
+            h["confidence"],
+            h["trust_class"],
+            h["human_curated"],
+            h["origin_user"],
+            h["origin_host"],
+            h["origin_agent"],
+            h["origin_source"],
+            h["origin_channel"],
+            h["session_id"],
+            h["anchors"],
+            h["source_status"],
+            h["observations"],
+            h["contested"],
+            h["dependency_review"]
+        ]);
+        for malformed in [sequence, current] {
+            assert!(tool_result_memory_ids(operation, &json!(malformed.to_string())).is_empty());
+            assert!(
+                tool_result_memory_ids(operation, &json!({"structuredContent":malformed}))
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_lookup_rejects_partial_inconsistent_and_non_read_results() {
+        use serde_json::{json, Value};
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        let current: Value = serde_json::from_str(DECISION_GET).unwrap();
+        let id = &current["holder"]["id"];
+        let block = json!({"type":"text","text":DECISION_GET});
+        let mut other = current.clone();
+        other["holder"]["id"] = current["holder"]["session_id"].clone();
+        let other_block = json!({"type":"text","text":other.to_string()});
+        let mut responses = vec![
+            json!({"status":"absent","choice_key":"database/production","holder":null}),
+            json!({"status":"restricted","choice_key":"database/production","reason":"quarantined","holder":null}),
+            json!({"status":"available","choice_key":"database/production","holder":{"id":id,"choice_key":"database/production"}}),
+            json!({"structuredContent":current,"content":[other_block]}),
+            json!({"structuredContent":current,"content":[block],"holder":other["holder"]}),
+            json!({"structuredContent":current,"status":"restricted"}),
+            json!({"structuredContent":current,"type":"text","text":other.to_string()}),
+            json!({"structuredContent":current,"holder":other["holder"]}),
+            json!({"type":"text","text":DECISION_GET,"holder":other["holder"]}),
+            json!({"content":[{"type":"text","text":DECISION_GET,"status":"absent"}]}),
+            json!(DECISION_GET.replacen("\"status\":", "\"status\":\"restricted\",\"status\":", 1)),
+            json!(DECISION_GET.replacen(
+                "\"id\":",
+                "\"id\":\"2b928ff4-0c67-4e18-ab96-ef20271ff702\",\"id\":",
+                1
+            )),
+            json!({"structuredContent":current,"content":[block],"isError":true,"is_error":false}),
+            json!({"structuredContent":current,"content":[block],"partial":true}),
+            json!({"structuredContent":current,"content":[{"type":"text","text":"not JSON"}]}),
+            json!({"content":[block,other_block]}),
+            json!({"content":[block,{"type":"text","text":DECISION_GET,"truncated":true}]}),
+            json!({"content":[block,{"type":"text","text":"{\"status\":"}]}),
+            json!({"memory":{"id":id}}),
+            json!({"id":id,"replay":true}),
+        ];
+        for (key, value) in [
+            ("status", json!("restricted")),
+            ("status", json!("absent")),
+            ("holder", Value::Null),
+            ("choice_key", json!("wrong")),
+            ("reason", json!("restricted")),
+            ("error", json!("failed")),
+        ] {
+            let mut bad = current.clone();
+            bad[key] = value;
+            responses.push(bad);
+        }
+        for (key, value) in [
+            ("id", json!("invalid")),
+            ("partial", json!(true)),
+            ("choice_key", json!("other")),
+            ("content", json!("x".repeat(256 * 1024))),
+        ] {
+            let mut bad = current.clone();
+            bad["holder"][key] = value;
+            responses.push(bad);
+        }
+        let mut incomplete = current.clone();
+        incomplete["holder"]
+            .as_object_mut()
+            .unwrap()
+            .remove("origin_user");
+        responses.push(incomplete);
+        let mut conflicting = current.clone();
+        conflicting["holder"]["contested"] = json!(false);
+        responses.push(json!({"structuredContent":conflicting,"content":[block]}));
+        let mut noncanonical = current.clone();
+        noncanonical["choice_key"] = json!("Bad_Key");
+        noncanonical["holder"]["choice_key"] = json!("Bad_Key");
+        responses.push(noncanonical);
+        for (index, response) in responses.iter().enumerate() {
+            post_tool_use(
+                Some(&scratch),
+                Some("call"),
+                "mcp__rusty_brain_decision_get",
+                &json!({}),
+                response,
+            )
+            .await;
+            assert_eq!(scratch.read().read_clock, 0, "case {index}");
+        }
+        for (tool, response) in [
+            (
+                "rusty_brain.decision_write",
+                json!({"id":id,"replay":false}),
+            ),
+            (
+                "mcp__rusty-brain__decision_write",
+                json!({"isError":true,"error":"choice_key_conflict","holder_id":id}),
+            ),
+            (
+                "mcp__rusty_brain_decision_impact",
+                json!({"source_id":id,"items":[{"id":id}]}),
+            ),
+            ("rusty_brain.history", json!({"target":{"id":id}})),
+        ] {
+            post_tool_use(Some(&scratch), Some("call"), tool, &json!({}), &response).await;
+        }
+        let data = scratch.read();
+        assert!(data.read_set.is_empty());
+        assert!(build_session_summary(&data, &TranscriptDigest::default()).is_none());
     }
 
     #[test]
@@ -5964,7 +6233,11 @@ mod tests {
             ("rusty-brain_get", MemoryReadTool::Get),
             ("RustyBrain:Context", MemoryReadTool::Context),
         ] {
-            assert_eq!(memory_read_tool(name), Some(tool), "{name}");
+            assert_eq!(
+                rusty_brain_operation(&name.to_ascii_lowercase()).and_then(memory_read_tool),
+                Some(tool),
+                "{name}"
+            );
         }
         for name in [
             "mcp__rusty-brain__remember",
@@ -5978,7 +6251,11 @@ mod tests {
             "Bash",
             "",
         ] {
-            assert_eq!(memory_read_tool(name), None, "{name}");
+            assert_eq!(
+                rusty_brain_operation(&name.to_ascii_lowercase()).and_then(memory_read_tool),
+                None,
+                "{name}"
+            );
         }
     }
 

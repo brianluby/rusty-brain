@@ -29,7 +29,9 @@ pub use claude_code::ClaudeCodeCli;
 pub use cli::{agent_for, AgentCli, AgentId};
 pub use codex::CodexCli;
 pub use daemon::{spawn_anchor_verify, AutoStart, DaemonClient, KeyedCapture};
-pub use event::{HookContext, HookEvent, HookResult, InjectionEvent};
+pub use event::{
+    rusty_brain_operation, valid_lookup_result, HookContext, HookEvent, HookResult, InjectionEvent,
+};
 pub use gemini::GeminiCli;
 pub use install::{
     AgentInstaller, HookFragment, InstallScope, ManagedFile, ManagedTextBlock, SENTINEL,
