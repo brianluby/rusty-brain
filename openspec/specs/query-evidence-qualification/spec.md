@@ -42,9 +42,13 @@ Linear recall SHALL exclude incompatible alternatives and incidental topical ove
 - **THEN** each returns only its own policy in every ordering, without changing the result based on the previous turn
 - **AND** a relevant session-only answer remains eligible when it is the sole supporting evidence
 
-#### Scenario: Multiple useful rows and disputes
-- **WHEN** five complementary deployment requirements compete with chatter, or two active opposing instructions match the same request
-- **THEN** the first returns all five requirements without extras, and the second returns both contested IDs with their warning and no obsolete predecessor
+#### Scenario: Multiple useful rows
+- **WHEN** five complementary deployment requirements compete with chatter and the requested result limit is at least five
+- **THEN** the result contains all five requirements without extras
+
+#### Scenario: Disputed instructions
+- **WHEN** two active opposing instructions match the same request and the requested result limit is at least two
+- **THEN** the result contains both contested IDs with their warning and no obsolete predecessor
 
 ### Requirement: Preserve operational boundaries
 Qualification SHALL preserve eligibility, filter semantics, pending evidence annotations, audit validity and reason precedence across supported transports. It MUST NOT add model calls, change the configured best-survivor threshold, use a second per-row score bar after that gate, or apply Linear rules to rank fusion.
