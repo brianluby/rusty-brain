@@ -5,22 +5,15 @@ use assert_cmd::cargo::cargo_bin;
 use rb_store::{SqliteStore, Store};
 use rb_types::{MemoryNote, MemoryType, Namespace};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct DaemonCleanup(PathBuf);
-
-impl Drop for DaemonCleanup {
-    fn drop(&mut self) {
-        let pidfile = self.0.with_extension("pid");
-        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
-            let _ = Command::new("kill").args(["-9", pid.trim()]).status();
-        }
-    }
-}
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+use daemon_cleanup::DaemonCleanup;
 
 struct ServeCleanup(Child);
 
@@ -278,6 +271,78 @@ fn autostarted_daemon_remains_usable_after_the_starting_cli_exits() {
         String::from_utf8_lossy(&second.stderr)
     );
     drop(cleanup);
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("pid").exists());
+}
+
+#[test]
+fn background_anchor_pass_never_restarts_a_vanished_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/daemon.sock");
+    let db = dir.path().join("memory.db");
+    let _cleanup = DaemonCleanup(socket.clone());
+    let mut command = cli(
+        &cargo_bin("rusty-brain"),
+        &socket,
+        &db,
+        dir.path(),
+        dir.path(),
+    );
+    command.args(["anchors", "verify", "--no-autostart"]);
+    let (out, _) = run_before_deadline(command, Duration::from_secs(5));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("connecting to daemon"));
+    assert!(!socket.exists() && !db.exists());
+}
+
+#[test]
+fn manual_verification_autostarts_and_unwinding_stops_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/daemon.sock");
+    let db = dir.path().join("memory.db");
+    let panic = std::panic::catch_unwind(|| {
+        let _cleanup = DaemonCleanup(socket.clone());
+        let mut command = cli(
+            &cargo_bin("rusty-brain"),
+            &socket,
+            &db,
+            dir.path(),
+            dir.path(),
+        );
+        command.args(["anchors", "verify"]);
+        let (out, _) = run_before_deadline(command, Duration::from_secs(10));
+        assert!(out.status.success() && socket.exists(), "{out:?}");
+        panic!("simulated test failure");
+    });
+    assert_eq!(
+        panic.unwrap_err().downcast_ref::<&str>(),
+        Some(&"simulated test failure")
+    );
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("pid").exists());
+}
+
+#[test]
+fn teardown_does_not_signal_an_unlocked_stale_pidfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/daemon.sock");
+    let other = dir.path().join("runtime/other.sock");
+    let _cleanup = DaemonCleanup(other.clone());
+    let mut command = cli(
+        &cargo_bin("rusty-brain"),
+        &other,
+        &dir.path().join("memory.db"),
+        dir.path(),
+        dir.path(),
+    );
+    command.arg("status");
+    assert!(run_before_deadline(command, Duration::from_secs(10))
+        .0
+        .status
+        .success());
+    std::fs::copy(other.with_extension("pid"), socket.with_extension("pid")).unwrap();
+    drop(DaemonCleanup(socket));
+    assert!(std::os::unix::net::UnixStream::connect(other).is_ok());
 }
 
 #[cfg(unix)]

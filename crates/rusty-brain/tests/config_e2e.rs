@@ -22,16 +22,13 @@ use std::time::Duration;
 
 #[path = "support/abstention.rs"]
 mod abstention;
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+use daemon_cleanup::DaemonCleanup;
 
 #[tokio::test]
 async fn abstain_threshold_auto_start() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            kill_daemon(&self.0);
-        }
-    }
-    abstention::run_cases(|_, socket| Cleanup(socket.to_owned()), false).await;
+    abstention::run_cases(|_, socket| DaemonCleanup(socket.to_owned()), false).await;
 }
 
 /// Write `text` as the config file under `confdir` (an XDG_CONFIG_HOME root).
@@ -41,20 +38,12 @@ fn write_config(confdir: &Path, text: &str) {
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
 
-/// Best-effort SIGKILL of the daemon that owns `socket` (via its pidfile),
-/// so tests do not leave orphan daemons behind.
-fn kill_daemon(socket: &Path) {
-    let pidfile = socket.with_extension("pid");
-    if let Ok(pid) = std::fs::read_to_string(&pidfile) {
-        let _ = Command::new("kill").args(["-9", pid.trim()]).status();
-    }
-}
-
 /// A `rusty-brain` invocation with config-file-only daemon knobs: an isolated
 /// XDG_CONFIG_HOME and every relevant override env var removed.
 fn cli(confdir: &Path) -> Command {
     let mut cmd = Command::new(cargo_bin("rusty-brain"));
     cmd.env("XDG_CONFIG_HOME", confdir)
+        .env("XDG_CACHE_HOME", confdir)
         .env_remove("RUSTY_BRAIN_SOCKET")
         .env_remove("RUSTY_BRAIN_DB")
         .env_remove("RUSTY_BRAIN_IDLE_TIMEOUT_SECS")
@@ -73,6 +62,7 @@ fn config_file_paths_drive_cli_and_auto_started_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let confdir = dir.path().join("xdg");
     let socket = dir.path().join("runtime").join("rb.sock");
+    let _cleanup = DaemonCleanup(socket.clone());
     let db = dir.path().join("rb.db");
     write_config(
         &confdir,
@@ -104,19 +94,16 @@ fn config_file_paths_drive_cli_and_auto_started_daemon() {
 
     // Both processes and the auto-started daemon agreed on the file paths:
     // the daemon bound the file socket and created the file db.
-    let socket_exists = socket.exists();
-    let db_exists = db.exists();
-    kill_daemon(&socket);
     assert!(
         ok,
         "recall through the config-file socket failed: status={:?} stdout={stdout}",
         recall.status
     );
     assert!(
-        socket_exists,
+        socket.exists(),
         "daemon must bind the config-file socket path"
     );
-    assert!(db_exists, "daemon must create the config-file db path");
+    assert!(db.exists(), "daemon must create the config-file db path");
 }
 
 // (2) The F20-class retirement proof: idle_timeout_secs reaches the
@@ -130,6 +117,7 @@ async fn idle_timeout_from_config_file_reaches_auto_started_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let confdir = dir.path().join("xdg");
     let socket = dir.path().join("runtime").join("rb.sock");
+    let _cleanup = DaemonCleanup(socket.clone());
     let db = dir.path().join("rb.db");
     write_config(
         &confdir,
@@ -161,7 +149,6 @@ async fn idle_timeout_from_config_file_reaches_auto_started_daemon() {
         client.ping().await
     }
     .await;
-    kill_daemon(&socket);
 
     assert!(
         result.is_err(),
