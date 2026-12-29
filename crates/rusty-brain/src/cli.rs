@@ -891,6 +891,9 @@ pub enum AnchorsCommand {
         /// Stop after this many milliseconds instead of the default 10000.
         #[arg(long, hide = true)]
         time_limit_ms: Option<u64>,
+        /// Background verification must not restart a stopped daemon.
+        #[arg(long, hide = true)]
+        no_autostart: bool,
     },
 }
 
@@ -977,7 +980,8 @@ mod tests {
             cli.command,
             Command::Anchors {
                 command: AnchorsCommand::Verify {
-                    time_limit_ms: None
+                    time_limit_ms: None,
+                    no_autostart: false,
                 }
             }
         ));
@@ -988,7 +992,8 @@ mod tests {
             cli.command,
             Command::Anchors {
                 command: AnchorsCommand::Verify {
-                    time_limit_ms: Some(250)
+                    time_limit_ms: Some(250),
+                    no_autostart: false,
                 }
             }
         ));

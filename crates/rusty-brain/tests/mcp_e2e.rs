@@ -3,9 +3,8 @@
 //! DeterministicProvider). Asserts a remembered memory is recalled through MCP.
 //! VOYAGE_API_KEY is cleared so CI never contacts a live embedding API.
 //!
-//! The adapter (`mcp`) child is reaped by `Reap`. The daemon it auto-starts is a
-//! detached grandchild on the tempdir socket; it is left to its idle timeout and
-//! is not owned here (matches `end_to_end.rs`).
+//! Stop the adapter before its detached daemon so the subscriber cannot restart
+//! it during teardown. The idle timeout only closes individual connections.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use assert_cmd::cargo::cargo_bin;
@@ -14,6 +13,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+use daemon_cleanup::DaemonCleanup;
 
 /// Hard upper bound on waiting for any single response. Daemon auto-start +
 /// offline embedding is sub-second locally; this just prevents a wedged adapter
@@ -140,12 +143,14 @@ fn mcp_remember_then_recall_round_trips() {
     // can create it with 0700; `tempfile::tempdir()` creates dirs with 0755,
     // which the daemon rejects for security (same pattern as end_to_end.rs).
     let socket = dir.path().join("runtime").join("rb.sock");
+    let daemon = DaemonCleanup(socket.clone());
     let db = dir.path().join("rb.db");
     let exe = cargo_bin("rusty-brain");
 
     // Launch the MCP adapter; it auto-starts the daemon on the temp socket+DB.
-    let mut child = Command::new(&exe)
+    let child = Command::new(&exe)
         .arg("mcp")
+        .env("XDG_CACHE_HOME", dir.path())
         .env("RUSTY_BRAIN_SOCKET", &socket)
         .env("RUSTY_BRAIN_DB", &db)
         // Isolate from any real user config file (C1): empty tempdir => defaults.
@@ -158,9 +163,9 @@ fn mcp_remember_then_recall_round_trips() {
         .spawn()
         .expect("spawn mcp adapter");
 
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let _reap = Reap(child);
+    let mut adapter = Reap(child);
+    let mut stdin = adapter.0.stdin.take().expect("child stdin");
+    let stdout = adapter.0.stdout.take().expect("child stdout");
     let rx = spawn_line_reader(stdout);
 
     // 1) initialize
@@ -232,9 +237,11 @@ fn mcp_remember_then_recall_round_trips() {
         "recalled content missing from MCP result; got: {recall_text}"
     );
 
-    // Close stdin so the adapter shuts down; the Reap guard kills/reaps the mcp
-    // child regardless. The detached daemon grandchild times out on its own.
     drop(stdin);
+    drop(adapter);
+    drop(daemon);
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("pid").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -704,6 +711,7 @@ async fn recall_delivery_agrees_across_cli_and_mcp() {
 fn mcp_call_succeeds_after_daemon_idle_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime").join("rb.sock");
+    let daemon = DaemonCleanup(socket.clone());
     let db = dir.path().join("rb.db");
     let exe = cargo_bin("rusty-brain");
 
@@ -711,8 +719,9 @@ fn mcp_call_succeeds_after_daemon_idle_timeout() {
     // list (C1), so the auto-started daemon still inherits the 1s idle timeout
     // when set as env. The config-file path for the same knob is proven in
     // config_e2e.rs.
-    let mut child = Command::new(&exe)
+    let child = Command::new(&exe)
         .arg("mcp")
+        .env("XDG_CACHE_HOME", dir.path())
         .env("RUSTY_BRAIN_SOCKET", &socket)
         .env("RUSTY_BRAIN_DB", &db)
         // Isolate from any real user config file (C1): empty tempdir => defaults.
@@ -726,9 +735,9 @@ fn mcp_call_succeeds_after_daemon_idle_timeout() {
         .spawn()
         .expect("spawn mcp adapter");
 
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let _reap = Reap(child);
+    let mut adapter = Reap(child);
+    let mut stdin = adapter.0.stdin.take().expect("child stdin");
+    let stdout = adapter.0.stdout.take().expect("child stdout");
     let rx = spawn_line_reader(stdout);
 
     send(
@@ -778,6 +787,9 @@ fn mcp_call_succeeds_after_daemon_idle_timeout() {
     );
 
     drop(stdin);
+    drop(adapter);
+    drop(daemon);
+    assert!(!socket.exists());
 }
 
 // W0.1 (F57): kill the daemon under a live adapter. The change subscriber must
@@ -789,11 +801,13 @@ fn mcp_call_succeeds_after_daemon_idle_timeout() {
 fn subscriber_recovers_after_daemon_restart_and_reports_status() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime").join("rb.sock");
+    let daemon = DaemonCleanup(socket.clone());
     let db = dir.path().join("rb.db");
     let exe = cargo_bin("rusty-brain");
 
-    let mut child = Command::new(&exe)
+    let child = Command::new(&exe)
         .arg("mcp")
+        .env("XDG_CACHE_HOME", dir.path())
         .env("RUSTY_BRAIN_SOCKET", &socket)
         .env("RUSTY_BRAIN_DB", &db)
         // Isolate from any real user config file (C1): empty tempdir => defaults.
@@ -806,9 +820,9 @@ fn subscriber_recovers_after_daemon_restart_and_reports_status() {
         .spawn()
         .expect("spawn mcp adapter");
 
-    let mut stdin = child.stdin.take().expect("child stdin");
-    let stdout = child.stdout.take().expect("child stdout");
-    let _reap = Reap(child);
+    let mut adapter = Reap(child);
+    let mut stdin = adapter.0.stdin.take().expect("child stdin");
+    let stdout = adapter.0.stdout.take().expect("child stdout");
     let rx = spawn_line_reader(stdout);
     let mut next_id = 100i64;
 
@@ -910,6 +924,10 @@ fn subscriber_recovers_after_daemon_restart_and_reports_status() {
     }
 
     drop(stdin);
+    drop(adapter);
+    drop(daemon);
+    assert!(!socket.exists(), "replacement daemon survived teardown");
+    assert!(!socket.with_extension("pid").exists());
 }
 
 #[tokio::test]

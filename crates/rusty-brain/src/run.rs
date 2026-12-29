@@ -318,15 +318,21 @@ async fn run_client(
     {
         anyhow::bail!("choices --conflicts requires a project namespace");
     }
-    let self_exe = std::env::current_exe().context("locating own executable")?;
     let started = std::time::Instant::now();
-    let verify_limit = match &command {
+    let (verify_limit, no_autostart) = match &command {
         Command::Anchors {
-            command: crate::cli::AnchorsCommand::Verify { time_limit_ms },
-        } => time_limit_ms
-            .map(std::time::Duration::from_millis)
-            .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
-        _ => std::time::Duration::MAX,
+            command:
+                crate::cli::AnchorsCommand::Verify {
+                    time_limit_ms,
+                    no_autostart,
+                },
+        } => (
+            time_limit_ms
+                .map(std::time::Duration::from_millis)
+                .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
+            *no_autostart,
+        ),
+        _ => (std::time::Duration::MAX, false),
     };
     if verify_limit.is_zero() {
         let report = crate::anchors::VerifyReport {
@@ -336,15 +342,27 @@ async fn run_client(
         println!("{}", crate::anchors::render(&report, json));
         return Ok(());
     }
-    let mut client = client::connect_or_start(
-        socket_path,
-        db_path,
-        namespace.clone(),
-        self_exe,
-        Some(client::client_identity("cli")),
-        startup_timeout.min(verify_limit),
-    )
-    .await
+    let timeout = startup_timeout.min(verify_limit);
+    let identity = Some(client::client_identity("cli"));
+    let mut client = if no_autostart {
+        tokio::time::timeout(
+            timeout,
+            rb_proto::Client::connect_with_identity(socket_path, namespace.clone(), identity),
+        )
+        .await
+        .context("deadline connecting to daemon")?
+    } else {
+        let self_exe = std::env::current_exe().context("locating own executable")?;
+        client::connect_or_start(
+            socket_path,
+            db_path,
+            namespace.clone(),
+            self_exe,
+            identity,
+            timeout,
+        )
+        .await
+    }
     .context("connecting to daemon")?;
 
     match command {
