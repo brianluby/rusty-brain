@@ -118,8 +118,8 @@ Implemented and test-covered (correctness is the primary coverage; see [Testing]
   active `contradicts` link (best-effort, never fails recall).
 - **A single-writer daemon** over SQLite WAL with a concurrent read pool, change
   notifications via an in-process broadcast, and auto-start from any client command.
-- **An MCP server** exposing **12 MCP tools** over stdio (six advertised by
-  default; all 12 remain directly routable).
+- **An MCP server** with 15 tools over stdio: six advertised by default,
+  six additional direct-call routes, and three opt-in decision tools.
 - **A CLI** for direct use and scripting.
 - **Activation and operations commands**: bounded project `init`/`import`,
   read-only `status`/`stats` plus `doctor`, and portable
@@ -194,6 +194,46 @@ Or build from source:
 cargo build --release
 # binaries: target/release/rusty-brain  (+ rusty-brain-hooks, rusty-brain-install)
 ```
+
+### Check a checkout before connecting agents
+
+Use a trusted current CLI by absolute path if the copy on `PATH` lacks these
+commands. A matching version string is not evidence of feature parity.
+
+```bash
+rusty-brain init --project                         # offline, not a seed import
+rusty-brain init --project --name team-api --compare ../other --previous-name old-api
+rusty-brain doctor --project --json                # inspect an existing service only
+```
+
+Preview distinguishes the effective project from detection without overrides,
+the committed identity from staged and local changes, and the prediction after
+manual commit. Supply up to 16 checkouts and 16 previous names. Equal names can
+share memory (including forks); different names can strand history. These are
+risks, not a search of your stored projects. Verify whether sharing is intended.
+Use separate protected stores, sockets and OS access for separate trust domains.
+
+`doctor --project` reports `ok`, `warn`, `fail`, `unknown` and `skipped` checks.
+A zero exit means **no hard failure**, not readiness. The audit runs trusted
+local Git probes, not binaries found on PATH. It checks private paths and, only
+for explicit or established project identity, makes one bounded same-user
+probe. An older daemon can report no coverage; that is not zero pending work.
+The deterministic provider is non-semantic. Remote enrichment can disclose
+content even with local embeddings. See [host checks](docs/AGENTS.md#troubleshooting).
+
+Before switching live scopes, verify recovery under each **original** namespace
+as described below. With overrides cleared, `rusty-brain init --project --apply
+--name team-api` creates only a missing `.rusty-brain.toml` at the verified Git
+worktree root. It neither replaces an existing file nor stages it. Review and
+commit the file yourself. Until committed it is pending, even if staged. Check
+again in each branch and linked worktree, restart MCP and check each hook launch
+context. Installation scope is separate. Neither project command moves memories,
+accepts a local pin or runs plain `init`.
+
+To back out, remove only the verified unchanged new untracked file; otherwise
+undo staging or revert the commit manually. Recheck resolution and restart clients.
+Use `--namespace old-api` on the original store for prior history. If publication
+was uncertain, inspect both the target and worktree before doing anything else.
 
 ### Use the CLI
 
@@ -292,6 +332,25 @@ rusty-brain restore --recovery "$BACKUP"
 rusty-brain recall "sqlite" --json
 ```
 
+**Before upgrading binaries on existing data:**
+
+1. Quiesce hosts, autostart clients, daemons and other SQLite users. Preserve
+   matching old executables and settings plus a verified, private, consistent
+   offline copy of the **whole** store including required sidecars. Never copy
+   just a live database file. Verify the old build on a disposable clone with
+   its own socket and DB. Stop if consistency or rollback is uncertain.
+2. Rehearse the new build on a different disposable copy. Normal startup can
+   migrate it; the backup reader accepts only checksum-contiguous schema prefixes
+   019–022. For older stores use the supported upgrade path on the copy first.
+   Do not assume the old binary can create or restore v2.
+3. With a supported schema, take a private v2 JSON backup per affected namespace.
+   With services stopped, rehearse both `restore --recovery FILE --dry-run` and
+   `restore --recovery FILE` on fresh isolated targets under the matching original
+   namespace and model. Check data, history and restrictions. One namespace or a
+   portable export cannot replace whole-store rollback. For rollback restore the
+   offline copy and its matching tools/settings, never run an old writer against
+   migrated state.
+
 **Choose the right copy.** `export` reads the active records in one local
 SQLite snapshot, without the daemon's ordinary list or message-size limits.
 Markdown is for reading and CSV is metadata only. `restore FILE` (or `-`)
@@ -358,6 +417,53 @@ From a project, `choices --conflicts` shows both answers only for keys held
 in the project and in global with different content. It does not read other
 projects. `--namespace global` names a **project** called `global`, not the
 global namespace; the comparison opens the global connection itself.
+
+**Evidence-backed decisions.** Use `decision get` for the exact current
+holder in this namespace, not a similarity search. A holder can be an ordinary
+keyed note. `absent` means the slot is vacant. `restricted` means occupied but
+not usable as guidance. For an `available` holder check `contested`,
+`dependency_review`, confidence, origin, and recorded evidence before relying
+on it. `history ID` shows the requested version's full rationale, stored
+anchor hashes and bounded lineage. Neither lookup verifies the files today.
+
+Example in a project with at least four lines in `db.rs` (uses `jq` to read
+the first receipt):
+
+```bash
+A=$(rusty-brain decision write Database/Production 'Use PostgreSQL' \
+  --rationale 'Needs transactions' --file db.rs:2-4 --request-id db-a --json | jq -er .id)
+rusty-brain decision get database/production --json
+rusty-brain decision write database/production 'Use SQLite' \
+  --rationale 'Single process' --file db.rs --request-id db-b --supersedes "$A" --json
+# A different request naming the old holder now fails with stale_plan:
+rusty-brain decision write database/production 'Use SQLite' \
+  --rationale 'Single process' --file db.rs --request-id db-stale --supersedes "$A" --json
+rusty-brain decision impact "$A" --limit 1 --json
+rusty-brain choices --choice-key database/production --json
+rusty-brain history "$A" --json
+```
+
+Use one regular file up to 5 MiB under the worktree root (current directory
+outside Git), without symlinks. Lines are inclusive and require UTF-8. A
+missing file or range fails the write. Unlike a generic supersede, replacement
+requires the expected UUID **and** matching key at commit, and cannot override
+curated, quarantined or low-confidence holders. On conflict, read the current
+holder again; don't clear its key to force a replacement.
+
+After a lost reply, retry with the same request ID, arguments and file bytes.
+The namespace's 30-day ledger is shared with `remember`. A replay identifies
+the original write, not the current owner. Changed evidence requires a new
+request after inspection. `decision impact` lists pending direct dependents of
+the **source UUID**, even after retirement. It includes snoozed warnings and
+never resolves them. Follow `next_after` with `--after` (default 50, maximum
+500 dependents per page); restart pagination if the relationships change.
+
+Restart the daemon and MCP host after upgrading. Decisions require both
+`agent_decisions` and `anchors` on protocol v5. Older v5 peers still handle
+ordinary operations; new decision calls refuse an old daemon. Rust consumers
+matching `Request` or `Response` exhaustively need to cover `Decision` and
+`DecisionCurrent`/`DecisionImpact`. No migration is needed. Downgrading the
+client does not undo a committed decision.
 
 **Content-hashed anchors.** A `--file` anchor (and every file anchor the
 session-end hook attaches to a summary) carries the SHA-256 of the file as it
@@ -544,14 +650,21 @@ good real-world recall. For meaningful semantic recall, configure a real provide
 | Voyage API | set `VOYAGE_API_KEY` | Remote HTTP embeddings (`voyage-3-lite`, dim 512). |
 | Local ONNX | build `--features local`, then set `RB_EMBED_BACKEND=local` | Downloads `all-MiniLM-L6-v2` (dim 384) on first use via `fastembed`, at a pinned Hugging Face revision with SHA-256-checked files; inputs truncate at 512 tokens. Loading fails closed on a hash mismatch. |
 
+A binary upgrade does **not** authorize a change of embedding space. Rehearse any
+provider switch separately on a disposable copy, obtain explicit approval for
+all affected projects and any network disclosure, and verify whole-store rollback
+first. Project coverage is not a whole-store completion check. A verified local
+cache does not prove model loading, inference or usefulness.
+
 The embedding dimension AND model identity are fixed at first daemon init and checked
 fail-closed on every startup (vector reads are length-checked too); switching
 providers — or models, even at the same dimension — against an existing database
-refuses to run rather than silently mix vector spaces. For a deliberate model or
-dimension swap, stop all daemons and unmanaged SQLite clients sharing the database
-and take a database backup. Restart with `rusty-brain serve --accept-model-change`
-(or use `RB_ACCEPT_MODEL_CHANGE=1` for auto-start), then unset the environment
-opt-in. Acceptance atomically replaces only the derived vector index and model/
+refuses to run rather than silently mix vector spaces. Prefer rehearsing local
+MiniLM separately before considering remote disclosure. For an approved switch,
+quiesce all clients, daemons and unmanaged SQLite users as above. After verifying
+rollback, explicitly start once with `rusty-brain serve --accept-model-change`.
+Clear any `RB_ACCEPT_MODEL_CHANGE` opt-in before ordinary use. Acceptance
+atomically replaces only the derived vector index and model/
 dimension markers, preserving memory IDs, authored state, anchors, links and history.
 Run `rusty-brain reembed` repeatedly until **scanned=0**; skipped rows remain pending
 and need their underlying error fixed before retrying. Recall can be incomplete
@@ -583,15 +696,27 @@ MCP-capable agent at it as a stdio server, for example:
 }
 ```
 
-It implements twelve tools. By default `tools/list` advertises the six-tool
+It implements fifteen tools. By default `tools/list` advertises the six-tool
 token-economy subset the model pays for every turn: `remember`, `recall`,
 `get`, `context`, `update`, and `memory_feedback` (report whether a recalled
-memory was `helpful`/`wrong`/`stale`, nudging its trust prior). The remaining
-six — `list`, `graph`, `link` (e.g. mark one memory as contradicting another),
+memory was `helpful`/`wrong`/`stale`, nudging its trust prior). Six more
+— `list`, `graph`, `link` (e.g. mark one memory as contradicting another),
 `delete`, `history` (bounded decision timeline plus the target's full stored
 source/evidence detail, identical to CLI JSON), and `poll_changes` (drains buffered change
-notifications) — are advertised only when `RB_MCP_FULL_TOOLSET` is set, though
-every tool stays routable when called directly.
+notifications) — are advertised only with the full toolset, but these six
+also work when called directly.
+
+For `decision_write`, `decision_get` and `decision_impact`, set
+`RB_MCP_FULL_TOOLSET=1` in the server environment and restart it in the
+project. Only `1` or `true` (case-insensitive) enables **both** listing and
+invocation. If you previously used another value, switch to `1`. Unset, empty,
+`0`, `false` and other values leave the full toolset disabled after restart.
+The installer does not auto-approve these tools.
+Writes require `choice_key`, `content`, `rationale`, `file` and `request_id`;
+include `supersedes` only for replacement. Get takes `choice_key`; impact
+takes `source_id` and optionally `after` and `limit`. Successful results use
+the same JSON as the CLI in both text and structured content. The host may
+still require approval before use.
 
 ### Loopback HTTP API (optional, off by default)
 
@@ -671,10 +796,10 @@ Current agent capability matrix:
 
 | Agent | Adapter | Capture | Retrieval | Config | Scorecard | Lifecycle source / limitation |
 |---|---|---|---|---|---|---|
-| `claude-code` | stable | supported | supported | supported | unsupported | Fixture-backed `SessionEnd` lifecycle under `crates/rb-hooks/tests/fixtures/claude_code/`; its scorecard runner is retired. |
-| `omp` | experimental | supported | supported | supported | supported | Project-local native extension; OMP 18.2.4 Luna/Terra probes verify prompt recall, native write capture, and shutdown folding. Global install is unsupported; [bounded evidence](docs/eval/omp-extension-verification.json). |
-| `codex` | experimental | partial | unsupported | partial | unsupported | `Stop` remains a no-op boundary until real fixtures prove a checkpoint or terminus; `apply_patch` capture is live-fixture-verified ([openai/codex#16732](https://github.com/openai/codex/issues/16732) shipped in Codex 0.123.0). |
-| `opencode` | experimental | supported | unsupported | unsupported | unsupported | `session.idle` folds via canonical `SessionCheckpoint`; bash and `apply_patch` file-edit capture are fixture-backed. Installer/plugin support is deferred. |
+| `claude-code` | stable | supported | supported | supported | unsupported | Recorded `SessionEnd` lifecycle; ownership controls are synthetic, not live decision-delivery proof. Its scorecard runner is retired. |
+| `omp` | experimental | supported | supported | supported | supported | Project-local extension; no native compaction callback. OMP 18.2.4 Luna/Terra probes cover prompt recall, write capture and shutdown, not other versions. [Evidence](docs/eval/omp-extension-verification.json). |
+| `codex` | experimental | partial | unsupported | partial | unsupported | 0.144.1 patch fixtures verify file capture; `Stop` does nothing. `PreCompact` can checkpoint if delivered; ordinary fold and prompt delivery remain unverified. |
+| `opencode` | experimental | partial | unsupported | unsupported | unsupported | Directory-bound adapter replay only. The patch example is derived; repeated idle can checkpoint but plugin discovery, installation and prompt delivery remain unverified. |
 | `gemini` | experimental | partial | unsupported | partial | unsupported | Native `SessionEnd` remains canonical `Stop`; terminus mapping is descoped from the cross-CLI track. |
 | `hermes` | discovery | unknown | unknown | unknown | unsupported | Discovery-gated; no hook names or config paths are hard-coded. |
 
@@ -790,7 +915,7 @@ shipped runtime components.
 | `rb-engine` | Per-request orchestration: enrich → embed → store → link → recall. |
 | `rb-enrich` | Opt-in LLM enrichment and semantic linking (heuristic offline by default). |
 | `rb-daemon` | Single-writer service: writer thread, read pool, socket listener, change broadcast, namespace isolation. |
-| `rb-mcp` | MCP stdio adapter (the 12 tools; six advertised by default). |
+| `rb-mcp` | MCP stdio adapter (15 tools; six advertised by default). |
 | `rb-redact` | Shared secret-redaction pass (rules + entropy sweep) for capture and `scrub`. |
 | `rb-tokens` | Shared token counting used by prompt and MCP tool-budget guards. |
 | `rusty-brain` | The `rusty-brain` binary: `serve`, `mcp`, and client subcommands. |
@@ -809,10 +934,9 @@ policy enforced by CI. An installed tool is not a clean verdict: investigate
 any findings instead of adding blanket exceptions.
 
 When changing the MCP registry, review overview tool counts manually: the runtime
-tests `exposes_exactly_the_twelve_tools` and
-`advertised_default_set_is_the_token_economy_subset` guard the exact routable and
-default-advertised sets, not documentation wording. The current surface is 12
-routable tools, six advertised by default. Workspace/PRD prose is reviewed against
+tests `full_toolset_includes_legacy_and_decision_tools` and
+`advertised_default_set_is_the_token_economy_subset` guard the full and
+default-advertised sets, not documentation wording. Workspace/PRD prose is reviewed against
 the manifest and delivery evidence rather than pinned by source-text assertions.
 
 Optional local compiler caching: `brew install sccache`, then merge the following

@@ -52,7 +52,7 @@ pub enum Error {
     /// `idempotent-writes`). Client-safe guidance: nothing was stored and the
     /// original memory is unchanged. `memory_id` names the memory the first
     /// request stored, so a retrying client (the session-end hook) can pick
-    /// up from it; it is `None` only when a peer omitted it.
+    /// up from it; a peer may withhold it when fold ownership is unverified.
     #[error("request id reused with different arguments: {request_id}{}", first_stored(.memory_id))]
     RequestIdReused {
         request_id: String,

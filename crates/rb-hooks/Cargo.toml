@@ -20,6 +20,7 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+libc = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Minimal capture-time secret redaction (W0.5).
@@ -29,6 +30,7 @@ rb-redact = { workspace = true }
 rb-tokens = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 # Dev-only: the path-agreement tests pin hooks-resolution == daemon-resolution.
 rb-daemon = { workspace = true }
 rb-embed = { workspace = true }

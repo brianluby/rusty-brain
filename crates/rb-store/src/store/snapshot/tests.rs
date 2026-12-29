@@ -22,6 +22,24 @@ fn unclassified_schema_or_field_cannot_be_silently_dropped() {
 }
 
 #[test]
+fn recovery_refuses_a_pre_choice_key_store_without_upgrading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    register_vec().unwrap();
+    let conn = Connection::open(&path).unwrap();
+    crate::migrations::run_migrations_up_to(&conn, 18).unwrap();
+    conn.execute_batch("INSERT INTO meta VALUES ('embedding_model','test'),('embedding_dim','4'),('vector_schema_version','2'),('vector_metric','cosine'),('site_id','12345678-0000-4000-8000-000000000000');").unwrap();
+    let err = SnapshotReader::open(&path).err().unwrap();
+    assert!(err.to_string().contains("unsupported schema"), "{err}");
+    assert_eq!(
+        conn.query_row("SELECT max(version) FROM _migrations", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        18
+    );
+}
+
+#[test]
 fn supported_schema_prefixes_and_pending_vectors_are_safe() {
     for version in 19..=22 {
         let dir = tempfile::tempdir().unwrap();

@@ -10,9 +10,11 @@ mod anchor;
 mod anchor_observation;
 mod as_of;
 mod change;
+mod decision;
 mod embedding;
 mod error;
 mod feedback_kind;
+mod graph;
 mod history;
 mod job;
 mod link;
@@ -45,9 +47,14 @@ pub use as_of::{
     member_as_of, AsOfCursor, AsOfPage, MetadataBasis, TemporalBasis, TimePrecision, AS_OF_NOTES,
 };
 pub use change::{ChangeKind, MemoryChanged};
+pub use decision::{
+    Decision, DecisionCurrent, DecisionDependent, DecisionEvent, DecisionHolder, DecisionImpact,
+    DecisionObservation, DecisionStatus, DecisionWrite, DECISION_DEFAULT_LIMIT, DECISION_MAX_LIMIT,
+};
 pub use embedding::EmbeddingInputFingerprint;
 pub use error::{Error, Result};
 pub use feedback_kind::FeedbackKind;
+pub use graph::{GraphBatch, GraphRequest, GraphTarget};
 pub use history::{HistoryEdge, HistoryEntry, HistoryEvidence, HistorySourceStatus, MemoryHistory};
 pub use job::JobKind;
 pub use link::{MemoryLink, SIMILARITY_LINK_MAX_COSINE_DISTANCE};
@@ -77,7 +84,9 @@ pub use review::{
     REVIEW_MAX_SNOOZE_DAYS, REVIEW_MEMBER_SUMMARY_CHARS, REVIEW_MIN_THRESHOLD, REVIEW_STALE_DAYS,
 };
 pub use staleness::{evaluate_staleness, staleness_reason, RepoSnapshot, StaleReason};
-pub use stats::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};
+pub use stats::{
+    FeedbackTotals, GrowthBucket, MemoryStats, ProjectCoverage, ProjectReadiness, TopRecalled,
+};
 pub use trust_class::{derive_trust_class, CaptureEvidence, TrustClass};
 pub use validate::{normalize_choice_key, validate_confidence, validate_importance};
 

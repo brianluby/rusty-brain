@@ -7,8 +7,6 @@
 //! internal TypeScript types, which keeps the Rust hook process portable and
 //! fail-open.
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 
 use crate::cli::{AgentCli, AgentId};
@@ -41,6 +39,9 @@ impl AgentCli for OmpCli {
     }
 
     fn parse_input(&self, raw: &Value) -> HookContext {
+        let Some((cwd, session_id)) = crate::event::project_binding(raw, self.id()) else {
+            return crate::event::unbound();
+        };
         let event = match raw.get("type").and_then(Value::as_str) {
             Some("session_start") => HookEvent::SessionStart {
                 source: opt_str(raw, "source"),
@@ -57,8 +58,14 @@ impl AgentCli for OmpCli {
                 // Other observations retain bounded status/error fields only.
                 tool_response: match raw.get("tool_response") {
                     Some(v)
-                        if v["content"].is_array()
+                        if v["content"]
+                            .as_array()
+                            .is_some_and(|blocks| !blocks.is_empty())
                             && v["is_error"] == false
+                            && raw["tool_name"]
+                                .as_str()
+                                .is_some_and(|name| crate::event::admitted_lookup(raw, name))
+                            && crate::event::valid_lookup_result(v)
                             && raw["tool_input"].as_object().is_some_and(|o| o.is_empty()) =>
                     {
                         v.clone()
@@ -69,6 +76,7 @@ impl AgentCli for OmpCli {
                             && [
                                 "results",
                                 "memory",
+                                "holder",
                                 "stable",
                                 "structuredContent",
                                 "important",
@@ -118,11 +126,9 @@ impl AgentCli for OmpCli {
 
         HookContext {
             event,
-            cwd: opt_str(raw, "cwd")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(".")),
-            session_id: opt_str(raw, "session_id"),
-            transcript_path: opt_str(raw, "transcript_path").map(PathBuf::from),
+            cwd,
+            session_id: Some(session_id),
+            transcript_path: None,
             transcript_jsonl,
         }
     }
@@ -142,6 +148,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn identity_and_binary_name() {
@@ -169,7 +176,7 @@ mod tests {
         );
 
         let prompt = cli.parse_input(&serde_json::json!({
-            "type": "before_agent_start",
+            "type": "before_agent_start", "session_id":"s", "cwd":"/p",
             "prompt": "Use the project convention"
         }));
         assert_eq!(
@@ -182,6 +189,7 @@ mod tests {
 
         let tool = cli.parse_input(&serde_json::json!({
             "type": "tool_result",
+            "session_id":"s", "cwd":"/p",
             "tool_name": "write",
             "tool_input": {"file_path": "src/lib.rs"},
             "tool_response": {"ok": true}
@@ -206,7 +214,7 @@ mod tests {
             json!({"memory":null}),
             json!({"is_error":false,"content":[block]}),
         ] {
-            let tool = OmpCli.parse_input(&json!({"type":"tool_result","tool_name":"rusty_brain.get","tool_call_id":"call.1","tool_input":{},"tool_response":response}));
+            let tool = OmpCli.parse_input(&json!({"type":"tool_result","session_id":"s","cwd":"/p","tool_name":"rusty_brain.get","tool_call_id":"call.1","tool_input":{},"tool_response":response}));
             if let HookEvent::PostToolUse {
                 tool_response,
                 tool_call_id,
@@ -226,11 +234,41 @@ mod tests {
     }
 
     #[test]
+    fn decision_lookup_requires_explicit_native_success_and_empty_arguments() {
+        let current: Value = serde_json::from_str(include_str!(
+            "../../rb-hooks/tests/fixtures/decision-get-v1.json"
+        ))
+        .unwrap();
+        let response = json!({"is_error":false,"content":[{"type":"text","text":current.to_string()}],"structuredContent":current});
+        for (input, result) in [
+            (json!({}), current.clone()),
+            (
+                json!({"choice_key":"database/production"}),
+                response.clone(),
+            ),
+            (json!({}), json!({"content":response["content"]})),
+            (
+                json!({}),
+                json!({"is_error":false,"content":[],"structuredContent":current}),
+            ),
+        ] {
+            let event = OmpCli.parse_input(&json!({"type":"tool_result","session_id":"s","cwd":"/p","tool_name":"mcp__rusty_brain_decision_get","tool_input":input,"tool_response":result})).event;
+            assert!(matches!(
+                event,
+                HookEvent::PostToolUse {
+                    tool_response: Value::Null,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn inline_transcript_is_capture_only_and_bounded_in_bytes() {
         let line = r#"{"message":{"role":"user","content":"Remember the café goal"}}"#;
         let at_limit = format!("{}{line}", " ".repeat(MAX_TRANSCRIPT_BYTES - line.len()));
         let shutdown = OmpCli.parse_input(&json!({
-            "type": "session_shutdown",
+            "type": "session_shutdown", "session_id":"s", "cwd":"/p",
             "transcript_jsonl": at_limit,
         }));
         assert!(matches!(shutdown.event, HookEvent::SessionEnd { .. }));
@@ -240,6 +278,7 @@ mod tests {
         );
         let checkpoint = OmpCli.parse_input(&json!({
             "type": "session_checkpoint",
+            "session_id":"s", "cwd":"/p",
             "transcript_jsonl": line,
         }));
         assert!(matches!(
@@ -250,7 +289,7 @@ mod tests {
 
         // One more byte exceeds the cap even though its character count fits.
         let oversized = OmpCli.parse_input(&json!({
-            "type": "session_shutdown",
+            "type": "session_shutdown", "session_id":"s", "cwd":"/p",
             "transcript_jsonl": format!("{at_limit}\n"),
         }));
         assert!(oversized
@@ -261,7 +300,7 @@ mod tests {
         assert!(matches!(oversized.event, HookEvent::SessionEnd { .. }));
 
         let prompt = OmpCli.parse_input(&json!({
-            "type": "before_agent_start",
+            "type": "before_agent_start", "session_id":"s", "cwd":"/p",
             "transcript_jsonl": line,
         }));
         assert!(prompt.transcript_jsonl.is_none());
@@ -281,7 +320,7 @@ mod tests {
     #[test]
     fn supported_preparation_preserves_startup_and_successful_empty_status() {
         let context = OmpCli.parse_input(&json!({
-            "type": "before_agent_start", "startup": true, "prompt": "matching evidence",
+            "type": "before_agent_start", "session_id":"s", "cwd":"/p", "startup": true, "prompt": "matching evidence",
         }));
         assert_eq!(
             context.event,
@@ -305,8 +344,9 @@ mod tests {
     #[test]
     fn malformed_envelope_fails_open_to_other() {
         let cli = OmpCli;
-        let context = cli.parse_input(&serde_json::json!({"type": "unknown"}));
-        assert_eq!(context.cwd, PathBuf::from("."));
+        let context =
+            cli.parse_input(&serde_json::json!({"type": "unknown", "session_id":"s", "cwd":"/p"}));
+        assert_eq!(context.cwd, PathBuf::from("/p"));
         assert_eq!(context.event, HookEvent::Other("unknown".to_string()));
     }
 }

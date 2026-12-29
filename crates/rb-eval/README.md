@@ -41,6 +41,11 @@ supported cases and checks both diagnostics without requiring misses to persist.
 See the [offline gate commands](../../docs/eval/assertion-precision.md#milestone-1-trustworthy-memory)
 and [historical baseline](../../docs/eval/2026-10-13-coding-memory-baseline.md).
 
+`bounded-graph` compares traced Linear, discovery, independent admission and
+combined qualification without enabling two-hop production recall. Its [decision
+report](../../docs/eval/assertion-precision.md#milestone-23-bounded-graph-evidence)
+distinguishes a completed rejection (exit 1) from an incomplete run (exit 2).
+
 
 ## Local session-replay dataset pipeline
 

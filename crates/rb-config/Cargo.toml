@@ -14,6 +14,8 @@ path = "src/lib.rs"
 [dependencies]
 rb-types = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
 # gethostname(2) for the daemon-side provenance fallback (unix-only in practice).
 libc = { workspace = true }

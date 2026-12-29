@@ -33,6 +33,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod inspection;
+pub use inspection::{
+    inspect_current, inspect_project, Checkout, Claim, Disk, Eligibility, Head, Index, Pin,
+    PinEvidence, ProjectInspection,
+};
+
 const MAX_NAMESPACE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Parse whole bounded regular files only; a prefix can change namespace meaning.
@@ -109,18 +115,73 @@ pub enum RepoConfigDivergenceKind {
     Modified,
 }
 
-fn resolved(namespace: Namespace) -> NamespaceResolution {
-    resolved_with(namespace, None)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Flag,
+    Environment,
+    Committed,
+    Frontmatter,
+    Pinned,
+    GitRoot,
+    Cwd,
+    Global,
 }
 
-fn resolved_with(
-    namespace: Namespace,
-    repo_config_divergence: Option<RepoConfigDivergence>,
-) -> NamespaceResolution {
-    NamespaceResolution {
-        namespace,
-        unpinned_override: None,
-        repo_config_divergence,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub namespace: Namespace,
+    pub source: Source,
+}
+
+impl Selection {
+    fn project(name: &str, source: Source) -> Self {
+        Self {
+            namespace: Namespace::Project(name.to_owned()),
+            source,
+        }
+    }
+}
+
+fn nonblank(s: &str) -> Option<&str> {
+    let value = s.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn explicit_selection(flag: Option<&str>, env: Option<&str>) -> Option<Selection> {
+    flag.and_then(nonblank)
+        .map(|s| Selection::project(s, Source::Flag))
+        .or_else(|| {
+            env.and_then(nonblank)
+                .map(|s| Selection::project(s, Source::Environment))
+        })
+}
+
+/// Shared by ordinary resolution, inspection and post-commit projection. The
+/// caller decides how far down the tree it needs to collect evidence.
+fn select(
+    start: &Path,
+    root: Option<&Path>,
+    committed: Option<&str>,
+    claim: Option<&str>,
+    pin: Option<&str>,
+) -> Selection {
+    if let Some(name) = committed {
+        return Selection::project(name, Source::Committed);
+    }
+    if let Some(name) = root.and_then(dir_name) {
+        return match claim {
+            Some(s) if s == name => Selection::project(s, Source::Frontmatter),
+            Some(s) if Some(s) == pin => Selection::project(s, Source::Pinned),
+            _ => Selection::project(name, Source::GitRoot),
+        };
+    }
+    match dir_name(start) {
+        Some(name) => Selection::project(name, Source::Cwd),
+        None => Selection {
+            namespace: Namespace::Global,
+            source: Source::Global,
+        },
     }
 }
 
@@ -130,8 +191,8 @@ fn resolved_with(
 pub fn resolve_namespace(flag: Option<&str>) -> NamespaceResolution {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let explicit = flag
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(nonblank)
+        .map(str::to_owned)
         .or_else(explicit_namespace_from_env);
     resolve_namespace_in(
         &cwd,
@@ -146,8 +207,9 @@ pub fn resolve_namespace(flag: Option<&str>) -> NamespaceResolution {
 pub fn explicit_namespace_from_env() -> Option<String> {
     std::env::var(crate::NAMESPACE_ENV)
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .as_deref()
+        .and_then(nonblank)
+        .map(str::to_owned)
 }
 
 /// Pure-ish core, parameterized over the git-root resolver and the committed
@@ -165,69 +227,44 @@ where
     G: Fn(&Path) -> Option<PathBuf>,
     B: Fn(&Path) -> Option<String>,
 {
-    // (1) explicit always wins: no detection, nothing to warn about.
-    if let Some(name) = explicit
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return resolved(Namespace::Project(name));
+    if let Some(choice) = explicit_selection(explicit.as_deref(), None) {
+        return NamespaceResolution {
+            namespace: choice.namespace,
+            unpinned_override: None,
+            repo_config_divergence: None,
+        };
     }
-    // Set when the worktree REPO_CONFIG_FILE diverges from HEAD; carried on
-    // whichever resolution wins so callers can warn in their own channel.
-    let mut divergence = None;
-    if let Some(top) = git_root(start).as_deref() {
-        // (2) repo-committed identity: same namespace under any clone name.
-        // ONLY the blob at HEAD counts — an untracked or locally-modified
-        // worktree file must never redirect the namespace.
-        let committed = head_config(top);
-        divergence = repo_config_divergence(top, committed.as_deref());
-        if let Some(name) = committed.as_deref().and_then(repo_config_namespace) {
-            return resolved_with(Namespace::Project(name), divergence);
+    let root = git_root(start);
+    let top = root.as_deref();
+    let blob = top.and_then(head_config);
+    let divergence = top.and_then(|p| repo_config_divergence(p, blob.as_deref()));
+    let committed = blob.as_deref().and_then(repo_config_namespace);
+    let claim = if committed.is_none() {
+        top.and_then(|p| frontmatter_project_within(start, p))
+    } else {
+        None
+    };
+    let pin = claim.as_ref().and(top).and_then(|p| pins.pinned(p));
+    let choice = select(start, top, committed.as_deref(), claim.as_deref(), pin);
+    let unpinned_override = match (choice.source, &choice.namespace, claim, root) {
+        (Source::GitRoot, Namespace::Project(used), Some(claimed), Some(toplevel)) => {
+            Some(UnpinnedOverride {
+                claimed,
+                used: used.clone(),
+                toplevel,
+            })
         }
-        // (3) CLAUDE.md frontmatter, bounded at the toplevel, pin-gated.
-        let top_name = dir_name(top);
-        match (frontmatter_project_within(start, top), top_name) {
-            (Some(claimed), Some(used)) if claimed == used => {
-                // Not an override: frontmatter agrees with the toplevel name.
-                return resolved_with(Namespace::Project(claimed), divergence);
-            }
-            (Some(claimed), Some(used)) => {
-                if pins.pinned(top) == Some(claimed.as_str()) {
-                    return resolved_with(Namespace::Project(claimed), divergence);
-                }
-                // Unpinned differing override: fail safe to the toplevel name
-                // (F22) and report it so the caller can warn/pin.
-                return NamespaceResolution {
-                    namespace: Namespace::Project(used.clone()),
-                    unpinned_override: Some(UnpinnedOverride {
-                        claimed,
-                        used,
-                        toplevel: top.to_path_buf(),
-                    }),
-                    repo_config_divergence: divergence,
-                };
-            }
-            // (4) toplevel directory name.
-            (None, Some(used)) => return resolved_with(Namespace::Project(used), divergence),
-            // Toplevel has no usable utf8 name (e.g. `/`): fall through.
-            (_, None) => {}
-        }
-    }
-    // (5) start (cwd) directory name; else Global.
-    match dir_name(start) {
-        Some(name) => resolved_with(Namespace::Project(name), divergence),
-        None => resolved_with(Namespace::Global, divergence),
+        _ => None,
+    };
+    NamespaceResolution {
+        namespace: choice.namespace,
+        unpinned_override,
+        repo_config_divergence: divergence,
     }
 }
 
-/// Extract a non-empty, utf8 final path component. `None` for `/`, empty, or
-/// non-utf8 names — which makes the caller fall through to the next branch.
-fn dir_name(p: &Path) -> Option<String> {
-    p.file_name()
-        .and_then(|n| n.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn dir_name(p: &Path) -> Option<&str> {
+    p.file_name()?.to_str().and_then(nonblank)
 }
 
 /// NAMESPACE-IDENTITY-ONLY (C1): `.rusty-brain.toml` is untrusted repo
@@ -237,9 +274,31 @@ fn dir_name(p: &Path) -> Option<String> {
 /// config.toml`), which is never read from a repository. This struct having no
 /// other field is the enforcement: any extra key in the repo file is inert by
 /// construction (pinned by `repo_config_daemon_knob_keys_are_inert`).
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RepoConfig {
     namespace: Option<String>,
+}
+
+/// Writer-only policy. Existing identities remain readable. The CLI also
+/// checks the proposed name with its secret redactor before publication.
+pub fn encode_project_name(name: &str) -> std::result::Result<String, &'static str> {
+    if !(1..=128).contains(&name.len())
+        || name.trim() != name
+        || name.contains(char::is_control)
+        || name.contains(['/', '\\', ':'])
+        || matches!(name, "." | ".." | "global")
+    {
+        return Err("use a bare, non-reserved project name (1–128 bytes, no outer whitespace, controls, colon or path separators)");
+    }
+    let error = "choose a project name that round-trips through TOML";
+    let text = toml::to_string(&RepoConfig {
+        namespace: Some(name.to_owned()),
+    })
+    .map_err(|_| error)?;
+    if repo_config_namespace(&text).as_deref() != Some(name) {
+        return Err(error);
+    }
+    Ok(text)
 }
 
 /// The committed content of [`REPO_CONFIG_FILE`] at `HEAD`, read via
@@ -489,6 +548,75 @@ mod tests {
     }
 
     // --- resolution order ---
+
+    #[test]
+    fn inspect_effective_and_unmasked_selection() {
+        use Source::*;
+        let cwd = Path::new("/repo/sub");
+        let root = Path::new("/repo");
+        let detected = select(cwd, Some(root), Some("shared"), None, None);
+        assert_eq!(detected.source, Committed);
+        assert_eq!(detected.namespace.as_db_string(), "project:shared");
+        for (flag, env, source, name) in [
+            (Some(" chosen "), Some("env"), Flag, "project:chosen"),
+            (Some(" "), Some(" env "), Environment, "project:env"),
+            (Some("global"), None, Flag, "project:global"),
+            (None, Some("\t"), Committed, "project:shared"),
+            (Some(""), None, Committed, "project:shared"),
+        ] {
+            let choice = explicit_selection(flag, env).unwrap_or_else(|| detected.clone());
+            assert_eq!(choice.source, source);
+            assert_eq!(choice.namespace.as_db_string(), name);
+        }
+        for (claim, pin, source, name) in [
+            (Some("repo"), None, Frontmatter, "repo"),
+            (Some("claim"), None, GitRoot, "repo"),
+            (Some("claim"), Some("stale"), GitRoot, "repo"),
+            (Some("claim"), Some("claim"), Pinned, "claim"),
+            (None, Some("claim"), GitRoot, "repo"),
+        ] {
+            let choice = select(cwd, Some(root), None, claim, pin);
+            assert_eq!(choice.source, source);
+            assert_eq!(choice.namespace, Namespace::Project(name.to_owned()));
+        }
+        assert_eq!(select(cwd, None, None, None, None).source, Cwd);
+        let choice = select(Path::new("/"), None, None, None, None);
+        assert_eq!(choice.source, Global);
+        assert_eq!(choice.namespace, Namespace::Global);
+    }
+
+    #[test]
+    fn new_project_names_are_unambiguous_toml_data_only() {
+        for invalid in [
+            "",
+            " ",
+            " name",
+            "name ",
+            ".",
+            "..",
+            "global",
+            "project:x",
+            "a/b",
+            "a\\b",
+            "a\nb",
+            "a\u{7f}b",
+            &"é".repeat(65),
+        ] {
+            assert!(encode_project_name(invalid).is_err());
+        }
+        assert_eq!(
+            encode_project_name("team-api").unwrap(),
+            "namespace = \"team-api\"\n"
+        );
+        for name in ["my \"quoted\" project", "' #not a comment", &"é".repeat(64)] {
+            let encoded = encode_project_name(name).unwrap();
+            assert_eq!(repo_config_namespace(&encoded).as_deref(), Some(name));
+        }
+        assert_eq!(
+            repo_config_namespace("namespace = 'global'").as_deref(),
+            Some("global")
+        );
+    }
 
     #[test]
     fn explicit_beats_everything() {

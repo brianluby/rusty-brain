@@ -7,7 +7,42 @@
 use super::internal::*;
 use super::*;
 use crate::error::storage_err;
-use rb_types::{FeedbackTotals, GrowthBucket, MemoryStats, TopRecalled};
+use rb_types::{FeedbackTotals, GrowthBucket, MemoryStats, ProjectCoverage, TopRecalled};
+use std::time::Instant;
+
+/// Only comparable site evidence leaves the reader, never the stored identifier.
+#[derive(Debug)]
+pub struct ProjectSnapshot {
+    pub file_identity: (u64, u64),
+    pub site_matches: Option<bool>,
+    pub db_model: Option<String>,
+    pub db_dimension: Option<usize>,
+    pub coverage: Option<ProjectCoverage>,
+}
+
+struct ProgressGuard<'a> {
+    conn: &'a mut rusqlite::Connection,
+    installed: bool,
+}
+
+impl ProgressGuard<'_> {
+    fn clear(&mut self) -> Result<()> {
+        self.conn
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(storage_err)?;
+        self.installed = false;
+        Ok(())
+    }
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        if self.installed {
+            // Also restore the pooled connection on unwind.
+            let _ = self.clear();
+        }
+    }
+}
 
 /// Read `meta.embedding_model` from `db_path` over a plain READ-ONLY SQLite
 /// open — no migrations, no writer, no file creation — so `rusty-brain doctor`
@@ -50,6 +85,17 @@ const CLOSE_RECALL: &str = "SELECT (SELECT revision FROM recall_revision WHERE i
 /// probe spend the normal busy timeout holding up the next required read.
 struct AuditRead<'a>(&'a rusqlite::Connection);
 
+impl<'a> AuditRead<'a> {
+    fn begin(conn: &'a rusqlite::Connection) -> Result<Self> {
+        if !conn.is_autocommit() {
+            return Err(Error::Storage("audit requires a current read".into()));
+        }
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(storage_err)?;
+        Ok(Self(conn))
+    }
+}
+
 impl Drop for AuditRead<'_> {
     fn drop(&mut self) {
         // Restore the policy installed at open, also on errors and unwind.
@@ -66,6 +112,120 @@ fn checked_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
 }
 
 impl SqliteStore {
+    /// Sample fresh metadata and disjoint live-vector counts in one WAL view.
+    /// A dropped async caller must also cancel the blocking SQLite scan.
+    pub fn project_readiness(
+        &mut self,
+        ns: &Namespace,
+        model: &str,
+        input_version: &str,
+        deadline: Instant,
+        mut cancelled: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<ProjectSnapshot> {
+        let expired = || Error::Storage("project readiness cancelled".into());
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        let file_identity = super::snapshot::connection_identity(&self.conn)?;
+        // Only the interrupted statement should stop: leave rollback unimpeded.
+        let mut interrupted = false;
+        self.conn
+            .progress_handler(
+                1000,
+                Some(move || {
+                    if !interrupted && (Instant::now() >= deadline || cancelled()) {
+                        interrupted = true;
+                        return true;
+                    }
+                    false
+                }),
+            )
+            .map_err(storage_err)?;
+        let mut progress = ProgressGuard {
+            conn: &mut self.conn,
+            installed: true,
+        };
+        let conn = &*progress.conn;
+        let audit = AuditRead::begin(conn)?;
+        let snapshot = super::core::in_read_snapshot(conn, || {
+            // Keep the column bare so SQLite checks byte length without fetching overflow pages.
+            let stamp = |key: &str| -> Result<Option<String>> {
+                conn.query_row(
+                    "SELECT (SELECT value FROM meta WHERE key=?1 AND typeof(value)='text'
+                             AND octet_length(value) BETWEEN 1 AND 4096)",
+                    [key],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .map(|s| s.filter(|v| !v.trim().is_empty()))
+                .map_err(storage_err)
+            };
+            let site_matches = stamp("site_id")?.and_then(|site| {
+                if site != self.site_id {
+                    Some(false)
+                } else {
+                    uuid::Uuid::parse_str(&site).ok().map(|_| true)
+                }
+            });
+            let db_model = stamp("embedding_model")?;
+            let db_dimension = stamp("embedding_dim")?
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&d| d > 0);
+            let mut sample = ProjectSnapshot {
+                file_identity,
+                site_matches,
+                db_model,
+                db_dimension,
+                coverage: None,
+            };
+            if Instant::now() >= deadline {
+                return Err(expired());
+            }
+            if site_matches != Some(true)
+                || sample.db_model.as_deref() != Some(model)
+                || db_dimension != Some(self.embedding_dim)
+            {
+                return Ok(sample);
+            }
+            let (live,missing,stale,current) = conn.query_row(
+                "SELECT COUNT(*),
+                        COUNT(*) FILTER (WHERE v.memory_id IS NULL),
+                        COUNT(*) FILTER (WHERE v.memory_id IS NOT NULL AND (m.embedding_model IS NOT ?2 OR m.embedding_input_version IS NOT ?3)),
+                        COUNT(*) FILTER (WHERE v.memory_id IS NOT NULL AND m.embedding_model IS ?2 AND m.embedding_input_version IS ?3)
+                 FROM memories m LEFT JOIN memory_vectors v
+                   ON v.memory_id = m.memory_id AND v.namespace = m.namespace
+                 WHERE m.namespace = ?1 AND m.archived_at IS NULL",
+                rusqlite::params![ns.as_db_string(),model,input_version],
+                |r| Ok((r.get(0)?,r.get::<_,u64>(1)?,r.get(2)?,r.get(3)?)),
+            ).map_err(storage_err)?;
+            let inconsistent = || Error::Storage("inconsistent project coverage".into());
+            let pending = missing.checked_add(stale).ok_or_else(inconsistent)?;
+            let coverage = ProjectCoverage {
+                live,
+                missing,
+                stale,
+                current,
+                pending,
+            };
+            if !coverage.is_consistent() {
+                return Err(inconsistent());
+            }
+            sample.coverage = Some(coverage);
+            Ok(sample)
+        });
+        drop(audit);
+        progress.clear()?;
+        let sample = snapshot?;
+        if super::snapshot::connection_identity(progress.conn)? != file_identity {
+            return Err(Error::Storage(
+                "project database changed during probe".into(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        Ok(sample)
+    }
+
     /// Logical SQLite main-database allocation, including free pages and indexes.
     /// Works in memory; excludes WAL, process RSS and physical filesystem usage.
     pub fn logical_size_bytes(&self) -> Result<u64> {
@@ -297,7 +457,11 @@ impl SqliteStore {
 
     /// Opening ranked audit: a keyed read of the store-wide revision.
     pub fn recall_revision(&self) -> Result<u64> {
-        let _audit = self.audit_read()?;
+        let _audit = AuditRead::begin(&self.conn)?;
+        self.revision_in_view()
+    }
+
+    pub(super) fn revision_in_view(&self) -> Result<u64> {
         self.conn
             .prepare_cached(OPEN_RECALL)
             .map_err(storage_err)?
@@ -308,7 +472,7 @@ impl SqliteStore {
     /// Closing ranked audit. One statement samples global revision and scoped
     /// metadata in the same view, including archived memories in the count.
     pub fn recall_snapshot(&self, ns: &Namespace) -> Result<rb_types::CorpusSnapshot> {
-        let _audit = self.audit_read()?;
+        let _audit = AuditRead::begin(&self.conn)?;
         self.conn
             .prepare_cached(CLOSE_RECALL)
             .map_err(storage_err)?
@@ -320,16 +484,6 @@ impl SqliteStore {
                 })
             })
             .map_err(storage_err)
-    }
-
-    fn audit_read(&self) -> Result<AuditRead<'_>> {
-        if !self.conn.is_autocommit() {
-            return Err(Error::Storage("audit requires a current read".into()));
-        }
-        self.conn
-            .busy_timeout(std::time::Duration::ZERO)
-            .map_err(storage_err)?;
-        Ok(AuditRead(&self.conn))
     }
 
     /// Stable context, not ranked recall: the namespace and global-admin
@@ -391,6 +545,281 @@ mod tests {
         let id = note.id.clone();
         store.insert_memory(&note, Some(&[0.1f32; DIM])).unwrap();
         id
+    }
+
+    fn project_sample(store: &mut SqliteStore, ns: &Namespace) -> super::ProjectSnapshot {
+        store
+            .project_readiness(
+                ns,
+                MODEL,
+                INPUT_VERSION,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                || false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn project_readiness_disjoint_live_counts_require_the_right_partition() {
+        use rb_types::ProjectCoverage;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("scope.db"));
+        let ns = Namespace::Project("global".into());
+        let empty = project_sample(&mut store, &ns);
+        assert_eq!(empty.site_matches, Some(true));
+        assert_eq!(empty.db_model.as_deref(), Some(MODEL));
+        assert_eq!(empty.db_dimension, Some(DIM));
+        assert_eq!(
+            empty.coverage.unwrap(),
+            ProjectCoverage {
+                live: 0,
+                missing: 0,
+                stale: 0,
+                current: 0,
+                pending: 0
+            }
+        );
+
+        let current = seed(&store, &ns, "current");
+        let stale = seed(&store, &ns, "stale");
+        store
+            .conn
+            .execute(
+                "UPDATE memories SET embedding_input_version='' WHERE memory_id=?1",
+                [stale.to_string()],
+            )
+            .unwrap();
+        let missing = MemoryNote::new(ns.clone(), "unstamped".into(), MemoryType::Insight, 5);
+        store.insert_memory(&missing, None).unwrap();
+        seed(&store, &Namespace::Global, "unrelated");
+        let archived = seed(&store, &ns, "archived");
+        store.archive_memory(&archived).unwrap();
+        for (id, partition) in [
+            (&missing.id, Namespace::Global),
+            (&archived, ns.clone()),
+            (&rb_types::MemoryId::new(), ns.clone()),
+        ] {
+            store.conn.execute("INSERT INTO memory_vectors(memory_id,namespace,embedding) VALUES (?1,?2,'[1,0,0,0,0,0,0,0]')",
+                rusqlite::params![id.to_string(),partition.as_db_string()]).unwrap();
+        }
+        let before = store.recall_snapshot(&ns).unwrap();
+        let untouched = store.get_memory(&current).unwrap().unwrap();
+        let expected = ProjectCoverage {
+            live: 3,
+            missing: 1,
+            stale: 1,
+            current: 1,
+            pending: 2,
+        };
+        assert_eq!(project_sample(&mut store, &ns).coverage, Some(expected));
+        assert_eq!(store.recall_snapshot(&ns).unwrap(), before);
+        let after = store.get_memory(&current).unwrap().unwrap();
+        assert_eq!(
+            (after.access_count, after.last_accessed_at),
+            (untouched.access_count, untouched.last_accessed_at)
+        );
+        store.conn.execute("UPDATE memories SET embedding_model='previous', embedding_input_version=?1 WHERE memory_id=?2", rusqlite::params![INPUT_VERSION, stale.to_string()]).unwrap();
+        assert_eq!(project_sample(&mut store, &ns).coverage, Some(expected));
+    }
+
+    #[test]
+    fn project_readiness_site_drift_and_missing_or_invalid_stamps_are_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("drift.db"));
+        let ns = Namespace::Project("site".into());
+        store
+            .conn
+            .execute("UPDATE meta SET value='different' WHERE key='site_id'", [])
+            .unwrap();
+        let drifted = project_sample(&mut store, &ns);
+        assert_eq!(drifted.site_matches, Some(false));
+        assert_eq!(drifted.coverage, None);
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM meta WHERE key IN ('site_id', 'embedding_dim', 'embedding_model')",
+            )
+            .unwrap();
+        let missing = project_sample(&mut store, &ns);
+        assert_eq!(
+            (
+                missing.site_matches,
+                missing.db_dimension,
+                missing.db_model,
+                missing.coverage
+            ),
+            (None, None, None, None)
+        );
+        store
+            .conn
+            .execute("INSERT INTO meta VALUES ('site_id', ?1)", [store.site_id()])
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO meta VALUES ('embedding_dim', '0'), ('embedding_model', '  ')",
+            )
+            .unwrap();
+        let invalid = project_sample(&mut store, &ns);
+        assert_eq!(
+            (invalid.db_dimension, invalid.db_model, invalid.coverage),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn project_readiness_bounds_stamp_bytes_before_loading_overflow_pages() {
+        use rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("stamps.db"));
+        let ns = Namespace::Project("stamps".into());
+        let set_model = "UPDATE meta SET value=?1 WHERE key='embedding_model'";
+        let mut model = "é".repeat(2048);
+        store.conn.execute(set_model, [&model]).unwrap();
+        assert_eq!(
+            project_sample(&mut store, &ns).db_model.as_ref(),
+            Some(&model)
+        );
+        model.push('x');
+        store.conn.execute(set_model, [&model]).unwrap();
+        assert_eq!(project_sample(&mut store, &ns).db_model, None);
+
+        // Loading the damaged value would fail the whole probe with SQLITE_TOOBIG.
+        store.conn.execute(set_model, ["x".repeat(65536)]).unwrap();
+        store.conn.set_limit(SQLITE_LIMIT_LENGTH, 8192).unwrap();
+        let sample = project_sample(&mut store, &ns);
+        assert_eq!(sample.site_matches, Some(true));
+        assert_eq!(sample.db_dimension, Some(DIM));
+        assert_eq!((sample.db_model, sample.coverage), (None, None));
+    }
+
+    #[test]
+    fn project_readiness_refuses_replaced_file_even_with_copied_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opened.db");
+        let mut store = open(&path);
+        let ns = Namespace::Project("replaced".into());
+        seed(&store, &ns, "held");
+        store.checkpoint_truncate().unwrap();
+        let replacement = dir.path().join("copy.db");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(store
+            .project_readiness(
+                &ns,
+                MODEL,
+                INPUT_VERSION,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                || false
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn project_readiness_busy_view_does_not_wait_or_leave_busy_policy_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let mut store = open(&path);
+        store
+            .conn
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let ns = Namespace::Project("busy".into());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let result = store.project_readiness(&ns, MODEL, INPUT_VERSION, deadline, || false);
+            send.send(result).unwrap();
+            store
+        });
+        let result = recv.recv_timeout(std::time::Duration::from_millis(500));
+        writer.execute_batch("ROLLBACK").unwrap();
+        let store = task.join().unwrap();
+        assert!(result.unwrap().is_err());
+        assert!(store.is_autocommit());
+        assert!(
+            store
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+                > 0
+        );
+    }
+
+    #[test]
+    fn project_readiness_snapshot_survives_concurrent_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.db");
+        let mut store = open(&path);
+        let writer = open(&path);
+        let ns = Namespace::Project("snapshot".into());
+        let id = seed(&store, &ns, "before");
+        for _ in 1..100 {
+            seed(&store, &ns, "scan");
+        }
+        let mut replaced = false;
+        let sample = store.project_readiness(&ns, MODEL, INPUT_VERSION,
+            std::time::Instant::now() + std::time::Duration::from_secs(2), move || {
+                if !replaced {
+                    writer.conn.execute_batch("BEGIN IMMEDIATE; UPDATE meta SET value='new' WHERE key='embedding_model';").unwrap();
+                    writer.conn.execute("DELETE FROM memory_vectors WHERE memory_id=?1", [id.to_string()]).unwrap();
+                    writer.conn.execute_batch("COMMIT").unwrap();
+                    replaced = true;
+                }
+                false
+            }).unwrap();
+        assert_eq!(sample.db_model.as_deref(), Some(MODEL));
+        assert_eq!(sample.coverage.unwrap().current, 100);
+        assert_eq!(
+            project_sample(&mut store, &ns).db_model.as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn project_readiness_cancellation_and_deadline_restore_reader() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir.path().join("cancel.db"));
+        let ns = Namespace::Project("cancel".into());
+        for _ in 0..100 {
+            seed(&store, &ns, "scan");
+        }
+        assert!(store
+            .project_readiness(&ns, MODEL, INPUT_VERSION, Instant::now(), || false)
+            .is_err());
+        let mut calls = 0;
+        assert!(store
+            .project_readiness(
+                &ns,
+                MODEL,
+                INPUT_VERSION,
+                Instant::now() + Duration::from_secs(2),
+                move || {
+                    calls += 1;
+                    calls > 1
+                }
+            )
+            .is_err());
+        assert!(store.is_autocommit());
+        assert_eq!(
+            store
+                .conn
+                .query_row(
+                    "SELECT sum(a.importance) FROM memories a CROSS JOIN memories b",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            50_000
+        );
+        assert_eq!(
+            project_sample(&mut store, &ns).coverage.unwrap().current,
+            100
+        );
     }
 
     #[test]

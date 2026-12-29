@@ -250,6 +250,53 @@ fn render_preparation_inner(
     Some(render(&stable, &relevant))
 }
 
+/// Compare bare renderer admission with a fresh prompt hook, without prior
+/// delivery, startup context or a working directory for anchor verification.
+#[must_use]
+pub fn prepare_replay(
+    results: Vec<rb_types::SearchResult>,
+    abstained: Option<rb_types::AbstainReason>,
+) -> (Option<String>, Option<String>) {
+    let preview = render_preparation(None, false, &results, None);
+    let (results, _, notice) =
+        ContextDelivery::default().prepare_prompt(None, results, abstained, None);
+    let frame = render_preparation(None, false, &results, notice.as_deref());
+    (preview, frame)
+}
+
+/// Retrieval outages call for a retry, not a conclusion about the corpus.
+fn append_abstention(notice: &mut String, reason: rb_types::AbstainReason) {
+    use std::fmt::Write as _;
+    let why = match reason {
+        rb_types::AbstainReason::NoCandidates => "the corpus has no candidate for this prompt",
+        rb_types::AbstainReason::BelowThreshold => {
+            "no stored memory clears the calibrated abstention bar for this prompt"
+        }
+        rb_types::AbstainReason::FilterExcluded => {
+            "every candidate was excluded by the active filters"
+        }
+        rb_types::AbstainReason::DegradedBackend => {
+            "retrieval was degraded (a channel failed or timed out); retry before concluding"
+        }
+    };
+    let advice = if reason == rb_types::AbstainReason::DegradedBackend {
+        "Do not infer what the corpus covers or guess at matches."
+    } else {
+        "Treat the corpus as not covering this topic rather than guessing at weak matches."
+    };
+    // The renderer owns the single preamble and trailing detail pointer.
+    if notice.ends_with(DETAIL_POINTER) {
+        notice.truncate(notice.len() - DETAIL_POINTER.len());
+    }
+    if !notice.is_empty() && !notice.ends_with('\n') {
+        notice.push('\n');
+    }
+    let _ = writeln!(
+        notice,
+        "# Rusty Brain — No memory injected\n\nRecall abstained ({reason}): {why}. {advice}"
+    );
+}
+
 /// Bounded delivery preparation ledger, not a copy of stored knowledge or a host ACK.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextDelivery {
@@ -257,6 +304,41 @@ pub struct ContextDelivery {
 }
 
 impl ContextDelivery {
+    /// Split prompt hits into visible and previously covered evidence, keeping
+    /// the latter available for the hook's local anchor check. A refusal withholds
+    /// all hits but does not erase a pending correction.
+    #[must_use]
+    pub fn prepare_prompt(
+        &self,
+        context: Option<&rb_types::ProjectContext>,
+        results: Vec<rb_types::SearchResult>,
+        abstained: Option<rb_types::AbstainReason>,
+        mut notice: Option<String>,
+    ) -> (
+        Vec<rb_types::SearchResult>,
+        Vec<rb_types::SearchResult>,
+        Option<String>,
+    ) {
+        if let Some(reason) = abstained {
+            append_abstention(notice.get_or_insert_with(String::new), reason);
+            return (Vec::new(), Vec::new(), notice);
+        }
+        let Some(context) = context.filter(|_| !self.entries.is_empty()) else {
+            return (results, Vec::new(), notice);
+        };
+        let (covered, results) = results.into_iter().partition(|hit| {
+            self.entries.iter().any(|(id, fingerprint)| {
+                id == &hit.memory.id
+                    && *fingerprint
+                        == rb_types::ContextEntry::fingerprint_of_result(
+                            hit,
+                            context.repo_state.as_ref(),
+                        )
+            })
+        });
+        (results, covered, notice)
+    }
+
     /// Record only entries actually present in the bounded prepared output.
     pub fn record(&mut self, context: &rb_types::ProjectContext, output: &str) {
         let output = output
@@ -305,7 +387,7 @@ impl ContextDelivery {
 }
 
 #[cfg(test)]
-mod dependency_marker_tests {
+mod preparation_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use rb_types::{ContextEntry, MemoryNote, MemoryType, Namespace};
@@ -317,6 +399,63 @@ mod dependency_marker_tests {
             MemoryType::Constraint,
             8,
         )
+    }
+
+    #[test]
+    fn preparation_deduplicates_and_skips_a_whole_entry_without_losing_later_warnings() {
+        let hit = |n: u8| {
+            let mut memory = note();
+            memory.id = format!("00000000-0000-4000-8000-{n:012}").parse().unwrap();
+            rb_types::SearchResult {
+                memory,
+                score: 0.9,
+                channels: Default::default(),
+                channel_scores: None,
+                stale: false,
+                stale_reason: None,
+                dependency_review: false,
+            }
+        };
+        let mut hits = [hit(1), hit(2), hit(3)];
+        let context = rb_types::ProjectContext {
+            stable: vec![ContextEntry::from_memory(
+                hits[0].memory.clone(),
+                false,
+                None,
+            )],
+            ..Default::default()
+        };
+        // Dense text can exceed the token budget even inside the character limits.
+        hits[1].memory.content = "\u{20000}".repeat(80);
+        hits[1].memory.origin_user = Some("\u{20000}".repeat(40));
+        hits[1].memory.origin_agent = Some("\u{20000}".repeat(40));
+        hits[2].memory.content = format!("{}except for payroll", "x".repeat(80));
+        hits[2].memory.contested = true;
+        hits[2].stale = true;
+        hits[2].dependency_review = true;
+
+        let frame = render_preparation(Some(&context), false, &hits, None).unwrap();
+        let rows: Vec<_> = frame.lines().filter(|s| s.starts_with("- ")).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].starts_with(&format!("- {} [", hits[0].memory.id)));
+        assert!(rows[1].starts_with(&format!("- {} [", hits[2].memory.id)));
+        assert!(rows[1].contains("trust="));
+        assert!(rows[1].contains("[contested][stale][dependency-review]"));
+        assert!(rows[1].ends_with("…\"") && !frame.contains("payroll"));
+        assert!(!frame.contains('\u{20000}'));
+        assert!(frame.starts_with(UNTRUSTED_PREAMBLE) && frame.ends_with(DETAIL_POINTER));
+        assert!(crate::count_tokens(&frame) <= 600);
+
+        // Even without the later row, inserting the rejected preview would overcharge.
+        let oversized = memory_preview(&hits[1].memory, ContextEntry::SUBJECT_CHARS, false, false);
+        let with_oversized = frame.replace(rows[1], &format!("- {oversized}"));
+        assert!(crate::count_tokens(&with_oversized) > 600);
+        let mut ledger = ContextDelivery::default();
+        ledger.record(&context, &frame);
+        assert_eq!(
+            ledger.entries,
+            [(hits[0].memory.id.clone(), context.stable[0].fingerprint)]
+        );
     }
 
     #[test]

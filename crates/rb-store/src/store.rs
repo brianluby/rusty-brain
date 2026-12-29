@@ -6,6 +6,10 @@ mod as_of_tests;
 #[cfg(test)]
 mod choice_key_tests;
 mod core;
+mod decisions;
+mod graph_paths;
+#[cfg(test)]
+mod graph_paths_tests;
 mod history;
 mod internal;
 mod lifecycle;
@@ -242,4 +246,4 @@ pub use rename::NamespaceRenameOutcome;
 pub use retention::RetentionSweepEffects;
 pub use review::ReviewQueueParams;
 pub use scrub::ScrubOutcome;
-pub use stats::read_meta_embedding_model;
+pub use stats::{read_meta_embedding_model, ProjectSnapshot};

@@ -2,6 +2,9 @@
 
 ## Scope
 
+For ordinary-work observations, see the separate [adoption scorecard](adoption-scorecard.md).
+Its offline worksheet neither runs these controls nor changes their gates.
+
 `scripts/memory-scorecard.sh` is an OMP-native, five-arm runner. It invokes:
 
 ```bash

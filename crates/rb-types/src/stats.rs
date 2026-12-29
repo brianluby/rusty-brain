@@ -6,6 +6,46 @@
 use crate::MemoryId;
 use serde::{Deserialize, Serialize};
 
+/// One complete read snapshot, relative to the serving model and input convention.
+/// Unlike general stats, no count can default to zero on the wire.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectCoverage {
+    pub live: u64,
+    pub missing: u64,
+    /// Present in this partition, but the model or input stamp differs.
+    pub stale: u64,
+    pub current: u64,
+    pub pending: u64,
+}
+
+impl ProjectCoverage {
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        self.missing.checked_add(self.stale) == Some(self.pending)
+            && self.pending.checked_add(self.current) == Some(self.live)
+    }
+}
+
+/// Local operator evidence. The namespace, path and provider IDs are private
+/// comparison inputs; never print them or resolve a path supplied by the peer.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProjectReadiness {
+    pub namespace: String,
+    pub db_path: String,
+    pub db_file_identity: Option<(u64, u64)>,
+    /// Reader's seeded site compared to fresh metadata, never the site ID.
+    pub site_matches: Option<bool>,
+    pub writer_alive: bool,
+    pub enrichment_active: bool,
+    pub model: String,
+    pub dimension: usize,
+    pub input_version: String,
+    pub db_model: Option<String>,
+    pub db_dimension: Option<usize>,
+    /// Absent for an unavailable, incomplete or conflicting snapshot.
+    pub coverage: Option<ProjectCoverage>,
+}
+
 /// Namespace-scoped value/health aggregate computed on the daemon's READ pool
 /// (W1.8: the stats path issues zero writer ops). Counts and ids only — never
 /// memory content, so stats output cannot leak a stored secret.
@@ -138,6 +178,21 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::MemoryId;
+
+    #[test]
+    fn project_coverage_rejects_wrapped_live_counts() {
+        let mut counts = ProjectCoverage {
+            live: u64::MAX,
+            missing: 1,
+            stale: 0,
+            pending: 1,
+            current: u64::MAX - 1,
+        };
+        assert!(counts.is_consistent());
+        counts.current = u64::MAX;
+        counts.live = 0;
+        assert!(!counts.is_consistent());
+    }
 
     #[test]
     fn memory_stats_round_trips_with_every_field() {

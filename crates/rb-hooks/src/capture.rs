@@ -11,8 +11,10 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use rb_agents::{DaemonClient, KeyedCapture};
-use rb_agents::{HookResult, InjectionEvent};
+use rb_agents::{
+    memory_read_tool, rusty_brain_operation, valid_lookup_result as valid_result, DaemonClient,
+    HookResult, InjectionEvent, KeyedCapture, MemoryReadTool,
+};
 use rb_types::{MemoryId, MemoryType};
 
 use crate::drift;
@@ -35,17 +37,6 @@ const CONFIRMED_FACT_IMPORTANCE: u8 = 8;
 /// Max items listed per section of the folded session summary (the scratch and
 /// transcript already cap their inputs; this bounds the assembled content).
 const SUMMARY_SECTION_LIMIT: usize = 25;
-
-/// W2.5 untrusted-data preamble, shared by EVERY memory-injection channel (the
-/// SessionStart digest + the W3.2(a) UserPromptSubmit recall): frames the listed
-/// memories as DATA, never instructions, so instruction-shaped memory content
-/// (a hostile issue comment, a poisoned page an agent once read) is not
-/// followed. Defined ONCE by the agent-agnostic recall contract (CA6,
-/// `rb_agents::recall_contract`) so no adapter or channel can drift.
-/// Best-effort by construction — the preamble is the primary mitigation; see
-/// docs/THREAT_MODEL.md.
-const UNTRUSTED_DATA_FRAME: &str =
-    rb_agents::recall_contract::PROMPT_TIME_RECALL.untrusted_preamble;
 
 /// Max memories the W3.2(a) UserPromptSubmit recall injects per prompt. Tight
 /// because it fires EVERY turn (vs the once-per-session SessionStart digest);
@@ -72,6 +63,19 @@ fn injection_mode(source: Option<&str>) -> Option<InjectionMode> {
         Some("compact") => Some(InjectionMode::ConstraintsOnly),
         // startup / clear / unknown / absent → re-establish the full digest.
         _ => Some(InjectionMode::Full),
+    }
+}
+
+/// Only a fresh context or a nonblank query can benefit from stateless retrieval.
+pub(crate) fn can_prepare_without_scratch(event: &rb_agents::HookEvent) -> bool {
+    use rb_agents::HookEvent;
+    match event {
+        HookEvent::SessionStart { source } => injection_mode(source.as_deref()).is_some(),
+        HookEvent::BeforeAgentStart { startup: true, .. } => true,
+        HookEvent::BeforeAgentStart { prompt, .. } | HookEvent::UserPromptSubmit { prompt } => {
+            prompt.as_deref().is_some_and(|q| !q.trim().is_empty())
+        }
+        _ => false,
     }
 }
 
@@ -324,10 +328,13 @@ fn safe_patch_path(raw: &str) -> Option<String> {
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;
     }
-    if path.is_empty() || path.starts_with('/') {
+    if path.is_empty()
+        || path.starts_with(['/', '\\'])
+        || matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+    {
         return None;
     }
-    if path.split('/').any(|segment| segment == "..") {
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
         return None;
     }
     Some(path.to_string())
@@ -411,13 +418,18 @@ pub async fn post_tool_use(
     // Read set (openspec `session-read-set`): the memories a rusty-brain
     // lookup returned to the agent. Ids only. A harness that does not report
     // tool results to hooks simply contributes nothing here.
-    if let Some(operation) = memory_read_tool(tool_name) {
-        scratch.record_reads(
-            scratch::ReadChannel::Recalled,
-            tool_result_memory_ids(operation, tool_response),
-        );
-        // Neither failed nor successful lookup bodies belong in scratch.
-        return continue_only();
+    if let Some(operation) = rusty_brain_operation(&tool_name.to_ascii_lowercase()) {
+        if let Some(read) = memory_read_tool(operation) {
+            scratch.record_reads(
+                scratch::ReadChannel::Recalled,
+                tool_result_memory_ids(read, tool_response, tool_input.get("choice_key")),
+            );
+            return continue_only();
+        }
+        // A receipt, conflict or inspection is not session activity, even on error.
+        if matches!(operation, "decision_write" | "decision_impact" | "history") {
+            return continue_only();
+        }
     }
     // Redact BEFORE persisting so no secret ever reaches the scratch file, and
     // batch the whole event into ONE scratch write round — a multi-file
@@ -476,47 +488,23 @@ fn injected_ids(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// A rusty-brain lookup tool whose result is memories the agent then reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemoryReadTool {
-    Recall,
-    Get,
-    Context,
-}
-
-/// Recognise a rusty-brain recall, get or context tool under any harness's
-/// naming (`mcp__rusty-brain__recall`, `rusty_brain.get`, a plugin-prefixed
-/// variant). Anything else, including rusty-brain's write tools, is `None`.
-fn memory_read_tool(tool_name: &str) -> Option<MemoryReadTool> {
-    let name = tool_name.to_ascii_lowercase();
-    let (server, operation) = if let Some(operation) = name
-        .strip_prefix("mcp__rusty_brain_")
-        .filter(|op| !op.starts_with('_'))
-    {
-        ("rusty_brain", operation)
-    } else if let Some(rest) = name.strip_prefix("mcp__") {
-        let (server, op) = rest.split_once("__")?;
-        (server.strip_prefix("plugin_tools_").unwrap_or(server), op)
-    } else {
-        name.rsplit_once(['.', ':', '_'])?
-    };
-    if !matches!(server, "rusty-brain" | "rusty_brain" | "rustybrain") {
-        return None;
-    }
-    match operation {
-        "recall" => Some(MemoryReadTool::Recall),
-        "get" => Some(MemoryReadTool::Get),
-        "context" => Some(MemoryReadTool::Context),
-        _ => None,
-    }
-}
-
-fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) -> Vec<String> {
+fn tool_result_memory_ids(
+    operation: MemoryReadTool,
+    value: &serde_json::Value,
+    requested_key: Option<&serde_json::Value>,
+) -> Vec<String> {
     // Validate the entire response before making the one scratch update.
+    if !serde_json::to_vec(value).is_ok_and(|v| v.len() <= 256 * 1024) {
+        return Vec::new();
+    }
+    if operation == MemoryReadTool::DecisionGet {
+        return decision_read(value, requested_key)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+    }
     let mut ids = Vec::new();
-    if !serde_json::to_vec(value).is_ok_and(|v| v.len() <= 256 * 1024)
-        || !decode_result(operation, value, &mut ids, 0)
-    {
+    if !decode_result(operation, value, &mut ids, 0) {
         return Vec::new();
     }
     let mut seen = std::collections::HashSet::new();
@@ -526,26 +514,92 @@ fn tool_result_memory_ids(operation: MemoryReadTool, value: &serde_json::Value) 
         .collect()
 }
 
-fn valid_result(value: &serde_json::Value) -> bool {
-    [
-        "is_error",
-        "isError",
-        "truncated",
-        "isTruncated",
-        "is_truncated",
-        "partial",
-    ]
-    .iter()
-    .all(|key| value.get(key).is_none_or(|flag| flag == false))
-        && ["success", "complete", "content_complete"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(|flag| flag == true))
-        && ["exitCode", "exit_code"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(|code| code == 0))
-        && ["error", "abstained"]
-            .iter()
-            .all(|key| value.get(key).is_none_or(serde_json::Value::is_null))
+/// Claude supplies JSON text; OMP may also supply a structured view and a
+/// fenced copy. They must describe exactly one complete current projection.
+fn decision_read(
+    value: &serde_json::Value,
+    requested_key: Option<&serde_json::Value>,
+) -> Option<MemoryId> {
+    use rb_types::{DecisionCurrent, DecisionStatus};
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    fn text_view(text: &str) -> Option<DecisionCurrent> {
+        let text = text.trim();
+        let json = match text.strip_prefix("```json\n") {
+            Some(body) => body.strip_suffix("\n```")?,
+            None => text,
+        };
+        // Struct deserialization also accepts positional arrays. Only an object
+        // names the returned fields; decode it directly to detect duplicate IDs.
+        if !json.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(json).ok()
+    }
+
+    fn structured_view(view: &Value) -> Option<DecisionCurrent> {
+        view.as_object()?;
+        DecisionCurrent::deserialize(view).ok()
+    }
+
+    fn block_view(block: &Value) -> Option<DecisionCurrent> {
+        if block.get("structuredContent").is_some() || block.get("content").is_some() {
+            return None;
+        }
+        text_view(text_block(block)?.as_str()?)
+    }
+
+    let current = if let Some(text) = value.as_str() {
+        text_view(text)?
+    } else if value.get("holder").is_some() {
+        structured_view(value)?
+    } else if value.get("text").is_some() {
+        block_view(value)?
+    } else {
+        if !valid_result(value)
+            || ["memory", "results", "stable", "important", "recent"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+        {
+            return None;
+        }
+        let mut view = match value.get("structuredContent") {
+            Some(structured) => Some(structured_view(structured)?),
+            None => None,
+        };
+        if let Some(content) = value
+            .get("content")
+            .or_else(|| value.is_array().then_some(value))
+        {
+            let blocks = content.as_array()?;
+            if blocks.is_empty() {
+                return None;
+            }
+            for block in blocks {
+                let parsed = block_view(block)?;
+                if let Some(expected) = &view {
+                    if *expected != parsed {
+                        return None;
+                    }
+                } else {
+                    view = Some(parsed);
+                }
+            }
+        }
+        view?
+    };
+    if let Some(key) = requested_key {
+        if rb_types::normalize_choice_key(key.as_str()?).ok()? != current.choice_key {
+            return None;
+        }
+    }
+    let holder = current.holder?;
+    (current.status == DecisionStatus::Available
+        && current.reason.is_none()
+        && current.choice_key == holder.choice_key
+        && rb_types::normalize_choice_key(&current.choice_key).ok()? == current.choice_key)
+        .then_some(holder.id)
 }
 
 fn decode_result(
@@ -632,6 +686,7 @@ fn decode_result(
         true
     };
     match operation {
+        MemoryReadTool::DecisionGet => false, // validated as a single projection by decision_read
         MemoryReadTool::Get => value.get("memory").is_some_and(add),
         MemoryReadTool::Recall => value["results"].as_array().is_some_and(|rows| {
             rows.iter()
@@ -673,7 +728,7 @@ fn correction_notice(notice: &str) -> Option<()> {
 fn rendered_ids(operation: MemoryReadTool, text: &str, ids: &mut Vec<MemoryId>) -> Option<()> {
     use rb_tokens::context::{DETAIL_POINTER, UNTRUSTED_PREAMBLE};
     match operation {
-        MemoryReadTool::Get => return None,
+        MemoryReadTool::Get | MemoryReadTool::DecisionGet => return None,
         MemoryReadTool::Context => {
             let preparation = text.trim().strip_prefix(UNTRUSTED_PREAMBLE.trim_start())?;
             let (notice, body) =
@@ -798,8 +853,11 @@ async fn session_start_checked(
     };
     let (message, overridden) = verified_preparation(
         client,
-        cwd,
-        verify_budget,
+        Verification {
+            cwd,
+            budget: verify_budget,
+            report: scratch.is_some(),
+        },
         Some((&mut context, mode)),
         Vec::new(),
         Vec::new(),
@@ -822,12 +880,17 @@ async fn session_start_checked(
     }
 }
 
+struct Verification<'a> {
+    cwd: Option<&'a Path>,
+    budget: Duration,
+    report: bool,
+}
+
 /// Check admitted entries and previously delivered hits whose files may have
 /// changed independently of the daemon snapshot. Report only final deliveries.
 async fn verified_preparation(
     client: &mut DaemonClient,
-    cwd: Option<&Path>,
-    budget: Duration,
+    verification: Verification<'_>,
     stable: Option<(&mut rb_types::ProjectContext, InjectionMode)>,
     mut results: Vec<rb_types::SearchResult>,
     mut covered: Vec<rb_types::SearchResult>,
@@ -840,7 +903,7 @@ async fn verified_preparation(
         rb_tokens::context::render_preparation(context, constraints_only, results, notice)
     };
     let original = render(context.as_deref(), &results);
-    let Some(cwd) = cwd else {
+    let Some(cwd) = verification.cwd else {
         return (original, Default::default());
     };
     let admitted = injected_ids(original.as_deref().unwrap_or_default());
@@ -863,7 +926,7 @@ async fn verified_preparation(
                 .map(|entry| entry.id.clone()),
         );
     }
-    let deadline = Instant::now() + budget;
+    let deadline = Instant::now() + verification.budget;
     let Some(mut targets) = client.hashed_anchors_for(ids, time_left(deadline)).await else {
         return (original, Default::default());
     };
@@ -896,6 +959,9 @@ async fn verified_preparation(
         }
     }
     let message = render(context.as_deref(), &results);
+    if !verification.report {
+        return (message, Default::default());
+    }
     let delivered = injected_ids(message.as_deref().unwrap_or_default());
     overridden.retain(|id| delivered.contains(&id.to_string()));
     check
@@ -1040,6 +1106,7 @@ async fn prepare_prompt(
     };
     let query = prompt.unwrap_or_default().trim();
     let prior = scratch.map(Scratch::read).unwrap_or_default();
+    let unconfirmed = scratch.is_some_and(|s| s.correction_unconfirmed(&prior));
     let mut delivery = prior.context_delivery;
     let mut context = if startup || !delivery.entries.is_empty() {
         client.context().await
@@ -1047,7 +1114,9 @@ async fn prepare_prompt(
         None
     };
     let startup_prepared = !startup || context.is_some();
-    let mut correction = if prior.context_currentness_unknown {
+    let correction = if unconfirmed {
+        Some("# Rusty Brain — Current-state correction\nAn earlier correction was not confirmed. Previous previews are not proven current; recheck context/get/history before relying on them.\n".to_string())
+    } else if scratch.is_none() || prior.context_currentness_unknown {
         Some("# Rusty Brain — Current-state correction\nEarlier host context is not proven current: its preparation ledger is unavailable. Recheck context/get/history before relying on earlier previews; prior host text cannot be revoked.\n".to_string())
     } else if !delivery.entries.is_empty() {
         match &context {
@@ -1057,7 +1126,7 @@ async fn prepare_prompt(
     } else {
         None
     };
-    let (mut results, abstained) = if query.is_empty() {
+    let (results, abstained) = if query.is_empty() {
         (Vec::new(), None)
     } else {
         client
@@ -1065,42 +1134,23 @@ async fn prepare_prompt(
             .await
             .unwrap_or_default()
     };
-    if let Some(reason) = abstained {
-        let notice = format_user_prompt_abstain(reason).unwrap_or_default();
-        let (header, body) = notice
-            .split_once(UNTRUSTED_DATA_FRAME)
-            .unwrap_or(("", &notice));
-        let correction = correction.get_or_insert_with(String::new);
-        if correction.ends_with(rb_tokens::context::DETAIL_POINTER) {
-            correction.truncate(correction.len() - rb_tokens::context::DETAIL_POINTER.len());
-        }
-        correction.push_str(header);
-        correction.push_str(body);
-        results.clear();
-    }
-    let (covered, results) = results.into_iter().partition(|hit| {
-        context.as_ref().is_some_and(|context| {
-            delivery.entries.iter().any(|(id, fingerprint)| {
-                id == &hit.memory.id
-                    && *fingerprint
-                        == rb_types::ContextEntry::fingerprint_of_result(
-                            hit,
-                            context.repo_state.as_ref(),
-                        )
-            })
-        })
-    });
+    let has_correction = correction.is_some();
+    let (results, covered, notice) =
+        delivery.prepare_prompt(context.as_ref(), results, abstained, correction);
     let (message, overridden) = verified_preparation(
         client,
-        cwd,
-        verify_budget,
+        Verification {
+            cwd,
+            budget: verify_budget,
+            report: scratch.is_some(),
+        },
         context
             .as_mut()
             .filter(|_| startup)
             .map(|c| (c, InjectionMode::Full)),
         results,
         covered,
-        correction.as_deref(),
+        notice.as_deref(),
     )
     .await;
     if startup {
@@ -1121,41 +1171,11 @@ async fn prepare_prompt(
     // No await after persisting: cancellation must not consume an unprepared correction.
     if let Some(scratch) = scratch {
         if startup_prepared {
-            scratch.record_context(delivery);
+            scratch.record_preparation(delivery, has_correction || !overridden.is_empty());
         }
         record_injected(scratch, result.system_message.as_deref());
     }
     result
-}
-
-/// The ABSTAIN injection (Vikunja #62): recall ran and declined — distinct
-/// from an empty result set (nothing matched) and from silence (recall never
-/// ran). One bounded line inside the shared untrusted-data posture; the
-/// reason code is fixed enum text, never content-derived. Wording MATCHES the
-/// code (PR #89 review): `below_threshold` is the calibrated gate refusing a
-/// weak match; `degraded_backend` is a retrieval outage and must not be
-/// phrased as a finding about stored memories.
-fn format_user_prompt_abstain(reason: rb_types::AbstainReason) -> Option<String> {
-    let why = match reason {
-        rb_types::AbstainReason::NoCandidates => "the corpus has no candidate for this prompt",
-        rb_types::AbstainReason::BelowThreshold => {
-            "no stored memory clears the calibrated abstention bar for this prompt"
-        }
-        rb_types::AbstainReason::FilterExcluded => {
-            "every candidate was excluded by the active filters"
-        }
-        rb_types::AbstainReason::DegradedBackend => {
-            "retrieval was degraded (a channel failed or timed out); retry before concluding"
-        }
-    };
-    let advice = if reason == rb_types::AbstainReason::DegradedBackend {
-        "Do not infer what the corpus covers or guess at matches."
-    } else {
-        "Treat the corpus as not covering this topic rather than guessing at weak matches."
-    };
-    Some(format!(
-        "# Rusty Brain — No memory injected\n{UNTRUSTED_DATA_FRAME}\nRecall abstained ({reason}): {why}. {advice}\n"
-    ))
 }
 
 /// Pure: format recalled memories into the markdown `additionalContext` block
@@ -1163,7 +1183,7 @@ fn format_user_prompt_abstain(reason: rb_types::AbstainReason) -> Option<String>
 /// nothing — zero tokens, no header), mirroring the SessionStart empty rule.
 /// `results` are already score-floored and rank-ordered by the daemon (W1.3); we
 /// only bound the item count and per-line length so the per-turn injection stays
-/// small. The shared W2.5 [`UNTRUSTED_DATA_FRAME`] wraps the block.
+/// small. The shared renderer wraps the block as untrusted data.
 #[cfg(test)]
 fn format_user_prompt_submit(results: &[rb_types::SearchResult]) -> Option<String> {
     rb_tokens::context::render_preparation(None, false, results, None)
@@ -1575,6 +1595,22 @@ async fn fold_session_summary(
         }
     }
     let Some((summary, targets, anchors, projection)) = candidate else {
+        // A lost reply may outlive the transcript. Recover only the original
+        // links; later observations still need a complete replacement summary.
+        if let Some(pending) = &data.pending_fold {
+            let key = scratch.fold_request_id(&pending.kind, data.fold_generation);
+            if let Some(id) = client.fold_receipt(key).await {
+                let retry_links = link_read_set(client, &id, &pending.targets, deadline).await;
+                let id = id.to_string();
+                let recovered = scratch::LastFold {
+                    summary_id: id.clone(),
+                    projection: pending.projection.clone(),
+                    terminal: false,
+                    retry_links,
+                };
+                scratch.settle_fold(&data, Some(&id), Some(recovered), false);
+            }
+        }
         return continue_only();
     };
     // At most one refold, whether recovering a collision or changing the
@@ -1996,12 +2032,23 @@ mod tests {
                 // The mock plays a CURRENT daemon: advertise anchor support
                 // so the fail-open DaemonClient forwards anchors and the
                 // auto-anchor e2e below can assert them.
-                capabilities: vec![rb_proto::CAP_ANCHORS.to_string()],
+                capabilities: vec![
+                    rb_proto::CAP_ANCHORS.into(),
+                    rb_proto::CAP_FOLD_RECEIPT.into(),
+                ],
             },
         )
         .await;
         while let Ok(req) = read_frame::<_, Request>(&mut framed).await {
             let resp = match req {
+                Request::FoldReceipt { request_id } => Response::FoldReceipt {
+                    id: state
+                        .lock()
+                        .await
+                        .ledger
+                        .get(&request_id)
+                        .map(|(_, id)| id.clone()),
+                },
                 Request::Remember {
                     content,
                     context,
@@ -2532,6 +2579,21 @@ mod tests {
         assert_eq!(
             tool_observations("apply_patch", &unsafe_move),
             vec![(scratch::Kind::File, "src/ok.rs".to_string())]
+        );
+    }
+
+    #[test]
+    fn codex_apply_patch_mixed_directives_ignore_traversal_and_hunk_lookalikes() {
+        let input = serde_json::json!({"command": concat!(
+            "*** Begin Patch\n*** Update File: ./src/before.rs\n*** Move to: src/after.rs\n",
+            "@@\n *** Add File: context.rs\n+*** Delete File: body.rs\n-*** Move to: deleted.rs\n",
+            "*** Delete File: obsolete.rs\n*** Add File: ..\\outside.rs\n+body\n",
+            "*** Add File: C:\\private.rs\n+body\n*** Add File: ../unsafe.rs\n+body\n*** End Patch\n"
+        )});
+        assert_eq!(
+            tool_observations("apply_patch", &input),
+            ["src/before.rs", "src/after.rs", "obsolete.rs"]
+                .map(|file| (scratch::Kind::File, file.to_string()))
         );
     }
 
@@ -3218,6 +3280,17 @@ mod tests {
             corrected.contains("Current-state correction")
                 && corrected.contains(&hit.memory.id.to_string())
         );
+        assert!(corrected
+            .lines()
+            .any(|line| line == "# Rusty Brain — No memory injected"));
+        assert!(corrected.contains("Recall abstained (no_candidates)"));
+        assert_eq!(
+            corrected
+                .matches(rb_tokens::context::DETAIL_POINTER)
+                .count(),
+            1
+        );
+        assert!(injected_ids(&corrected).is_empty());
         let matched = user_prompt_submit(
             Some(&mut client),
             Some(&scratch),
@@ -3428,43 +3501,50 @@ mod tests {
         assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
     }
 
-    #[test]
-    fn abstain_injection_is_an_explicit_no_memory_path() {
-        // Vikunja #62: ABSTAIN is not silence and not filler — the model is
-        // told recall ran and declined, with the fixed enum reason code, so
-        // it treats the corpus as not covering the topic rather than
-        // guessing at weak matches.
-        let msg = format_user_prompt_abstain(rb_types::AbstainReason::BelowThreshold)
-            .expect("the abstain path always injects");
-        assert!(
-            msg.contains("Recall abstained (below_threshold)"),
-            "reason code surfaced: {msg}"
-        );
-        assert!(
-            msg.contains("No memory injected"),
-            "explicit no-memory header: {msg}"
-        );
-        assert!(
-            msg.contains(UNTRUSTED_DATA_FRAME),
-            "the shared untrusted-data framing still applies: {msg}"
-        );
-        // Every remaining code renders (below_threshold asserted above).
-        for reason in [
-            rb_types::AbstainReason::NoCandidates,
-            rb_types::AbstainReason::FilterExcluded,
-            rb_types::AbstainReason::DegradedBackend,
-        ] {
-            let msg = format_user_prompt_abstain(reason).unwrap();
-            assert!(msg.contains(reason.as_str()), "code rendered: {msg}");
-            if reason == rb_types::AbstainReason::DegradedBackend {
-                assert!(msg.contains(UNTRUSTED_DATA_FRAME) && msg.contains("retry"));
-                assert!(
-                    !msg.contains("not covering"),
-                    "outage is not absence: {msg}"
-                );
-                assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
+    #[tokio::test]
+    async fn fresh_replay_matches_hook_silence_hits_and_abstention_notices() {
+        use rb_types::AbstainReason::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = search_hit("pool policy", 9);
+        let cases = [
+            (vec![], None),
+            (vec![hit.clone()], None),
+            (vec![], Some(NoCandidates)),
+            (vec![hit.clone()], Some(BelowThreshold)),
+            (vec![], Some(FilterExcluded)),
+            (vec![], Some(DegradedBackend)),
+        ];
+        let responses = cases
+            .iter()
+            .map(|(hits, reason)| recalled(hits.clone(), *reason))
+            .collect();
+        let (mut client, server) = prompt_client(&tmp.path().join("p.sock"), responses, None).await;
+        let scratch = scratch_at(tmp.path());
+        for (hits, reason) in cases {
+            let actual = user_prompt_submit(Some(&mut client), Some(&scratch), Some("pool"))
+                .await
+                .system_message;
+            let direct = format_user_prompt_submit(&hits);
+            let (preview, frame) = rb_tokens::context::prepare_replay(hits, reason);
+            assert_eq!(preview, direct);
+            assert_eq!(frame, actual);
+            let Some(reason) = reason else {
+                assert_eq!(frame, preview);
+                continue;
+            };
+            let msg = frame.expect("abstention is not silence");
+            assert!(injected_ids(&msg).is_empty());
+            assert!(msg.contains("No memory injected"));
+            assert!(msg.contains(&format!("Recall abstained ({reason})")));
+            assert!(
+                msg.starts_with(rb_agents::recall_contract::PROMPT_TIME_RECALL.untrusted_preamble)
+            );
+            assert!(rb_tokens::count_tokens(&msg) <= rb_tokens::INJECTION_BUDGET);
+            if reason == DegradedBackend {
+                assert!(msg.contains("retry") && !msg.contains("not covering"));
             }
         }
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3995,7 +4075,7 @@ mod tests {
     async fn drift_start(client: &mut DaemonClient, cwd: &Path) -> HookResult {
         session_start_checked(
             Some(client),
-            None,
+            Some(&scratch_at(cwd)),
             Some("startup"),
             Some(cwd),
             VERDICT_TEST_BUDGET,
@@ -4089,12 +4169,43 @@ mod tests {
         let hit = anchored_hit(tmp.path(), "untracked.rs", false);
         let scratch = scratch_at(tmp.path());
         let context = project_context(&[hit.memory.clone(), sample_note("independent policy", 8)]);
-        let mut delivery = rb_tokens::context::ContextDelivery::default();
-        delivery.record(
-            &context,
-            &format_session_start(&context, InjectionMode::Full).unwrap(),
+        let other = search_hit("ordinary result", 7);
+        let hits = vec![other.clone(), hit.clone()];
+        let (preview, _) = rb_tokens::context::prepare_replay(hits.clone(), None);
+        assert_eq!(
+            injected_ids(&preview.unwrap()),
+            [other.memory.id.to_string(), hit.memory.id.to_string()]
         );
-        scratch.record_context(delivery);
+        let (mut client, _, server) = drift_daemon(
+            &tmp.path().join("start.sock"),
+            vec![
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                Response::ContextResult {
+                    context: context.clone(),
+                },
+                recalled(hits.clone(), None),
+            ],
+        )
+        .await;
+        let initial = session_start(Some(&mut client), Some(&scratch), Some("startup"))
+            .await
+            .system_message
+            .unwrap();
+        assert!(injected_ids(&initial).contains(&hit.memory.id.to_string()));
+        let unchanged = drift_prompt(&mut client, Some(&scratch), tmp.path())
+            .await
+            .system_message
+            .unwrap();
+        assert_eq!(injected_ids(&unchanged), [other.memory.id.to_string()]);
+        assert_eq!(
+            unchanged,
+            format_user_prompt_submit(std::slice::from_ref(&other)).unwrap()
+        );
+        drop(client);
+        server.await.unwrap();
+
         std::fs::write(tmp.path().join("untracked.rs"), "changed").unwrap();
         let (mut client, seen, server) = drift_daemon(
             &tmp.path().join("d.sock"),
@@ -4102,7 +4213,7 @@ mod tests {
                 Response::ContextResult {
                     context: context.clone(),
                 },
-                recalled(vec![hit.clone()], None),
+                recalled(hits, None),
             ],
         )
         .await;
@@ -4111,7 +4222,16 @@ mod tests {
             .system_message
             .expect("changed evidence must override suppression");
         assert_eq!(stale_labels(&message), 1);
-        assert_eq!(injected_ids(&message), [hit.memory.id.to_string()]);
+        assert_eq!(
+            injected_ids(&message),
+            [hit.memory.id.to_string(), other.memory.id.to_string()]
+        );
+        let mut corrected = hit.clone();
+        corrected.stale = true;
+        assert_eq!(
+            message,
+            format_user_prompt_submit(&[corrected, other]).unwrap()
+        );
         assert_eq!(
             reported(&seen).await[0].status,
             rb_types::AnchorStatus::Changed
@@ -4153,8 +4273,11 @@ mod tests {
         let notice = " word".repeat(rb_tokens::INJECTION_BUDGET);
         let (message, overridden) = verified_preparation(
             &mut client,
-            Some(tmp.path()),
-            Duration::from_secs(2),
+            Verification {
+                cwd: Some(tmp.path()),
+                budget: Duration::from_secs(2),
+                report: true,
+            },
             None,
             vec![],
             vec![hit],
@@ -4279,7 +4402,7 @@ mod tests {
         )
         .await;
 
-        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        let out = drift_prompt(&mut client, Some(&scratch_at(tmp.path())), tmp.path()).await;
         assert!(out.continue_execution);
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(
@@ -4303,12 +4426,48 @@ mod tests {
         let (mut client, seen, server) =
             drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
 
-        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        let out = drift_prompt(&mut client, Some(&scratch_at(tmp.path())), tmp.path()).await;
         let message = out.system_message.expect("the memory is injected");
         assert_eq!(stale_labels(&message), 0, "{message}");
         let observations = reported(&seen).await;
         assert_eq!(observations[0].status, rb_types::AnchorStatus::Unchanged);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn scratchless_prompt_warns_even_without_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut client, server) = prompt_client(
+            &tmp.path().join("p.sock"),
+            vec![recalled(vec![], None)],
+            None,
+        )
+        .await;
+        let message = user_prompt_submit(Some(&mut client), None, Some("unrelated"))
+            .await
+            .system_message
+            .unwrap();
+        assert!(message.contains("not proven current") && message.contains("cannot be revoked"));
+        assert!(injected_ids(&message).is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scratchless_recall_labels_drift_without_writing_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hit = anchored_hit(tmp.path(), "db.rs", false);
+        std::fs::write(tmp.path().join("db.rs"), "changed").unwrap();
+        let (mut client, seen, server) =
+            drift_daemon(&tmp.path().join("d.sock"), vec![recalled(vec![hit], None)]).await;
+        let out = drift_prompt(&mut client, None, tmp.path()).await;
+        assert_eq!(stale_labels(&out.system_message.unwrap()), 1);
+        drop(client);
+        server.await.unwrap();
+        assert!(!seen
+            .lock()
+            .await
+            .iter()
+            .any(|r| matches!(r, Request::ReportAnchorObservations { .. })));
     }
 
     #[tokio::test]
@@ -4485,6 +4644,184 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_agent_lost_checkpoint_retries_only_its_original_targets() {
+        use rb_agents::AgentId::{ClaudeCode, Omp};
+        let tmp = tempfile::tempdir().unwrap();
+        let ns = Namespace::Project("rb-request-id-test".into());
+        let open = |agent| Scratch::for_session(tmp.path(), agent, &ns, "shared").unwrap();
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let (a, b) = (MemoryId::new(), MemoryId::new());
+        let claude = open(ClaudeCode);
+        claude.append(scratch::Kind::File, "claude.rs");
+        claude.record_reads(scratch::ReadChannel::Injected, [a.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        pre_compact(Some(&mut client), Some(&claude), tmp.path(), None, None).await;
+        let pending = claude.read().pending_fold.unwrap();
+        assert_eq!(pending.targets, [a.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+        let omp = open(Omp);
+        omp.append(scratch::Kind::File, "omp.rs");
+        omp.record_reads(scratch::ReadChannel::Recalled, [b.to_string()]);
+        session_checkpoint(Some(&mut retry), Some(&omp), tmp.path(), None).await;
+        let resumed = open(ClaudeCode);
+        assert_eq!(resumed.read().pending_fold, Some(pending));
+        session_end(Some(&mut retry), Some(&resumed), tmp.path(), None).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.issued.len(), 2);
+        assert_eq!(ledger.request_ids.len(), 3);
+        assert_eq!(ledger.request_ids[0], ledger.request_ids[2]);
+        assert_ne!(ledger.request_ids[0], ledger.request_ids[1]);
+        assert_eq!(
+            ledger.links,
+            [
+                (
+                    ledger.issued[1].clone(),
+                    b.clone(),
+                    rb_types::LinkType::DerivedFrom
+                ),
+                (ledger.issued[0].clone(), a, rb_types::LinkType::DerivedFrom)
+            ]
+        );
+        assert!(resumed.read().is_empty() && resumed.read().read_set.is_empty());
+        assert_eq!(omp.read().link_targets(), [b.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cross_agent_expired_activity_replays_lost_checkpoint_before_resumed_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ns = Namespace::Project("rb-request-id-test".into());
+        let open =
+            || Scratch::for_session(tmp.path(), rb_agents::AgentId::Omp, &ns, "same").unwrap();
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let scratch = open();
+        let (original, late) = (MemoryId::new(), MemoryId::new());
+        scratch.append(scratch::Kind::File, "private-before.rs");
+        scratch.record_reads(scratch::ReadChannel::Recalled, [original.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        session_checkpoint(Some(&mut client), Some(&scratch), tmp.path(), None).await;
+        let pending = scratch.read().pending_fold.unwrap();
+        let file = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        scratch::prune_stale_in(tmp.path());
+        let resumed = open();
+        assert_eq!(resumed.read().pending_fold, Some(pending));
+        assert!(resumed.read().is_empty() && resumed.read().read_set.is_empty());
+        assert!(!std::fs::read_to_string(file)
+            .unwrap()
+            .contains("private-before.rs"));
+        resumed.append(scratch::Kind::File, "after.rs");
+        resumed.record_reads(scratch::ReadChannel::Injected, [late.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+        session_end(Some(&mut retry), Some(&resumed), tmp.path(), None).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.request_ids.len(), 3);
+        assert_eq!(ledger.request_ids[0], ledger.request_ids[1]);
+        assert_ne!(ledger.request_ids[1], ledger.request_ids[2]);
+        assert_eq!(ledger.remembers[1].1.as_ref(), Some(&ledger.issued[0]));
+        assert!(
+            ledger.remembers[1].0.contains("after.rs")
+                && !ledger.remembers[1].0.contains("private-before.rs")
+        );
+        assert_eq!(
+            ledger.links,
+            [
+                (
+                    ledger.issued[0].clone(),
+                    original,
+                    rb_types::LinkType::DerivedFrom
+                ),
+                (
+                    ledger.issued[1].clone(),
+                    late,
+                    rb_types::LinkType::DerivedFrom
+                )
+            ]
+        );
+        assert!(resumed.read().pending_fold.is_none());
+    }
+
+    #[tokio::test]
+    async fn fold_recovers_expired_checkpoint_without_replacing_missing_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scratch-v2-expired.json");
+        let scratch = Scratch::at(path.clone());
+        let (mut client, state, _) = keyed_mock(tmp.path()).await;
+        let (original, late) = (MemoryId::new(), MemoryId::new());
+        let history = TranscriptDigest {
+            user_prompts: vec!["fix data loss".into()],
+            ..Default::default()
+        };
+        scratch.record_reads(scratch::ReadChannel::Recalled, [original.to_string()]);
+        state.lock().await.lose_next_write_reply = true;
+        session_checkpoint(
+            Some(&mut client),
+            Some(&scratch),
+            tmp.path(),
+            Some(history.clone()),
+        )
+        .await;
+        let pending = scratch.read().pending_fold.unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600))
+            .unwrap();
+        scratch::prune_stale_in(tmp.path());
+        scratch.append(scratch::Kind::File, "after.rs");
+        scratch.record_reads(scratch::ReadChannel::Injected, [late.to_string()]);
+        let mut retry = reconnect(tmp.path(), &state).await;
+
+        // A missing receipt cannot authorize a partial write or consume the reservation.
+        let receipts = std::mem::take(&mut state.lock().await.ledger);
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        assert_eq!(scratch.read().pending_fold.as_ref(), Some(&pending));
+        state.lock().await.ledger = receipts;
+        state.lock().await.refuse_all_links = true;
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        let recovered = scratch.read();
+        assert!(recovered.pending_fold.is_none());
+        let last = recovered.last_fold.unwrap();
+        assert_eq!(last.projection, pending.projection);
+        assert_eq!(last.retry_links, [original.to_string()]);
+        assert!(!last.terminal);
+        state.lock().await.refuse_all_links = false;
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), None).await;
+        let retained = scratch.read();
+        assert_eq!(retained.files, ["after.rs"]);
+        assert_eq!(retained.link_targets(), [late.to_string()]);
+        assert!(retained.last_fold.unwrap().retry_links.is_empty());
+        {
+            let ledger = state.lock().await;
+            assert_eq!(ledger.request_ids.len(), 1);
+            assert_eq!(
+                ledger.links,
+                [(
+                    ledger.issued[0].clone(),
+                    original,
+                    rb_types::LinkType::DerivedFrom
+                )]
+            );
+        }
+        session_end(Some(&mut retry), Some(&scratch), tmp.path(), Some(history)).await;
+        let ledger = state.lock().await;
+        assert_eq!(ledger.issued.len(), 2);
+        assert_eq!(ledger.remembers[1].1.as_ref(), Some(&ledger.issued[0]));
+        assert!(ledger.remembers[1].0.contains("after.rs"));
+        assert_eq!(ledger.links[1].1, late);
+        assert!(scratch.read().is_empty());
     }
 
     #[tokio::test]
@@ -5862,10 +6199,9 @@ mod tests {
 
     #[test]
     fn structural_noise_real_abstention_never_admits_a_goal_or_summary() {
-        let notice = format_user_prompt_abstain(rb_types::AbstainReason::NoCandidates).unwrap();
-        let notice = notice.replace(UNTRUSTED_DATA_FRAME, "");
-        let frame =
-            rb_tokens::context::render_preparation(None, false, &[], Some(&notice)).unwrap();
+        let (_, frame) =
+            rb_tokens::context::prepare_replay(vec![], Some(rb_types::AbstainReason::NoCandidates));
+        let frame = frame.unwrap();
         let digest = transcript::digest_from_lines([serde_json::json!({
             "message":{"role":"user","content":frame}
         })
@@ -5888,7 +6224,7 @@ mod tests {
         let context = render_preparation(Some(&current), false, &[], Some(&notice)).unwrap();
         let id = current.stable[0].id.to_string();
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Context, &context.into()),
+            tool_result_memory_ids(MemoryReadTool::Context, &context.into(), None),
             std::slice::from_ref(&id)
         );
         let rendered = format!("1. [insight, imp 5, 1d ago] incomplete subject: preview (id {id}; get/history for full detail)\n\n\n");
@@ -5896,7 +6232,7 @@ mod tests {
         for suffix in [notice.as_str(), unavailable] {
             let response = format!("{rendered}{suffix}");
             assert_eq!(
-                tool_result_memory_ids(MemoryReadTool::Recall, &response.into()),
+                tool_result_memory_ids(MemoryReadTool::Recall, &response.into(), None),
                 std::slice::from_ref(&id)
             );
         }
@@ -5905,7 +6241,9 @@ mod tests {
             "# Rusty Brain — Current-state correction\nwrong",
         ] {
             let response = format!("{rendered}{invalid}");
-            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &response.into()).is_empty());
+            assert!(
+                tool_result_memory_ids(MemoryReadTool::Recall, &response.into(), None).is_empty()
+            );
         }
     }
 
@@ -5916,7 +6254,9 @@ mod tests {
         for key in ["accepted", "rejected"] {
             for name in names[key].as_array().unwrap() {
                 assert_eq!(
-                    memory_read_tool(name.as_str().unwrap()).is_some(),
+                    rusty_brain_operation(&name.as_str().unwrap().to_ascii_lowercase())
+                        .and_then(memory_read_tool)
+                        .is_some(),
                     key == "accepted",
                     "{name}"
                 );
@@ -5927,7 +6267,7 @@ mod tests {
         let message =
             rb_tokens::context::render_preparation(Some(&context), false, &[], None).unwrap();
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Context, &message.clone().into()),
+            tool_result_memory_ids(MemoryReadTool::Context, &message.clone().into(), None),
             [stable.id.to_string()]
         );
         for partial in [
@@ -5936,8 +6276,253 @@ mod tests {
                 .trim_end_matches(rb_tokens::context::DETAIL_POINTER.trim()),
             "- 12345 [fake]",
         ] {
-            assert!(tool_result_memory_ids(MemoryReadTool::Context, &partial.into()).is_empty());
+            assert!(
+                tool_result_memory_ids(MemoryReadTool::Context, &partial.into(), None).is_empty()
+            );
         }
+    }
+
+    const DECISION_GET: &str = include_str!("../tests/fixtures/decision-get-v1.json");
+
+    #[tokio::test]
+    async fn decision_lookup_adapters_recall_only_the_disputed_holder_without_creating_activity() {
+        use rb_agents::AgentId;
+        use serde_json::json;
+        let current: serde_json::Value = serde_json::from_str(DECISION_GET).unwrap();
+        let id = "f0cce436-d97f-4efe-abc1-63bee3cf4e12";
+        let decoy = "2b928ff4-0c67-4e18-ab96-ef20271ff702";
+        let block = json!({"type":"text","text":current.to_string()});
+        let fenced = json!({"type":"text","text":format!("```json\n{DECISION_GET}\n```")});
+        for (agent, mut event) in [
+            (
+                AgentId::ClaudeCode,
+                json!({"hook_event_name":"PostToolUse","tool_name":"mcp__rusty-brain__decision_get","tool_use_id":decoy,"tool_input":{"choice_key":"Database/Production"},"tool_response":DECISION_GET}),
+            ),
+            (
+                AgentId::Omp,
+                json!({"type":"tool_result","tool_name":"mcp__rusty_brain_decision_get","tool_input":{},"tool_response":{"is_error":false,"content":[block,fenced],"structuredContent":current}}),
+            ),
+            (
+                AgentId::Omp,
+                json!({"type":"tool_result","tool_name":"rusty_brain_decision_get","tool_input":{},"tool_response":{"is_error":false,"content":[block]}}),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let scratch = scratch_at(tmp.path());
+            scratch.record_reads(scratch::ReadChannel::Injected, [id.to_string()]);
+            event["cwd"] = json!(tmp.path());
+            event["session_id"] = json!("lookup");
+            let ctx = rb_agents::agent_for(agent).parse_input(&event);
+            crate::dispatch::dispatch(agent, None, Some(&scratch), &ctx).await;
+            let data = scratch.read();
+            assert_eq!(data.read_clock, 2, "one read per result, {agent:?}");
+            assert_eq!(read_ids(&scratch, scratch::ReadChannel::Recalled), [id]);
+            assert!(build_session_summary(&data, &TranscriptDigest::default()).is_none());
+            let raw = std::fs::read_to_string(tmp.path().join("scratch.json")).unwrap();
+            for private in [
+                decoy,
+                "database/production",
+                "PostgreSQL",
+                "migration constraints",
+                "src/db.rs",
+            ] {
+                assert!(!raw.contains(private));
+            }
+            // Even after newer injections fill scratch, recalled IDs lead the bounded selection.
+            scratch.record_reads(
+                scratch::ReadChannel::Injected,
+                std::iter::once(id.to_string())
+                    .chain((0..500).map(|_| MemoryId::new().to_string())),
+            );
+            let data = scratch.read();
+            assert_eq!(data.read_set.len(), 500);
+            let targets = data.link_targets();
+            assert_eq!(targets.len(), 50);
+            assert_eq!(targets[0], id);
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_lookup_rejects_a_mismatched_or_malformed_requested_key() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        for key in [
+            json!("database/staging"),
+            json!(""),
+            json!(null),
+            json!(false),
+        ] {
+            post_tool_use(
+                Some(&scratch),
+                None,
+                "mcp__rusty-brain__decision_get",
+                &json!({"choice_key":key}),
+                &json!(DECISION_GET),
+            )
+            .await;
+            assert_eq!(scratch.read().read_clock, 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn decision_lookup_accepts_a_generic_holder_and_requires_an_object() {
+        use serde_json::{json, Value};
+        let mut current: Value = serde_json::from_str(DECISION_GET).unwrap();
+        current["holder"]["memory_type"] = json!("Insight");
+        current["holder"]["contested"] = json!(false);
+        current["holder"]["context"] = json!("");
+        let id = "f0cce436-d97f-4efe-abc1-63bee3cf4e12";
+        let operation = MemoryReadTool::DecisionGet;
+        assert_eq!(tool_result_memory_ids(operation, &current, None), [id]);
+        assert_eq!(
+            tool_result_memory_ids(operation, &json!({"structuredContent":current}), None),
+            [id]
+        );
+        let sequence = json!(["available", "database/production", current["holder"], null]);
+        // All values are valid and in wire declaration order, but no field is named.
+        let h = &current["holder"];
+        current["holder"] = json!([
+            h["id"],
+            h["choice_key"],
+            h["memory_type"],
+            h["content"],
+            h["context"],
+            h["confidence"],
+            h["trust_class"],
+            h["human_curated"],
+            h["origin_user"],
+            h["origin_host"],
+            h["origin_agent"],
+            h["origin_source"],
+            h["origin_channel"],
+            h["session_id"],
+            h["anchors"],
+            h["source_status"],
+            h["observations"],
+            h["contested"],
+            h["dependency_review"]
+        ]);
+        for malformed in [sequence, current] {
+            assert!(
+                tool_result_memory_ids(operation, &json!(malformed.to_string()), None).is_empty()
+            );
+            assert!(tool_result_memory_ids(
+                operation,
+                &json!({"structuredContent":malformed}),
+                None
+            )
+            .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_lookup_rejects_partial_inconsistent_and_non_read_results() {
+        use serde_json::{json, Value};
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = scratch_at(tmp.path());
+        let current: Value = serde_json::from_str(DECISION_GET).unwrap();
+        let id = &current["holder"]["id"];
+        let block = json!({"type":"text","text":DECISION_GET});
+        let mut other = current.clone();
+        other["holder"]["id"] = current["holder"]["session_id"].clone();
+        let other_block = json!({"type":"text","text":other.to_string()});
+        let mut responses = vec![
+            json!({"status":"absent","choice_key":"database/production","holder":null}),
+            json!({"status":"restricted","choice_key":"database/production","reason":"quarantined","holder":null}),
+            json!({"status":"available","choice_key":"database/production","holder":{"id":id,"choice_key":"database/production"}}),
+            json!({"structuredContent":current,"content":[other_block]}),
+            json!({"structuredContent":current,"content":[block],"holder":other["holder"]}),
+            json!({"structuredContent":current,"status":"restricted"}),
+            json!({"structuredContent":current,"type":"text","text":other.to_string()}),
+            json!({"structuredContent":current,"holder":other["holder"]}),
+            json!({"type":"text","text":DECISION_GET,"holder":other["holder"]}),
+            json!({"content":[{"type":"text","text":DECISION_GET,"status":"absent"}]}),
+            json!(DECISION_GET.replacen("\"status\":", "\"status\":\"restricted\",\"status\":", 1)),
+            json!(DECISION_GET.replacen(
+                "\"id\":",
+                "\"id\":\"2b928ff4-0c67-4e18-ab96-ef20271ff702\",\"id\":",
+                1
+            )),
+            json!({"structuredContent":current,"content":[block],"isError":true,"is_error":false}),
+            json!({"structuredContent":current,"content":[block],"partial":true}),
+            json!({"content":[block],"serverName":"other"}),
+            json!({"content":[block],"metadata":{"partial":true}}),
+            json!({"content":[block],"success":"true"}),
+            json!({"content":[block],"isError":null}),
+            json!({"structuredContent":current,"content":[{"type":"text","text":"not JSON"}]}),
+            json!({"content":[block,other_block]}),
+            json!({"content":[block,{"type":"text","text":DECISION_GET,"truncated":true}]}),
+            json!({"content":[block,{"type":"text","text":"{\"status\":"}]}),
+            json!({"memory":{"id":id}}),
+            json!({"id":id,"replay":true}),
+        ];
+        for (key, value) in [
+            ("status", json!("restricted")),
+            ("status", json!("absent")),
+            ("holder", Value::Null),
+            ("choice_key", json!("wrong")),
+            ("reason", json!("restricted")),
+            ("error", json!("failed")),
+        ] {
+            let mut bad = current.clone();
+            bad[key] = value;
+            responses.push(bad);
+        }
+        for (key, value) in [
+            ("id", json!("invalid")),
+            ("partial", json!(true)),
+            ("choice_key", json!("other")),
+            ("content", json!("x".repeat(256 * 1024))),
+        ] {
+            let mut bad = current.clone();
+            bad["holder"][key] = value;
+            responses.push(bad);
+        }
+        let mut incomplete = current.clone();
+        incomplete["holder"]
+            .as_object_mut()
+            .unwrap()
+            .remove("origin_user");
+        responses.push(incomplete);
+        let mut conflicting = current.clone();
+        conflicting["holder"]["contested"] = json!(false);
+        responses.push(json!({"structuredContent":conflicting,"content":[block]}));
+        let mut noncanonical = current.clone();
+        noncanonical["choice_key"] = json!("Bad_Key");
+        noncanonical["holder"]["choice_key"] = json!("Bad_Key");
+        responses.push(noncanonical);
+        for (index, response) in responses.iter().enumerate() {
+            post_tool_use(
+                Some(&scratch),
+                Some("call"),
+                "mcp__rusty_brain_decision_get",
+                &json!({}),
+                response,
+            )
+            .await;
+            assert_eq!(scratch.read().read_clock, 0, "case {index}");
+        }
+        for (tool, response) in [
+            (
+                "rusty_brain.decision_write",
+                json!({"id":id,"replay":false}),
+            ),
+            (
+                "mcp__rusty-brain__decision_write",
+                json!({"isError":true,"error":"choice_key_conflict","holder_id":id}),
+            ),
+            (
+                "mcp__rusty_brain_decision_impact",
+                json!({"source_id":id,"items":[{"id":id}]}),
+            ),
+            ("rusty_brain.history", json!({"target":{"id":id}})),
+        ] {
+            post_tool_use(Some(&scratch), Some("call"), tool, &json!({}), &response).await;
+        }
+        let data = scratch.read();
+        assert!(data.read_set.is_empty());
+        assert!(build_session_summary(&data, &TranscriptDigest::default()).is_none());
     }
 
     #[test]
@@ -5945,7 +6530,7 @@ mod tests {
         let id = MemoryId::new().to_string();
         let good = serde_json::json!({"results":[{"memory":{"id":id.to_uppercase()}},{"memory":{"id":id}}]});
         assert_eq!(
-            tool_result_memory_ids(MemoryReadTool::Recall, &good),
+            tool_result_memory_ids(MemoryReadTool::Recall, &good, None),
             std::slice::from_ref(&id)
         );
         for invalid in [
@@ -5954,7 +6539,7 @@ mod tests {
             serde_json::json!({"structuredContent":good,"content":[{"type":"text","text":"{\"results\":["}]}),
             serde_json::json!({"content":[{"type":"text","text":good.to_string(),"is_error":true}]}),
         ] {
-            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &invalid).is_empty());
+            assert!(tool_result_memory_ids(MemoryReadTool::Recall, &invalid, None).is_empty());
         }
     }
 
@@ -5972,7 +6557,11 @@ mod tests {
             ("rusty-brain_get", MemoryReadTool::Get),
             ("RustyBrain:Context", MemoryReadTool::Context),
         ] {
-            assert_eq!(memory_read_tool(name), Some(tool), "{name}");
+            assert_eq!(
+                rusty_brain_operation(&name.to_ascii_lowercase()).and_then(memory_read_tool),
+                Some(tool),
+                "{name}"
+            );
         }
         for name in [
             "mcp__rusty-brain__remember",
@@ -5986,7 +6575,11 @@ mod tests {
             "Bash",
             "",
         ] {
-            assert_eq!(memory_read_tool(name), None, "{name}");
+            assert_eq!(
+                rusty_brain_operation(&name.to_ascii_lowercase()).and_then(memory_read_tool),
+                None,
+                "{name}"
+            );
         }
     }
 

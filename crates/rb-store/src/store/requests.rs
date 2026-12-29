@@ -16,6 +16,12 @@ use rusqlite::OptionalExtension;
 /// archive when one ran, and hook collapses. `None` for a replay.
 pub type KeyedWriteSeqs = Option<(u64, Option<u64>, Vec<DuplicateSupersede>)>;
 
+#[derive(Clone, Copy)]
+enum Intent<'a> {
+    Remember(Option<(&'a MemoryId, bool)>),
+    Decision(Option<&'a MemoryId>),
+}
+
 impl SqliteStore {
     /// Bound candidates for both keyed and ordinary hook writes.
     pub const HOOK_NEAR_DUP_THRESHOLD: f32 = 0.97;
@@ -79,7 +85,31 @@ impl SqliteStore {
         now: i64,
     ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
         rb_types::validate_request_id(&key.id)?;
-        self.insert_with_receipt(note, embedding, supersedes, Some((key, now)))
+        self.insert_with_receipt(
+            note,
+            embedding,
+            Intent::Remember(supersedes),
+            Some((key, now)),
+        )
+    }
+
+    /// Compare the expected holder under the receipt lock. Unlike a session fold,
+    /// a decision can never degrade to an independent insert on a stale target.
+    pub fn insert_decision(
+        &self,
+        note: &MemoryNote,
+        embedding: Option<&[f32]>,
+        supersedes: Option<&MemoryId>,
+        key: &RequestKey,
+        now: i64,
+    ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
+        rb_types::validate_request_id(&key.id)?;
+        self.insert_with_receipt(
+            note,
+            embedding,
+            Intent::Decision(supersedes),
+            Some((key, now)),
+        )
     }
 
     /// Commit an ordinary hook insert and its actual survivor in one transaction.
@@ -89,17 +119,17 @@ impl SqliteStore {
         embedding: Option<&[f32]>,
         supersedes: Option<(&MemoryId, bool)>,
     ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
-        self.insert_with_receipt(note, embedding, supersedes, None)
+        self.insert_with_receipt(note, embedding, Intent::Remember(supersedes), None)
     }
 
     fn insert_with_receipt(
         &self,
         note: &MemoryNote,
         embedding: Option<&[f32]>,
-        supersedes: Option<(&MemoryId, bool)>,
+        intent: Intent<'_>,
         request: Option<(&RequestKey, i64)>,
     ) -> Result<(KeyedWrite, KeyedWriteSeqs)> {
-        if let Some((old, _)) = supersedes {
+        if let Intent::Remember(Some((old, _))) | Intent::Decision(Some(old)) = intent {
             if note.id == *old {
                 return Err(Error::InvalidArgument(
                     "a memory cannot supersede itself".to_string(),
@@ -113,33 +143,58 @@ impl SqliteStore {
         }
         immediate_tx(&self.conn, || {
             if let Some((key, now)) = request {
-                self.prune_request_ledger_in_tx(now)?;
-                if let Some(record) = self.request_record(&note.namespace, &key.id, now)? {
+                let record = self.request_record(&note.namespace, &key.id, now)?;
+                // A raced decision replay is read-only, even for unrelated expired IDs.
+                if record.is_none() || matches!(intent, Intent::Remember(_)) {
+                    self.prune_request_ledger_in_tx(now)?;
+                }
+                if let Some(record) = record {
                     return Ok((KeyedWrite::Replay(record.replay(key)?), None));
                 }
             }
-            let seqs = match supersedes {
-                Some((old, allow_curated_supersede)) => self.insert_superseding_tx_body(
-                    note,
-                    embedding,
-                    old,
-                    allow_curated_supersede,
-                    true,
-                )?,
-                None => {
-                    let stamped = super::core::recorded_at(note, chrono::Utc::now());
-                    self.insert_memory_tx_body(&stamped, embedding)?;
-                    let created = self
-                        .latest_oplog_seq_for(&note.id)?
-                        .ok_or_else(|| Error::Storage("insert oplog row is missing".to_string()))?;
-                    (created, None)
+            let seqs = match intent {
+                Intent::Remember(Some((old, allow))) => {
+                    self.insert_superseding_tx_body(note, embedding, old, allow, true)?
+                }
+                Intent::Remember(None) => {
+                    self.insert_replacement_tx_body(note, embedding, None, true)?
+                }
+                Intent::Decision(expected) => {
+                    let key =
+                        rb_types::normalize_choice_key(note.choice_key.as_deref().ok_or_else(
+                            || Error::InvalidArgument("decision requires a choice key".into()),
+                        )?)?;
+                    let holder = self.choice_holder(&note.namespace, &key)?;
+                    match (expected, &holder) {
+                        (None, None) => {}
+                        (None, Some(n)) => {
+                            return Err(Error::ChoiceKeyConflict {
+                                key,
+                                holder: n.id.clone(),
+                            })
+                        }
+                        (Some(id), Some(n))
+                            if *id == n.id
+                                && !n.human_curated
+                                && !n.is_quarantined()
+                                && !n.below_recall_confidence_floor() => {}
+                        _ => {
+                            return Err(Error::StalePlan(
+                                "decision holder changed or is protected".into(),
+                            ))
+                        }
+                    }
+                    self.insert_replacement_tx_body(note, embedding, holder.as_ref(), true)?
                 }
             };
             // Readers can answer replays immediately after commit. Never expose an
             // intermediate id, even if the first caller loses its response.
             let mut survivor = note.id.clone();
             let mut collapses = Vec::new();
-            if note.origin_source.as_deref() == Some("hook") && embedding.is_some() {
+            if matches!(intent, Intent::Remember(_))
+                && note.origin_source.as_deref() == Some("hook")
+                && embedding.is_some()
+            {
                 let ns = &note.namespace;
                 for (candidate, _) in self.equivalent_duplicates(
                     ns,
@@ -162,7 +217,8 @@ impl SqliteStore {
                 }
             }
             if let Some((key, now)) = request {
-                self.conn
+                let inserted = self
+                    .conn
                     .execute(
                         "INSERT INTO remember_requests
                        (namespace, request_id, memory_id, args_digest, created_at)
@@ -176,6 +232,9 @@ impl SqliteStore {
                         ],
                     )
                     .map_err(storage_err)?;
+                if inserted != 1 {
+                    return Err(Error::Storage("write did not record its receipt".into()));
+                }
             }
             let outcome = if survivor == note.id {
                 KeyedWrite::Stored
@@ -347,6 +406,52 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, KeyedWrite::Stored);
         assert_eq!(count(&s, &ns), 2);
+    }
+
+    #[test]
+    fn decision_expiry_rechecks_ownership_and_replay_does_not_extend_the_window() {
+        let s = store();
+        let ns = Namespace::Global;
+        let mut a = note(&ns, "old");
+        a.choice_key = Some("runtime".into());
+        let mut b = note(&ns, "new");
+        b.choice_key.clone_from(&a.choice_key);
+        let create = key("a", "create");
+        let replace = key("b", "replace");
+        let boundary = NOW + 30 * DAY;
+        s.insert_memory_keyed(
+            &note(&ns, "earlier"),
+            None,
+            None,
+            &key("aged", "prior"),
+            NOW - 1,
+        )
+        .unwrap();
+        s.insert_decision(&a, None, None, &create, NOW).unwrap();
+        s.insert_decision(&b, None, Some(&a.id), &replace, NOW)
+            .unwrap();
+        let seq = s.last_oplog_seq().unwrap();
+        for (note, old, k) in [(&a, None, &create), (&b, Some(&a.id), &replace)] {
+            assert_eq!(
+                s.insert_decision(note, None, old, k, boundary).unwrap(),
+                (KeyedWrite::Replay(note.id.clone()), None)
+            );
+            assert!(s
+                .request_record(&ns, &k.id, boundary + 1)
+                .unwrap()
+                .is_none());
+        }
+        assert!(
+            matches!(s.insert_decision(&a, None, None, &create, boundary + 1),
+            Err(Error::ChoiceKeyConflict { holder, .. }) if holder == b.id)
+        );
+        assert!(matches!(
+            s.insert_decision(&b, None, Some(&a.id), &replace, boundary + 1),
+            Err(Error::StalePlan(_))
+        ));
+        assert_eq!(s.last_oplog_seq().unwrap(), seq);
+        // Replays and refusals must not even prune another receipt under lock.
+        assert_eq!(s.prune_request_ledger(boundary).unwrap(), 1);
     }
 
     #[test]

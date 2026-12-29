@@ -11,7 +11,7 @@ use rb_embed::{DeterministicProvider, EmbeddingProvider, VoyageProvider};
 use rb_types::Result;
 use std::path::PathBuf;
 
-/// Default embedding dimension for the offline provider and Voyage's default model.
+/// Default embedding dimension for the offline provider.
 pub const DEFAULT_DIM: usize = 512;
 
 /// Which embedding provider `serve` will use.
@@ -25,6 +25,35 @@ pub enum ProviderKind {
     Local,
     Voyage,
     Deterministic,
+}
+
+impl ProviderKind {
+    /// Static serving identity; unsupported selections have no embedding space.
+    pub(crate) fn expected_space(self, local_model: Option<&str>) -> Option<(&'static str, usize)> {
+        match self {
+            Self::Deterministic => Some((DeterministicProvider::MODEL_ID, DEFAULT_DIM)),
+            Self::Voyage => Some((rb_embed::VOYAGE_DEFAULT_MODEL, rb_embed::VOYAGE_DEFAULT_DIM)),
+            #[cfg(feature = "local")]
+            Self::Local => local_model
+                .is_none_or(|name| name.trim().is_empty() || name == rb_embed::LOCAL_DEFAULT_MODEL)
+                .then_some((rb_embed::LOCAL_DEFAULT_MODEL, rb_embed::LOCAL_DEFAULT_DIM)),
+            #[cfg(not(feature = "local"))]
+            Self::Local => {
+                let _ = local_model;
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn configured_provider(effective: &rb_config::EffectiveConfig) -> ProviderKind {
+    select_provider_kind(
+        std::env::var("VOYAGE_API_KEY").ok(),
+        local_requested(
+            effective.embed_backend.as_deref(),
+            effective.local_model.as_deref(),
+        ),
+    )
 }
 
 /// Pure selection with precedence `local > voyage > deterministic`.
@@ -42,7 +71,7 @@ pub fn select_provider_kind(api_key: Option<String>, local_requested: bool) -> P
 
 /// Read the `RB_ACCEPT_MODEL_CHANGE` opt-in from the environment (the
 /// auto-start path, where no flag can be passed).
-fn accept_model_change_from_env() -> bool {
+pub(crate) fn accept_model_change_from_env() -> bool {
     env_truthy(std::env::var(rb_config::ACCEPT_MODEL_CHANGE_ENV).ok())
 }
 
@@ -83,14 +112,7 @@ pub async fn run_serve(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     let jobs_config = rb_daemon::JobsConfig::load(jobs_config_path.as_deref())?;
-    let api_key = std::env::var("VOYAGE_API_KEY").ok();
-    let kind = select_provider_kind(
-        api_key,
-        local_requested(
-            effective.embed_backend.as_deref(),
-            effective.local_model.as_deref(),
-        ),
-    );
+    let kind = configured_provider(&effective);
     let accept = accept_model_change || accept_model_change_from_env();
     let http = resolve_http_listener(http_flag, effective.http)?;
     let config = DaemonConfig {
@@ -166,7 +188,7 @@ async fn run_with_kind(
                     "using local ONNX embeddings via fastembed (model '{}'); \
                      weights download at runtime on first use",
                     if model_name.trim().is_empty() {
-                        "all-MiniLM-L6-v2"
+                        rb_embed::LOCAL_DEFAULT_MODEL
                     } else {
                         model_name.as_str()
                     }
@@ -230,6 +252,21 @@ where
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn provider_space_distinguishes_equal_dimensions_and_rejects_unknown_local() {
+        let offline = select_provider_kind(Some("  ".into()), false);
+        let remote = select_provider_kind(Some("key".into()), false);
+        assert_eq!(offline.expected_space(None), Some(("deterministic", 512)));
+        assert_eq!(remote.expected_space(None), Some(("voyage-3-lite", 512)));
+        let local =
+            select_provider_kind(Some("key".into()), local_requested(None, Some("unknown")));
+        assert_eq!(local.expected_space(Some("unknown")), None);
+        assert_eq!(
+            local.expected_space(None),
+            cfg!(feature = "local").then_some(("all-MiniLM-L6-v2", 384))
+        );
+    }
 
     #[test]
     fn env_truthy_accepts_set_values_and_rejects_off_values() {

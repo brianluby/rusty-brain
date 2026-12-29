@@ -1,0 +1,29 @@
+{
+  "status": "available",
+  "choice_key": "database/production",
+  "holder": {
+    "id": "f0cce436-d97f-4efe-abc1-63bee3cf4e12",
+    "choice_key": "database/production",
+    "memory_type": "ArchitectureDecision",
+    "content": "Use PostgreSQL",
+    "context": "Decision: database: see 2b928ff4-0c67-4e18-ab96-ef20271ff702 for migration constraints.",
+    "confidence": 0.8,
+    "trust_class": "agent_attested",
+    "human_curated": false,
+    "origin_user": null,
+    "origin_host": null,
+    "origin_agent": null,
+    "origin_source": "mcp",
+    "origin_channel": "Mcp",
+    "session_id": "2b928ff4-0c67-4e18-ab96-ef20271ff702",
+    "anchors": [{
+      "kind": "file",
+      "value": "src/db.rs",
+      "file_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }],
+    "source_status": "recorded_unverified",
+    "observations": [],
+    "contested": true,
+    "dependency_review": false
+  }
+}

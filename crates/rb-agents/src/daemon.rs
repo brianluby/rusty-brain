@@ -169,6 +169,18 @@ impl DaemonClient {
         .ok()
     }
 
+    /// Resolve a lost summary acknowledgement without replaying missing evidence.
+    /// No verified receipt (including an old daemon) leaves the reservation pending.
+    pub async fn fold_receipt(&mut self, request_id: String) -> Option<MemoryId> {
+        let lookup = self
+            .client
+            .request(rb_proto::Request::FoldReceipt { request_id });
+        match tokio::time::timeout(self.timeout, lookup).await {
+            Ok(Ok(rb_proto::Response::FoldReceipt { id })) => id,
+            _ => None,
+        }
+    }
+
     /// [`Self::remember_anchored`] made idempotent with a request id
     /// (openspec `idempotent-writes`): every attempt to store the same
     /// capture sends the same id, so a retry after a lost response cannot
@@ -472,7 +484,7 @@ fn spawn_daemon(self_exe: &Path, socket: &Path, db: &Path) -> std::io::Result<()
 }
 
 /// Launch the background anchor verification pass (openspec `anchor-drift`):
-/// `<self_exe> --namespace <project> anchors verify`, run in the project
+/// `<self_exe> --namespace <project> anchors verify --no-autostart`, run in the project
 /// directory as a DETACHED process. The flag takes the bare project name
 /// (the CLI treats whatever it is given as a project name).
 ///
@@ -501,7 +513,8 @@ pub fn spawn_anchor_verify(
     let mut cmd = Command::new(self_exe);
     cmd.arg("--namespace")
         .arg(project)
-        .args(["anchors", "verify"]);
+        // The daemon reached by the hook may already have shut down.
+        .args(["anchors", "verify", "--no-autostart"]);
     cmd.current_dir(cwd);
     cmd.env_clear();
     cmd.env(SOCKET_ENV, socket);
@@ -575,7 +588,10 @@ mod anchor_verify_spawn_tests {
         let parts: Vec<&str> = recorded.split('|').collect();
         // The bare project name: the CLI would read `project:spawned` as a
         // project literally named that, and verify the wrong namespace.
-        assert_eq!(parts[0], "--namespace spawned anchors verify");
+        assert_eq!(
+            parts[0],
+            "--namespace spawned anchors verify --no-autostart"
+        );
         assert_eq!(
             Path::new(parts[1]),
             project.canonicalize().unwrap(),

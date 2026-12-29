@@ -5,6 +5,137 @@
 
 use std::path::PathBuf;
 
+use serde_json::Value;
+
+use crate::cli::AgentId;
+
+/// Only a host envelope can bind a session. Alternate spellings are vetoes,
+/// not a source of fallback identity (except OpenCode's two wire formats).
+pub(crate) fn project_binding(raw: &Value, agent: AgentId) -> Option<(PathBuf, String)> {
+    let open = agent == AgentId::OpenCode;
+    let cwd = if open {
+        raw.get("directory").or_else(|| raw.get("cwd"))
+    } else {
+        raw.get("cwd")
+    }?
+    .as_str()?;
+    let session = if open {
+        raw.get("sessionID").or_else(|| raw.get("session_id"))
+    } else {
+        raw.get("session_id")
+    }?
+    .as_str()?;
+    let agrees = |part: &Value| part.is_object() && owned_by(part, session, cwd);
+    if !std::path::Path::new(cwd).is_absolute()
+        || cwd.contains('\0')
+        || session.is_empty()
+        || session.trim() != session
+        || session.chars().any(char::is_control)
+        || !agrees(raw)
+    {
+        return None;
+    }
+    if open {
+        if let Some(properties) = raw.get("properties") {
+            if !agrees(properties)
+                || properties.get("info").is_some_and(|info| {
+                    !agrees(info) || info.get("id").is_some_and(|id| id != session)
+                })
+            {
+                return None;
+            }
+        }
+    }
+    Some((cwd.into(), session.to_owned()))
+}
+
+fn owned_by(part: &Value, session: &str, cwd: &str) -> bool {
+    ["session_id", "sessionId", "sessionID"]
+        .iter()
+        .all(|key| part.get(key).is_none_or(|v| v == session))
+        && ["cwd", "directory"]
+            .iter()
+            .all(|key| part.get(key).is_none_or(|v| v == cwd))
+        && [
+            "agent_id",
+            "agentId",
+            "parentID",
+            "parentId",
+            "parentSessionId",
+            "parent_session_id",
+        ]
+        .iter()
+        .all(|key| part[*key].is_null())
+        && ["isSidechain", "is_sidechain", "delegated"]
+            .iter()
+            .all(|key| part.get(key).is_none_or(|v| v == false))
+        && part["forkTrigger"] != "task"
+}
+
+pub(crate) fn unbound() -> HookContext {
+    HookContext {
+        event: HookEvent::Other(String::new()),
+        cwd: PathBuf::new(),
+        session_id: None,
+        transcript_path: None,
+        transcript_jsonl: None,
+    }
+}
+
+pub(crate) fn is_lookup(name: &str) -> bool {
+    rusty_brain_operation(&name.to_ascii_lowercase())
+        .and_then(memory_read_tool)
+        .is_some()
+}
+
+/// Validate metadata that would disappear when the tool response is projected.
+pub(crate) fn admitted_lookup(raw: &Value, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(operation) = rusty_brain_operation(&lower) else {
+        return false;
+    };
+    let (Some(session), Some(cwd)) = (raw["session_id"].as_str(), raw["cwd"].as_str()) else {
+        return false;
+    };
+    fn agrees(part: &Value, session: &str, cwd: &str, operation: &str, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        if let Some(blocks) = part.as_array() {
+            return blocks
+                .iter()
+                .all(|block| agrees(block, session, cwd, operation, depth + 1));
+        }
+        // Only traverse result wrappers. A returned memory's session_id is
+        // provenance of the writer, not the session performing this lookup.
+        ["mcpToolName", "mcp_tool_name"]
+            .iter()
+            .all(|key| part.get(key).is_none_or(|v| v == operation))
+            && owned_by(part, session, cwd)
+            && ["details", "metadata", "meta"].iter().all(|key| {
+                part.get(key).is_none_or(|meta| {
+                    ["structuredContent", "content", "rawContent", "text"]
+                        .iter()
+                        .all(|key| meta.get(key).is_none())
+                        && agrees(meta, session, cwd, operation, depth + 1)
+                })
+            })
+            && ["content", "structuredContent", "results"]
+                .iter()
+                .all(|key| {
+                    part.get(key)
+                        .is_none_or(|view| agrees(view, session, cwd, operation, depth + 1))
+                })
+            && (part.get("holder").is_some() || valid_lookup_result(part))
+    }
+    ["structuredContent", "content", "rawContent", "text"]
+        .iter()
+        .all(|key| raw.get(key).is_none())
+        && valid_lookup_result(raw)
+        && agrees(raw, session, cwd, operation, 0)
+        && agrees(&raw["tool_response"], session, cwd, operation, 0)
+}
+
 pub(crate) fn call_id(raw: &serde_json::Value, key: &str) -> Option<String> {
     raw.get(key)?
         .as_str()
@@ -16,6 +147,63 @@ pub(crate) fn call_id(raw: &serde_json::Value, key: &str) -> Option<String> {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         })
         .map(str::to_owned)
+}
+
+/// Split a lowercased host tool name at the server boundary, not at the last
+/// underscore: both the server name and the operation can contain underscores.
+pub fn rusty_brain_operation(name: &str) -> Option<&str> {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((server, op)) = rest.split_once("__") {
+            let server = server.strip_prefix("plugin_tools_").unwrap_or(server);
+            return matches!(server, "rusty-brain" | "rusty_brain" | "rustybrain").then_some(op);
+        }
+        return rest.strip_prefix("rusty_brain_");
+    }
+    ["rusty-brain", "rusty_brain", "rustybrain"]
+        .into_iter()
+        .find_map(|server| name.strip_prefix(server)?.strip_prefix(['.', ':', '_']))
+}
+
+/// Lookup operations that can contribute memory IDs to the session read set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryReadTool {
+    Recall,
+    Get,
+    Context,
+    DecisionGet,
+}
+
+/// Classify the operation returned by [`rusty_brain_operation`].
+pub fn memory_read_tool(operation: &str) -> Option<MemoryReadTool> {
+    match operation {
+        "decision_get" => Some(MemoryReadTool::DecisionGet),
+        "recall" => Some(MemoryReadTool::Recall),
+        "get" => Some(MemoryReadTool::Get),
+        "context" => Some(MemoryReadTool::Context),
+        _ => None,
+    }
+}
+
+/// A failure or clipping signal at any layer vetoes lookup attribution.
+pub fn valid_lookup_result(value: &serde_json::Value) -> bool {
+    ["is_error", "isError", "truncated", "isTruncated", "is_truncated", "partial"]
+        .iter().all(|key| value.get(key).is_none_or(|flag| flag == false))
+        && ["success", "complete", "content_complete"]
+            .iter().all(|key| value.get(key).is_none_or(|flag| flag == true))
+        && ["exitCode", "exit_code"]
+            .iter().all(|key| value.get(key).is_none_or(|code| code == 0))
+        && ["error", "abstained", "truncation"]
+            .iter().all(|key| value.get(key).is_none_or(Value::is_null))
+        && ["serverName", "server_name", "server"].iter().all(|key| {
+            value.get(key).is_none_or(|v|v.as_str().is_some_and(|s| {
+                ["rusty-brain","rusty_brain","rustybrain"].iter().any(|id|s.eq_ignore_ascii_case(id))
+            }))
+        })
+        && ["details", "metadata", "meta"].iter().all(|key| {
+            value.get(key).is_none_or(|v|v.is_object() && valid_lookup_result(v))
+        })
+        // A wrapper cannot also claim to be a current decision projection.
+        && ["holder", "choice_key", "reason", "status"].iter().all(|key| value.get(key).is_none())
 }
 
 /// A captured hook event, normalized across every supported CLI. Unknown or

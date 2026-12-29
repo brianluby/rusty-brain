@@ -11,8 +11,9 @@ use rb_agents::install::{
 };
 use rb_types::Result;
 
-use super::{home_join, hooks_block, CLAUDE_EVENTS};
+use super::{home_join, hooks_block};
 use crate::detect::{find_binary_on_path, version_of};
+use rb_config::layout::CLAUDE;
 
 /// MCP tool-permission allowlist entries (W3.2(c) / spike S1): exactly the
 /// tools the MCP server ADVERTISES by default (`rb_mcp::tools::DEFAULT_TOOLS` —
@@ -99,7 +100,7 @@ impl AgentInstaller for ClaudeCodeInstaller {
         // same root (project root, or `~/.claude` for a global install).
         let (config_path, claude_md, skill_path): (PathBuf, PathBuf, PathBuf) = match scope {
             InstallScope::Project(root) => (
-                root.join(".claude").join("settings.json"),
+                root.join(CLAUDE.file),
                 root.join("CLAUDE.md"),
                 root.join(".claude")
                     .join("skills")
@@ -109,7 +110,7 @@ impl AgentInstaller for ClaudeCodeInstaller {
             InstallScope::Global => {
                 let base = home_join(".claude")?;
                 (
-                    base.join("settings.json"),
+                    home_join(CLAUDE.file)?,
                     base.join("CLAUDE.md"),
                     base.join("skills").join(SKILL_DIR).join("SKILL.md"),
                 )
@@ -120,9 +121,9 @@ impl AgentInstaller for ClaudeCodeInstaller {
         // field — verified against a recorded real settings.json, F50).
         let merge = hooks_block(
             &hooks_bin.to_string_lossy(),
-            AgentId::ClaudeCode.as_str(),
-            &CLAUDE_EVENTS,
-            "PostToolUse",
+            CLAUDE.agent,
+            CLAUDE.events,
+            CLAUDE.tool,
         );
         // The three W3.2 elicitation side-effects, applied/reversed by the engine:
         // (c) allowlist the MCP server's tools (S1); (b) the CLAUDE.md policy block
@@ -357,7 +358,7 @@ mod tests {
     #[test]
     fn committed_and_plugin_hooks_cover_exactly_the_claude_events() {
         use std::collections::BTreeSet;
-        let expected: BTreeSet<&str> = crate::installers::CLAUDE_EVENTS.iter().copied().collect();
+        let expected: BTreeSet<&str> = CLAUDE.events.iter().copied().collect();
         // PATH-relative (the installer emits an absolute, shell-quoted path — that
         // is legitimately different and asserted separately).
         const EXPECTED_CMD: &str = "rusty-brain-hooks --agent claude-code";

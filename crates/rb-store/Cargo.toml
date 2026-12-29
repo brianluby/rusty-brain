@@ -15,9 +15,9 @@ name = "rb_store"
 path = "src/lib.rs"
 
 [dependencies]
-rb-types = { workspace = true }
-rb-redact = { workspace = true }
-rusqlite = { workspace = true }
+rb-types = { path = "../rb-types" }
+rb-redact = { path = "../rb-redact" }
+rusqlite = { workspace = true, features = ["hooks"] }
 sqlite-vec = { workspace = true }
 include_dir = { workspace = true }
 sha2 = { workspace = true }
@@ -28,6 +28,7 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["trace", "limits"] }
 tempfile = { workspace = true }
 
 [lints]

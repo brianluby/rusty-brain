@@ -1,7 +1,7 @@
 // Run: bun crates/rb-install/tests/omp_capture.ts target/debug/rusty-brain target/debug/rusty-brain-hooks
 // Controlled native branch fixture; persistence, hook processes and recall are real.
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import extension from "../assets/omp-extension.ts";
@@ -38,6 +38,24 @@ const run = async (...args: string[]) => {
   ]);
   assert.equal(code, 0, err);
   return JSON.parse(out) as unknown;
+};
+const mcp = async (name: string, args: Record<string, unknown>, expectedError = false) => {
+  const child = Bun.spawn([cli, "mcp"], {
+    cwd: root, env: { ...env, RB_MCP_FULL_TOOLSET: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) + "\n");
+  child.stdin.end();
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+  ]);
+  assert.equal(code, 0, err);
+  const frame: unknown = JSON.parse(out);
+  assert.ok(object(frame) && object(frame.result), out);
+  const { content, structuredContent, isError } = frame.result;
+  assert.equal(isError, expectedError, out);
+  assert.ok(Array.isArray(content) && object(content[0]) && typeof content[0].text === "string" && object(structuredContent));
+  assert.deepEqual(JSON.parse(content[0].text), structuredContent);
+  return structuredContent;
 };
 const daemon = Bun.spawn([cli, "serve"], { cwd: root, env, stdout: "ignore", stderr: "ignore" });
 try {
@@ -85,7 +103,7 @@ try {
   };
   await event("session_start");
   live.push(...branch);
-  // Synthetic result bodies through the real installed bridge and hooks. Check
+  // Synthetic result bodies through the source bridge and real hooks. Check
   // scratch before the first fold, then query edges including archived rows.
   const seeds: string[] = [];
   for (const label of ["lookup one", "lookup two", "lookup three", "decoy"]) {
@@ -111,7 +129,8 @@ try {
   await lookup("rusty_brain.get", { memory: { id: decoy } }, true);
   await lookup("rusty_brain.get", { memory: { id: decoy }, truncated: true });
   const cache = resolve(root, "rusty-brain");
-  const files = (await readdir(cache)).filter(name => name.startsWith("scratch-") && name.endsWith(".json"));
+  const scratchFiles = async () => (await readdir(cache)).filter(name => name.startsWith("scratch-v2-omp-") && name.endsWith(".json"));
+  const files = await scratchFiles();
   assert.equal(files.length, 1);
   const raw = await Bun.file(resolve(cache, files[0])).text();
   assert.doesNotMatch(raw, /private-query|private-response|lookup-1/);
@@ -476,6 +495,107 @@ try {
     assert.deepEqual(recovered.map(note => note.id), [correction.id],
       "stored correction must finish failed retirement even after leaving the transcript window");
     assert.deepEqual((await checkpoint("correction-ledger", ledger)).map(note => note.id), [correction.id]);
+
+    // Reverse the Claude lifecycle: CLI creates A, OMP reads it via MCP, MCP replaces it with B.
+    const key = "database/production";
+    await writeFile(resolve(root, "db.rs"), '// production backends\nfn postgres() {\n    connect("postgres");\n}\n\nfn embedded() {\n    connect("sqlite");\n}\n');
+    const rationale = `Concurrent writers need row locks; unrelated example ${decoy}`;
+    const create = ["--json", "decision", "write", "Database/Production", "Use PostgreSQL", "--rationale", rationale,
+      "--file", "db.rs:2-4", "--request-id", "create-pg"];
+    const receipt = await run(...create);
+    assert.ok(object(receipt) && typeof receipt.id === "string" && receipt.replay === false);
+    const a = receipt.id;
+    assert.deepEqual(await run(...create), { id: a, replay: true });
+    const earlier = new Set(await scratchFiles());
+    deliverySession = "omp-database";
+    deliveryBranch = [];
+    await deliver("session_start");
+    const current = await mcp("decision_get", { choice_key: key });
+    assert.deepEqual(await run("--json", "decision", "get", key), current);
+    assert.ok(current.status === "available" && current.choice_key === key && object(current.holder));
+    const holder = current.holder;
+    assert.equal(holder.id, a);
+    assert.equal(holder.origin_source, "cli");
+    assert.equal(holder.trust_class, "agent_attested");
+    assert.equal(holder.content, "Use PostgreSQL");
+    assert.equal(holder.context, rationale);
+    assert.equal(holder.source_status, "recorded_unverified");
+    assert.deepEqual(holder.anchors, [{ kind: "file", value: "db.rs", start_line: 2, end_line: 4,
+      file_hash: "edc40cf1e53f656912bceebc131a3b3803052bf7d7ebdaefac00288bc62365e9",
+      range_hash: "b8bd73e891871746be1339bb2b7771c703d54c019015bdb1510e2aa75e7ed229" }]);
+    // No before_agent_start injection: only this returned holder can put A in the read set.
+    await deliver("tool_result", {
+      toolName: "mcp__rusty_brain_decision_get", toolCallId: "read-production", input: { choice_key: key }, isError: false,
+      content: [{ type: "text", text: JSON.stringify(current) }],
+      details: { serverName: "rusty-brain", mcpToolName: "decision_get", structuredContent: current },
+    });
+    const pending = (await scratchFiles()).filter(name => !earlier.has(name));
+    assert.equal(pending.length, 1);
+    const beforeFold = await Bun.file(resolve(cache, pending[0])).json();
+    assert.deepEqual(beforeFold.read_set.map(({id, channel}: {id: string; channel: string}) => [id, channel]), [[a, "recalled"]]);
+    assert.ok(!JSON.stringify(beforeFold).includes(decoy));
+    const change = "Correction: database/production: use SQLite for the embedded deployment";
+    deliveryBranch.push(entry("goal", "user", "Implement database failover checks"), entry("correction", "user", change));
+    await deliver("session_shutdown");
+    const captured = memories(await run("export", "--format", "json")).filter(note => note.session_id === deliverySession);
+    const summary = captured.find(note => note.tags.includes("session-summary"));
+    const fact = captured.find(note => note.tags.includes("confirmed-decision"));
+    assert.ok(summary && fact && fact.content === change && fact.trust_class === "agent_attested");
+    assert.ok(summary.content.includes("Implement database failover checks"));
+    assert.deepEqual(db.query("SELECT choice_key FROM memories WHERE session_id=?").all(deliverySession),
+      [{ choice_key: null }, { choice_key: null }]);
+    const sources = db.query("SELECT target_id FROM memory_links WHERE source_id=? AND link_type='derived_from'");
+    assert.deepEqual(sources.all(summary.id), [{ target_id: a }]);
+    const unchanged = await run("--json", "decision", "get", key);
+    assert.ok(object(unchanged) && object(unchanged.holder) && unchanged.holder.id === a && unchanged.holder.contested === false);
+    const reason = "The deployment is now single-writer";
+    await run("--json", "link", fact.id, a, "--type", "contradicts", "--reason", reason);
+    const contested = await run("--json", "decision", "get", key);
+    assert.ok(object(contested) && object(contested.holder) && contested.holder.id === a && contested.holder.contested === true);
+    const dispute = await run("--json", "history", a);
+    assert.ok(object(dispute) && Array.isArray(dispute.edges) && dispute.edges.some((edge: unknown) =>
+      object(edge) && edge.local === a && edge.other === fact.id && edge.link_type === "Contradicts" && edge.outbound === false && edge.reason === reason));
+
+    const replace = { choice_key: key, content: "Use SQLite", rationale: reason, file: "db.rs:6-8", request_id: "replace-pg", supersedes: a };
+    const successor = await mcp("decision_write", replace);
+    assert.ok(typeof successor.id === "string" && successor.id !== a && successor.replay === false);
+    const b = successor.id;
+    assert.deepEqual(await mcp("decision_write", replace), { id: b, replay: true });
+    const stale = await mcp("decision_write", { ...replace, content: "Use MySQL", request_id: "stale-mysql" }, true);
+    assert.ok(object(stale.error) && stale.error.kind === "stale_plan");
+    assert.deepEqual(db.query("SELECT memory_id FROM memories WHERE content=?").all("Use MySQL"), []);
+    assert.deepEqual(await run(...create), { id: a, replay: true });
+    const latest = await run("--json", "decision", "get", key);
+    assert.ok(object(latest) && latest.status === "available" && object(latest.holder));
+    assert.equal(latest.holder.id, b);
+    assert.equal(latest.holder.content, replace.content);
+    assert.equal(latest.holder.context, reason);
+    assert.equal(latest.holder.origin_source, "mcp");
+    assert.equal(latest.holder.trust_class, "agent_attested");
+    assert.equal(latest.holder.contested, false);
+    assert.ok(Array.isArray(latest.holder.anchors) && object(latest.holder.anchors[0]));
+    assert.equal(latest.holder.anchors[0].range_hash, "fde783469fabd915fc71f869ef646084a96c5a09d07d14e9df48858919cd62cf");
+    const history = await run("--json", "history", a);
+    assert.ok(object(history) && Array.isArray(history.chain) && history.chain.length === 2);
+    const [old, next] = history.chain;
+    assert.ok(object(old) && old.id === a && old.archived === true && old.superseded_by === b && object(old.evidence));
+    assert.equal(old.evidence.context, rationale);
+    assert.deepEqual(old.evidence.anchors, holder.anchors);
+    assert.equal(old.evidence.source_status, "recorded_unverified");
+    assert.ok(object(next) && next.id === b);
+    assert.deepEqual(next.predecessors, [a]);
+    const impact = await run("--json", "decision", "impact", a);
+    assert.ok(object(impact) && impact.source_id === a && Array.isArray(impact.items) && impact.items.length === 1);
+    const dependent = impact.items[0];
+    assert.ok(object(dependent) && dependent.id === summary.id && dependent.snoozed === false && Array.isArray(dependent.events));
+    assert.ok(object(dependent.events[0]) && dependent.events[0].event === "superseded");
+    assert.deepEqual(sources.all(summary.id), [{ target_id: a }], "the fold still depends on the version it read, never B");
+    const newImpact = await run("--json", "decision", "impact", b);
+    assert.ok(object(newImpact));
+    assert.deepEqual(newImpact.items, []);
+    const recalled = await run("--json", "recall", "Implement database failover checks", "--tags", "session-summary");
+    assert.ok(Array.isArray(recalled) && recalled.some((hit: unknown) => object(hit) && note(hit.memory)
+      && hit.memory.id === summary.id && hit.dependency_review === true));
   } finally {
     db.close();
   }

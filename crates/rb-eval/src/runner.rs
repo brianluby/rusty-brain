@@ -9,7 +9,7 @@ use crate::backend::{eval_namespace, SqliteBackend, EVAL_DIM};
 use crate::corpus::Corpus;
 use crate::metrics;
 use rb_embed::{DeterministicProvider, EmbedKind, EmbeddingProvider};
-use rb_engine::{embedding_input, MemoryEngine, RememberInput};
+use rb_engine::{embedding_input, GraphTrial, MemoryEngine, Qualification, RememberInput};
 use rb_search::FusionMode;
 use rb_types::MemoryId;
 use serde::{Deserialize, Serialize};
@@ -349,7 +349,42 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
     engine: &MemoryEngine<SqliteBackend, P>,
     corpus: &Corpus,
 ) -> rb_types::Result<DetailedRun> {
+    Ok(run_corpus_with_receipt(engine, corpus).await?.0)
+}
+
+/// Certify ordinary fusion only for a nonempty, complete, healthy replay.
+/// Qualification and graph trials must never be mistaken for stock Linear.
+pub async fn run_corpus_with_receipt<P: EmbeddingProvider>(
+    engine: &MemoryEngine<SqliteBackend, P>,
+    corpus: &Corpus,
+) -> rb_types::Result<(DetailedRun, Option<FusionMode>)> {
+    let measured = run_dispatched(engine, corpus, || {}).await?;
+    let receipt = match measured.dispatch {
+        Some((mode, None, None)) if measured.run.report.degraded_queries == 0 => Some(mode),
+        _ => None,
+    };
+    Ok((measured.run, receipt))
+}
+
+pub(crate) type Dispatch = (FusionMode, Option<Qualification>, Option<GraphTrial>);
+
+pub(crate) struct MeasuredRun {
+    pub run: DetailedRun,
+    pub dispatch: Option<Dispatch>,
+    pub unverified_queries: usize,
+    pub latencies_us: Vec<u64>,
+}
+
+/// A degraded but completed query still has a dispatch. Keep its health separate
+/// so the comparison can report negative evidence, not an incomplete replay.
+/// Sample counters after ingest and each recall, outside the latency interval.
+pub(crate) async fn run_dispatched<P: EmbeddingProvider>(
+    engine: &MemoryEngine<SqliteBackend, P>,
+    corpus: &Corpus,
+    mut sample: impl FnMut(),
+) -> rb_types::Result<MeasuredRun> {
     let key_to_id = ingest(engine, corpus).await?;
+    sample();
     // Reverse map so recall ids can be reported as authored keys.
     let id_to_key: HashMap<String, String> = key_to_id
         .iter()
@@ -373,6 +408,9 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
     let mut rr_inputs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     let mut latencies_us: Vec<u64> = Vec::new();
     let mut degraded_queries = 0;
+    let mut unverified_queries = 0;
+    let mut dispatch = None;
+    let mut consistent = true;
 
     for q in &corpus.golden_queries {
         let started = Instant::now();
@@ -380,8 +418,16 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
             .recall_with_status(&q.query, RECALL_LIMIT, &rb_types::RecallFilter::default())
             .await?;
         let recall_latency_us = started.elapsed().as_micros() as u64;
+        sample();
         latencies_us.push(recall_latency_us);
         degraded_queries += usize::from(outcome.degraded);
+        unverified_queries += usize::from(outcome.snapshot.is_none());
+        let actual = (
+            outcome.executed_fusion,
+            outcome.executed_qualification,
+            outcome.executed_graph,
+        );
+        consistent &= *dispatch.get_or_insert(actual) == actual;
         let results = outcome.results;
         let abstained = outcome.abstained;
 
@@ -457,7 +503,12 @@ pub async fn run_corpus_with<P: EmbeddingProvider>(
         p50_latency_us: metrics::p50(&latencies_us),
         p99_latency_us: metrics::p99(&latencies_us),
     };
-    Ok(DetailedRun { report, per_query })
+    Ok(MeasuredRun {
+        run: DetailedRun { report, per_query },
+        dispatch: dispatch.filter(|_| consistent),
+        unverified_queries,
+        latencies_us,
+    })
 }
 
 fn mean(xs: &[f64]) -> f64 {

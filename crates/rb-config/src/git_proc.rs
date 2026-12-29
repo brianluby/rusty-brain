@@ -38,10 +38,85 @@ pub(crate) fn run_git_bounded_with_output_limit(
     timeout: Duration,
     max_stdout_bytes: Option<u64>,
 ) -> Option<Vec<u8>> {
-    let mut child = match Command::new("git")
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir).args(args);
+    let (status, out) = bounded_output(&mut command, timeout, max_stdout_bytes)?;
+    (status == 0).then_some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn developer_git_available(status: i32, output: &[u8]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = std::str::from_utf8(output)
+        .ok()
+        .and_then(|s| s.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    status == 0
+        && Path::new(root).is_absolute()
+        && !root.contains(['\r', '\n'])
+        && Path::new(root)
+            .join("usr/bin/git")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Only fixed, local plumbing commands. No inherited executable search paths,
+/// user config, repository overrides, optional index updates or transports.
+pub(crate) fn inspection_git(dir: &Path, args: &[&str], limit: u64) -> Option<(i32, Vec<u8>)> {
+    const GIT: &str = "/usr/bin/git";
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(GIT).ok()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Apple's launcher can prompt for installation. Check the active CLT or Xcode first.
+        let mut selector = Command::new("/usr/bin/xcode-select");
+        selector.env_clear().current_dir("/").arg("--print-path");
+        let (status, path) = bounded_output(&mut selector, Duration::from_secs(1), Some(4096))?;
+        if !developer_git_available(status, &path) {
+            return None;
+        }
+    }
+    let mut command = Command::new(GIT);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg("-C")
         .arg(dir)
-        .args(args)
+        .args([
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+        ])
+        .args(args);
+    bounded_output(&mut command, Duration::from_secs(1), Some(limit))
+}
+
+fn bounded_output(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: Option<u64>,
+) -> Option<(i32, Vec<u8>)> {
+    let mut child = match command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
@@ -87,13 +162,8 @@ pub(crate) fn run_git_bounded_with_output_limit(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
-                    let _ = join_reader(reader);
-                    return None;
-                }
-                // Clean exit: the writer is done, so the reader thread will see
-                // EOF and finish. Join it to collect the full output.
-                return join_reader(reader);
+                let bytes = join_reader(reader)?;
+                return Some((status.code()?, bytes));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -114,6 +184,35 @@ pub(crate) fn run_git_bounded_with_output_limit(
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn inspection_requires_selected_developer_tools_with_git() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!developer_git_available(1, b""));
+    assert!(!developer_git_available(0, b"relative\n"));
+    for name in ["CommandLineTools", "Xcode.app/Contents/Developer"] {
+        let root = dir.path().join(name);
+        let output = format!("{}\n", root.display());
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        assert!(!developer_git_available(0, output.as_bytes()));
+        std::os::unix::fs::symlink("/usr/bin/true", root.join("usr/bin/git")).unwrap();
+        assert!(developer_git_available(0, output.as_bytes()));
+        assert!(!developer_git_available(1, output.as_bytes()));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inspection_timeout_and_overflow_are_not_empty_success() {
+    let mut hung = Command::new("/bin/sleep");
+    hung.arg("5");
+    assert!(bounded_output(&mut hung, Duration::from_millis(20), Some(1)).is_none());
+    let mut excess = Command::new("/bin/echo");
+    excess.arg("too long");
+    assert!(bounded_output(&mut excess, Duration::from_secs(1), Some(1)).is_none());
 }
 
 /// Run `git -C <dir> <args...>` under a wall-clock `timeout` and report its

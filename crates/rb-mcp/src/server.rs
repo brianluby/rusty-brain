@@ -7,7 +7,7 @@ use crate::jsonrpc::{
 use crate::proxy::{
     build_request, context_to_content, response_to_content, DaemonProxy, ToolContent,
 };
-use crate::tools::advertised_tool_definitions;
+use crate::tools::{advertised_tool_definitions, full_toolset_enabled};
 use rb_proto::{Request, Response};
 use rb_tokens::context::ContextDelivery;
 use serde_json::{json, Value};
@@ -59,13 +59,15 @@ async fn dispatch(
     }
 
     // Safe: non-notification means id is Some.
-    let id = request.id.clone().unwrap_or(Value::Null);
-    let params = request.params.clone().unwrap_or_else(|| json!({}));
+    let id = request.id.unwrap_or(Value::Null);
+    let params = request.params.unwrap_or_else(|| json!({}));
 
     let response = match request.method.as_str() {
         "initialize" => JsonRpcResponse::success(id, initialize_result(&params)),
         "tools/list" => JsonRpcResponse::success(id, tools_list_result()),
-        "tools/call" => handle_tools_call(id, &params, proxy, buffer, delivery).await,
+        "tools/call" => {
+            handle_tools_call(id, &params, proxy, buffer, delivery, full_toolset_enabled()).await
+        }
         other => JsonRpcResponse::error(
             id,
             JsonRpcError::new(METHOD_NOT_FOUND, format!("unknown method '{other}'")),
@@ -117,6 +119,7 @@ async fn handle_tools_call(
     proxy: &mut dyn DaemonProxy,
     buffer: Option<&Arc<Mutex<ChangeBuffer>>>,
     delivery: &mut Option<ContextDelivery>,
+    full_toolset: bool,
 ) -> JsonRpcResponse {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return JsonRpcResponse::error(
@@ -124,16 +127,23 @@ async fn handle_tools_call(
             JsonRpcError::new(INVALID_PARAMS, "tools/call requires a 'name'".into()),
         );
     };
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let decision = matches!(name, "decision_write" | "decision_get" | "decision_impact");
+    if decision && !full_toolset {
+        return JsonRpcResponse::error(
+            id,
+            JsonRpcError::new(
+                METHOD_NOT_FOUND,
+                "decision tools require restarting MCP with RB_MCP_FULL_TOOLSET=1".into(),
+            ),
+        );
+    }
+    let arguments = params.get("arguments").unwrap_or(&Value::Null);
 
     if name == "poll_changes" {
-        return handle_poll_changes(id, &arguments, buffer).await;
+        return handle_poll_changes(id, arguments, buffer).await;
     }
 
-    let request = match build_request(name, &arguments) {
+    let request = match build_request(name, arguments) {
         Ok(r) => r,
         Err(err) => return JsonRpcResponse::error(id, err),
     };
@@ -150,6 +160,31 @@ async fn handle_tools_call(
     }
 
     let mut content = match response {
+        Ok(Response::Remembered { id, replay }) if name == "decision_write" => {
+            ToolContent::json(json!({ "id":id, "replay":replay }), false)
+        }
+        Err(rb_types::Error::InvalidArgument(message)) if decision => {
+            return JsonRpcResponse::error(id, JsonRpcError::new(INVALID_PARAMS, message));
+        }
+        Ok(resp)
+            if decision
+                && matches!(
+                    (name, &resp),
+                    ("decision_get", Response::DecisionCurrent { .. })
+                        | ("decision_impact", Response::DecisionImpact { .. })
+                        | (_, Response::Error { .. })
+                ) =>
+        {
+            response_to_content(resp, chrono::Utc::now())
+        }
+        _ if decision => {
+            let message = if name == "decision_write" {
+                "Daemon communication failed; write outcome unknown. Retry only with the same request_id, identical arguments and unchanged file evidence."
+            } else {
+                "Daemon communication failed; decision read unavailable."
+            };
+            return JsonRpcResponse::error(id, JsonRpcError::new(INTERNAL_ERROR, message.into()));
+        }
         Ok(Response::ContextResult { context }) => {
             let delivery = delivery.get_or_insert_with(ContextDelivery::default);
             let correction = delivery.correction(&context);
@@ -301,6 +336,7 @@ mod tests {
                 });
             }
             Ok(match request {
+                Request::Decision(_) => unreachable!("decision tests use their own proxy"),
                 Request::HasHistoricalDuplicate { .. } => {
                     Response::HistoricalDuplicate { found: false }
                 }
@@ -381,6 +417,8 @@ mod tests {
                     vectors: 0,
                 },
                 Request::RetryCleanup => unreachable!("no MCP operation retries cleanup"),
+                Request::FoldReceipt { .. } => unreachable!("no MCP operation reads hook receipts"),
+                Request::ProjectReadiness => unreachable!("no MCP operation probes readiness"),
                 Request::Scrub => Response::Scrubbed {
                     scanned: 0,
                     redacted: 0,
@@ -630,7 +668,7 @@ mod tests {
         // W3.3: tools/list advertises only the default subset by default; the
         // heavier tools are gated behind RB_MCP_FULL_TOOLSET. Skip if a dev/CI
         // env has that override on (the unit gating test covers both paths).
-        if std::env::var_os("RB_MCP_FULL_TOOLSET").is_some() {
+        if full_toolset_enabled() {
             return;
         }
         let mut proxy = fake();
@@ -661,6 +699,74 @@ mod tests {
             );
         }
         assert!(tools[0]["inputSchema"]["type"] == "object");
+    }
+
+    #[tokio::test]
+    async fn decision_get_never_returns_a_write_receipt_as_a_lookup() {
+        let mut proxy = scripted(vec![Response::Remembered {
+            id: MemoryId::new(),
+            replay: true,
+        }]);
+        let params = json!({"name":"decision_get", "arguments":{"choice_key":"db"}});
+        let response =
+            handle_tools_call(json!(9), &params, &mut proxy, None, &mut None, true).await;
+        assert_eq!(response.error.unwrap().code, INTERNAL_ERROR);
+    }
+
+    #[tokio::test]
+    async fn decision_write_transport_errors_warn_against_changing_evidence_or_receipt() {
+        struct LostReply;
+        #[async_trait]
+        impl DaemonProxy for LostReply {
+            async fn call(&mut self, _: Request) -> rb_types::Result<Response> {
+                Err(rb_types::Error::Io("private transport details".into()))
+            }
+        }
+        let params = json!({"name":"decision_write", "arguments":{
+            "choice_key":"db", "content":"private claim", "rationale":"atomicity",
+            "file":"db.rs", "request_id":"db:1"
+        }});
+        let response =
+            handle_tools_call(json!(9), &params, &mut LostReply, None, &mut None, true).await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        assert!(error.message.contains("same request_id"));
+        assert!(error.message.contains("unchanged file evidence"));
+        assert!(!error.message.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn default_decision_calls_are_denied_before_validation_or_dispatch() {
+        let mut proxy = scripted(vec![]);
+        for name in ["decision_write", "decision_get", "decision_impact"] {
+            let params = json!({"name":name, "arguments":null});
+            let response =
+                handle_tools_call(json!(9), &params, &mut proxy, None, &mut None, false).await;
+            let error = response.error.unwrap();
+            assert_eq!(error.code, METHOD_NOT_FOUND);
+            assert!(error.message.contains("RB_MCP_FULL_TOOLSET"));
+        }
+        assert!(proxy.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_calls_without_arguments_still_work_in_both_toolsets() {
+        for full in [false, true] {
+            let mut proxy = fake();
+            for name in ["context", "list", "poll_changes"] {
+                let params = json!({"name":name});
+                let response =
+                    handle_tools_call(json!(1), &params, &mut proxy, None, &mut None, full).await;
+                let body = response.result.unwrap();
+                assert_eq!(body["isError"], false);
+                let payload = &body["structuredContent"];
+                match name {
+                    "context" => assert_eq!(payload["stable"][0]["subject"], "remembered body"),
+                    "list" => assert_eq!(payload["memories"][0]["content"], "remembered body"),
+                    _ => assert_eq!(payload["subscriber"]["status"], "disconnected"),
+                }
+            }
+        }
     }
 
     #[tokio::test]

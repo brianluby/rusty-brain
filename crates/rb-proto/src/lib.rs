@@ -16,6 +16,7 @@ pub use error::{error_to_response, response_error_to_error};
 pub use frame::{read_frame, write_frame};
 pub use messages::{
     request_uses_anchors, request_uses_as_of, ClientIdentity, Handshake, HandshakeAck,
-    RecallChannelTotals, Request, Response, ScrubResult, CAP_ANCHORS, CAP_AS_OF,
-    CAP_HUMAN_CURATION, CAP_LEGACY_QUARANTINE, CONTRACT_VERSION,
+    RecallChannelTotals, Request, Response, ScrubResult, CAP_AGENT_DECISIONS, CAP_ANCHORS,
+    CAP_AS_OF, CAP_FOLD_RECEIPT, CAP_HUMAN_CURATION, CAP_LEGACY_QUARANTINE, CAP_PROJECT_READINESS,
+    CONTRACT_VERSION,
 };

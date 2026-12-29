@@ -9,8 +9,6 @@
 //! Fail-open: any unrecognized `type` or malformed field degrades to
 //! [`HookEvent::Other`]; parsing never panics.
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 
 use crate::cli::AgentCli;
@@ -73,23 +71,26 @@ impl AgentCli for OpenCodeCli {
     }
 
     fn parse_input(&self, raw: &Value) -> HookContext {
-        // DEFAULTED: cwd absent => the running process cwd is used by the harness;
-        // here we default to "." so the type stays total and never panics.
-        let cwd = first_str(raw, &["directory", "cwd"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let session_id = first_str(raw, &["sessionID", "session_id"]);
+        let Some((cwd, session_id)) = crate::event::project_binding(raw, self.id()) else {
+            return crate::event::unbound();
+        };
 
         let event = match raw.get("type").and_then(Value::as_str) {
             Some("session.created") => HookEvent::SessionStart {
                 source: first_str(raw, &["source"]),
             },
-            Some("tool.execute.after") => HookEvent::PostToolUse {
-                tool_call_id: crate::event::call_id(raw, "callID"),
-                tool_name: opencode_tool_name(raw),
-                tool_input: first_value(raw, &["args", "tool_input"]),
-                tool_response: first_value(raw, &["output", "tool_response"]),
-            },
+            Some("tool.execute.after") => {
+                let tool_name = opencode_tool_name(raw);
+                if crate::event::is_lookup(&tool_name) {
+                    return crate::event::unbound();
+                }
+                HookEvent::PostToolUse {
+                    tool_call_id: crate::event::call_id(raw, "callID"),
+                    tool_name,
+                    tool_input: first_value(raw, &["args", "tool_input"]),
+                    tool_response: first_value(raw, &["output", "tool_response"]),
+                }
+            }
             // OpenCode's `session.idle` is its terminal/idle boundary — the event
             // it emits to mark "the turn settled". It is NOT a clean once-per-
             // session terminus: the recorded `terminus.json` verdict is
@@ -104,11 +105,8 @@ impl AgentCli for OpenCodeCli {
             Some("session.idle") => HookEvent::SessionCheckpoint {
                 reason: first_str(raw, &["reason"]),
             },
-            Some("session.compacted") => HookEvent::PreCompact {
-                custom_instructions: first_str(raw, &["custom_instructions"]),
-            },
-            // DEFAULTED: session.deleted / tool.execute.before / unknown =>
-            // not a captured event in P4; preserve the raw name for diagnostics.
+            // A compacted notification is not a proven pre-compaction boundary.
+            // Deletion likewise says nothing about ownership or a safe flush.
             Some(other) => HookEvent::Other(other.to_string()),
             None => HookEvent::Other(String::new()),
         };
@@ -116,7 +114,7 @@ impl AgentCli for OpenCodeCli {
         HookContext {
             event,
             cwd,
-            session_id,
+            session_id: Some(session_id),
             // OpenCode's event payloads do not document a transcript-path field.
             transcript_path: None,
             transcript_jsonl: None,
@@ -137,6 +135,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn id_and_binary_name() {
@@ -196,6 +195,7 @@ mod tests {
     fn parses_nested_tool_name_object() {
         let raw = json!({
             "type": "tool.execute.after",
+            "directory":"/proj", "sessionID":"s",
             "tool": {"name": "Bash"},
             "args": {},
             "output": {}
@@ -213,6 +213,7 @@ mod tests {
         // terminus), so it maps to the superseding SessionCheckpoint, not Stop.
         let raw = json!({
             "type": "session.idle",
+            "directory":"/proj", "sessionID":"s",
             "last_assistant_message": "done"
         });
         let ctx = OpenCodeCli.parse_input(&raw);
@@ -220,22 +221,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_session_compacted_as_pre_compact() {
-        let raw = json!({ "type": "session.compacted" });
-        let ctx = OpenCodeCli.parse_input(&raw);
-        assert_eq!(
-            ctx.event,
-            HookEvent::PreCompact {
-                custom_instructions: None
-            }
-        );
+    fn unverified_compaction_deletion_and_prompt_are_inert() {
+        for kind in ["session.compacted", "session.deleted", "UserPromptSubmit"] {
+            let ctx =
+                OpenCodeCli.parse_input(&json!({"type":kind,"directory":"/proj","sessionID":"s"}));
+            assert_eq!(ctx.event, HookEvent::Other(kind.to_owned()));
+        }
     }
 
     #[test]
-    fn unknown_type_degrades_to_other() {
-        let raw = json!({ "type": "session.deleted" });
-        let ctx = OpenCodeCli.parse_input(&raw);
-        assert_eq!(ctx.event, HookEvent::Other("session.deleted".to_string()));
+    fn only_consistent_main_session_idles_checkpoint() {
+        let mut raw = json!({"type":"session.idle", "sessionID":"s", "directory":"/p"});
+        for properties in [
+            json!({"sessionID":"foreign"}),
+            json!({"info":{"id":"other"}}),
+            json!({"info":{"parentID":"other"}}),
+            json!({"info":{"directory":"/other"}}),
+            json!(false),
+        ] {
+            raw["properties"] = properties;
+            assert!(matches!(
+                OpenCodeCli.parse_input(&raw).event,
+                HookEvent::Other(_)
+            ));
+        }
     }
 
     #[test]
@@ -244,7 +253,7 @@ mod tests {
         let raw = json!({ "garbage": [1, 2, 3], "nested": {"x": null} });
         let ctx = OpenCodeCli.parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other(String::new()));
-        assert_eq!(ctx.cwd, PathBuf::from("."));
+        assert!(ctx.cwd.as_os_str().is_empty());
         assert!(ctx.session_id.is_none());
     }
 

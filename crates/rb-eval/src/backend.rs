@@ -14,11 +14,14 @@
 use rb_engine::MemoryBackend;
 use rb_store::{SqliteStore, Store};
 use rb_types::{MemoryId, MemoryLink, MemoryNote, MemoryUpdates, Namespace};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// In-memory store wrapped for the engine. Single-threaded by construction.
 pub struct SqliteBackend {
     store: Mutex<SqliteStore>,
+    calls: AtomicUsize,
+    credits: AtomicUsize,
 }
 
 impl SqliteBackend {
@@ -26,6 +29,8 @@ impl SqliteBackend {
     pub fn on_disk(path: &std::path::Path, dim: usize, model: &str) -> rb_types::Result<Self> {
         Ok(Self {
             store: Mutex::new(SqliteStore::open_with_model(path, dim, model)?),
+            calls: AtomicUsize::new(0),
+            credits: AtomicUsize::new(0),
         })
     }
 
@@ -39,6 +44,8 @@ impl SqliteBackend {
         let store = SqliteStore::open_in_memory(dim)?;
         Ok(Self {
             store: Mutex::new(store),
+            calls: AtomicUsize::new(0),
+            credits: AtomicUsize::new(0),
         })
     }
 
@@ -47,7 +54,17 @@ impl SqliteBackend {
         self.lock()?.logical_size_bytes()
     }
 
+    // Each bridge operation acquires the store once. Count attempted operations
+    // (including optional audit probes), not SQL statements inside an operation.
+    pub(crate) fn operation_counts(&self) -> (usize, usize) {
+        (
+            self.calls.load(Ordering::Relaxed),
+            self.credits.load(Ordering::Relaxed),
+        )
+    }
+
     fn lock(&self) -> rb_types::Result<std::sync::MutexGuard<'_, SqliteStore>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         self.store
             .lock()
             .map_err(|_| rb_types::Error::Storage("rb-eval store mutex poisoned".into()))
@@ -94,6 +111,7 @@ impl SqliteBackend {
 #[async_trait::async_trait]
 impl MemoryBackend for SqliteBackend {
     async fn recall_revision(&self) -> rb_types::Result<Option<u64>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let Ok(store) = self.store.try_lock() else {
             return Ok(None);
         };
@@ -104,6 +122,7 @@ impl MemoryBackend for SqliteBackend {
         &self,
         ns: Namespace,
     ) -> rb_types::Result<Option<rb_types::CorpusSnapshot>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let Ok(store) = self.store.try_lock() else {
             return Ok(None);
         };
@@ -182,6 +201,13 @@ impl MemoryBackend for SqliteBackend {
         store.vector_search_filtered(&ns, &embedding, limit, &filter)
     }
 
+    async fn graph_paths(
+        &self,
+        request: rb_types::GraphRequest,
+    ) -> rb_types::Result<rb_types::GraphBatch> {
+        self.lock()?.graph_paths(&request)
+    }
+
     async fn graph(
         &self,
         ns: Namespace,
@@ -248,9 +274,15 @@ impl MemoryBackend for SqliteBackend {
         store.add_link(&link)
     }
 
+    async fn add_generated_link(&self, link: MemoryLink) -> rb_types::Result<()> {
+        self.lock()?.add_generated_link(&link)
+    }
+
     async fn record_access(&self, id: MemoryId) -> rb_types::Result<()> {
         let store = self.lock()?;
-        store.record_access(&id)
+        store.record_access(&id)?;
+        self.credits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn record_feedback(
@@ -272,7 +304,9 @@ impl MemoryBackend for SqliteBackend {
 
     async fn record_accesses(&self, ids: Vec<MemoryId>) -> rb_types::Result<()> {
         let store = self.lock()?;
-        store.record_accesses(&ids)
+        store.record_accesses(&ids)?;
+        self.credits.fetch_add(ids.len(), Ordering::Relaxed);
+        Ok(())
     }
 
     async fn get_many(
@@ -328,6 +362,103 @@ pub fn eval_namespace() -> Namespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn graph_trials_never_attribute_a_broken_path_to_a_direct_or_hidden_hit(
+    ) -> anyhow::Result<()> {
+        use rb_engine::{GraphTrial, MemoryEngine};
+        use rb_types::{LinkType, MemoryType};
+        let now = "2026-01-01T00:00:00Z".parse()?;
+        for edge in 0..2 {
+            for fault in [
+                "missing",
+                "reversed",
+                "generated",
+                "legacy",
+                "provenance",
+                "supersedes",
+            ] {
+                let engine = MemoryEngine::new(
+                    SqliteBackend::in_memory(EVAL_DIM)?,
+                    rb_embed::DeterministicProvider::new(EVAL_DIM),
+                    eval_namespace(),
+                )
+                .with_graph_trial(GraphTrial::Admit)
+                .with_fixed_now(now);
+                let db = engine.backend();
+                let mut ids = Vec::new();
+                for text in [
+                    "Cache eviction cache eviction",
+                    "Incident triage",
+                    "Incident resolution",
+                    "Cache eviction response",
+                ] {
+                    let mut note =
+                        MemoryNote::new(eval_namespace(), text.into(), MemoryType::Insight, 7);
+                    note.created_at = now;
+                    ids.push(note.id.clone());
+                    db.write(note, None).await?;
+                }
+                for (i, target) in [(0, 1), (1, 2), (1, 3)] {
+                    let change = if edge == i { fault } else { "intact" };
+                    if change == "missing" {
+                        continue;
+                    }
+                    let (from, to) = if change == "reversed" {
+                        (target, i)
+                    } else {
+                        (i, target)
+                    };
+                    let link = MemoryLink {
+                        source_id: ids[from].clone(),
+                        target_id: ids[to].clone(),
+                        strength: 1.0,
+                        created_at: now,
+                        link_type: match change {
+                            "provenance" => LinkType::DerivedFrom,
+                            "supersedes" => LinkType::Supersedes,
+                            _ => LinkType::References,
+                        },
+                        reason: if matches!(change, "generated" | "legacy") {
+                            "similar"
+                        } else {
+                            "investigation"
+                        }
+                        .into(),
+                    };
+                    if change == "generated" {
+                        db.add_generated_link(link).await?;
+                    } else {
+                        db.add_link(link).await?;
+                    }
+                }
+                let (out, trace) = engine
+                    .recall_traced("cache eviction", 5, &Default::default(), &ids)
+                    .await?;
+                assert_eq!(trace.graph_seed.as_ref(), Some(&ids[0]));
+                assert!(out.snapshot.is_some());
+                assert!(
+                    trace
+                        .expansion
+                        .is_none_or(|e| !e.failed && e.candidates.is_empty()),
+                    "edge {edge}: {fault}"
+                );
+                assert!(out
+                    .results
+                    .iter()
+                    .any(|r| r.memory.id == ids[3] && r.channels.fts && !r.channels.graph));
+                assert!(!out.results.iter().any(|r| r.memory.id == ids[2]));
+                assert_eq!(
+                    db.get(eval_namespace(), ids[2].clone())
+                        .await?
+                        .unwrap()
+                        .access_count,
+                    0
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recall_audit_omits_busy_samples_and_recovers_after_release() {

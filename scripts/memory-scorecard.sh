@@ -69,10 +69,10 @@ scorecard_skip_reason() { # agent
 scorecard_skip_detail() { # agent
   case "$1" in
     codex)
-      printf 'Codex scorecard is blocked until capture lifecycle, prompt retrieval, and apply_patch fixture gates are resolved.'
+      printf 'Codex Stop cadence and prompt delivery are unverified; patch capture and conditional PreCompact do not establish a terminal fold.'
       ;;
     opencode)
-      printf 'OpenCode scorecard is blocked until the JS/TS plugin config path and lifecycle fixtures are implemented.'
+      printf 'OpenCode plugin discovery and prompt delivery are unverified; adapter idle replay does not qualify installation.'
       ;;
     gemini)
       printf 'Gemini has an adapter, but the cross-agentic scorecard currently supports only OMP; Gemini scorecard support is not yet implemented.'
@@ -90,7 +90,7 @@ scorecard_skip_detail() { # agent
 # unsupported agent, so machine-readable skips triage to the real gate.
 # `retrieval` gaps never appear here: a missing injection channel does not stop
 # the harness from running; capture/config gaps do.
-#   codex    -> capture (terminus/apply_patch fixture-gated; see capability.rs)
+#   codex    -> capture (ordinary fold fixture-gated; see capability.rs)
 #   opencode -> config  (rb-install JS/TS plugin path deferred; adapter works)
 #   hermes   -> config  (discovery-gated; no verified config path to install)
 #   gemini   -> scoring (adapter/capture exist; scorecard support unimplemented)
@@ -1380,13 +1380,13 @@ PY
   # stage (capture/config/scoring), not a blanket phase=scoring.
   local skip_line
   skip_line="$(scorecard_skip_line codex)"
-  if printf '%s' "$skip_line" | grep -qF $'agent=codex\tdimension=all\tscenario=all\tphase=capture\tstatus=skip\treason=scorecard_unsupported_codex_fixture_gated'; then
+  if printf '%s' "$skip_line" | grep -qF $'agent=codex\tdimension=all\tscenario=all\tphase=capture\tstatus=skip\treason=scorecard_unsupported_codex_fixture_gated\tdetail=Codex Stop'; then
     echo "ok: scorecard codex skip is machine-readable and names the capture gate"
   else
     echo "BUG: scorecard codex skip line"; printf '%s\n' "$skip_line"; fail=1
   fi
   skip_line="$(scorecard_skip_line opencode)"
-  if printf '%s' "$skip_line" | grep -qF $'agent=opencode\tdimension=all\tscenario=all\tphase=config\tstatus=skip\treason=scorecard_unsupported_opencode_plugin_deferred'; then
+  if printf '%s' "$skip_line" | grep -qF $'agent=opencode\tdimension=all\tscenario=all\tphase=config\tstatus=skip\treason=scorecard_unsupported_opencode_plugin_deferred\tdetail=OpenCode plugin discovery'; then
     echo "ok: scorecard opencode skip is machine-readable and names the config gate"
   else
     echo "BUG: scorecard opencode skip line"; printf '%s\n' "$skip_line"; fail=1

@@ -1,4 +1,4 @@
-//! OpenSpec 7.1: follow one hook-captured summary through both evidence reviews.
+//! Follow hook-captured summaries through file review and source replacement.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use assert_cmd::prelude::*;
@@ -41,50 +41,73 @@ fn hooks_bin() -> PathBuf {
         .expect("Cargo did not produce rusty-brain-hooks")
 }
 
-#[tokio::test]
-async fn session_summary_reaffirms_file_then_flags_superseded_source() -> anyhow::Result<()> {
-    let hooks = hooks_bin();
-    let exe = Path::new(env!("CARGO_BIN_EXE_rusty-brain"));
-    let dir = tempfile::tempdir()?;
-    let repo = dir.path().join("ledger");
-    std::fs::create_dir(&repo)?;
-    let socket = dir.path().join("runtime/rb.sock");
-    let command = |bin: &Path| {
+const EXE: &str = env!("CARGO_BIN_EXE_rusty-brain");
+
+struct Project {
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+    socket: PathBuf,
+}
+
+impl Project {
+    fn start() -> anyhow::Result<(Self, Reap)> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("ledger");
+        std::fs::create_dir(&repo)?;
+        let socket = dir.path().join("runtime/rb.sock");
+        let project = Self { dir, repo, socket };
+        project.git(&["init", "-q"]);
+        let daemon = Reap(project.command(Path::new(EXE)).arg("serve").spawn()?);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(&project.socket).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not bind {:?}",
+                project.socket
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok((project, daemon))
+    }
+
+    fn command(&self, bin: &Path) -> Command {
         let mut cmd = Command::new(bin);
-        cmd.current_dir(&repo)
+        cmd.current_dir(&self.repo)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", dir.path())
-            .env("XDG_CONFIG_HOME", dir.path())
-            .env("XDG_CACHE_HOME", dir.path())
-            .env("RUSTY_BRAIN_SOCKET", &socket)
-            .env("RUSTY_BRAIN_DB", dir.path().join("rb.db"));
+            .env("HOME", self.dir.path())
+            .env("XDG_CONFIG_HOME", self.dir.path())
+            .env("XDG_CACHE_HOME", self.dir.path())
+            .env("RUSTY_BRAIN_SOCKET", &self.socket)
+            .env("RUSTY_BRAIN_DB", self.dir.path().join("rb.db"));
         cmd
-    };
-    let git = |args: &[&str]| {
-        command(Path::new("git"))
+    }
+
+    fn git(&self, args: &[&str]) {
+        self.command(Path::new("git"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["-c", "commit.gpgsign=false"])
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
             .args(args)
             .assert()
             .success();
-    };
-    git(&["init", "-q"]);
-    let _daemon = Reap(command(exe).arg("serve").spawn()?);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "daemon did not bind {socket:?}");
-        std::thread::sleep(Duration::from_millis(50));
     }
-    let cli = |args: &[&str]| {
-        let out = command(exe).arg("--json").args(args).assert().success();
-        serde_json::from_slice::<Value>(&out.get_output().stdout).expect("CLI JSON")
-    };
-    let hook = |session: &str, mut event: Value| {
+
+    fn cli(&self, args: &[&str]) -> Value {
+        let out = self
+            .command(Path::new(EXE))
+            .arg("--json")
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).expect("CLI JSON")
+    }
+
+    fn hook(&self, session: &str, mut event: Value) -> Value {
+        static HOOKS: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(hooks_bin);
         event["session_id"] = json!(session);
-        event["cwd"] = json!(repo);
-        let out = assert_cmd::Command::from_std(command(&hooks))
+        event["cwd"] = json!(self.repo);
+        let out = assert_cmd::Command::from_std(self.command(&HOOKS))
             .args(["--agent", "claude-code"])
             .write_stdin(event.to_string())
             .assert()
@@ -92,7 +115,273 @@ async fn session_summary_reaffirms_file_then_flags_superseded_source() -> anyhow
         let reply: Value = serde_json::from_slice(&out.get_output().stdout).expect("hook JSON");
         assert_eq!(reply["continue"], true);
         reply
+    }
+
+    fn mcp(&self, name: &str, arguments: &Value) -> Value {
+        let call = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{ "name":name, "arguments":arguments }});
+        let out = assert_cmd::Command::from_std(self.command(Path::new(EXE)))
+            .env("RB_MCP_FULL_TOOLSET", "1")
+            .arg("mcp")
+            .write_stdin(format!("{call}\n"))
+            .assert()
+            .success();
+        let frame: Value = serde_json::from_slice(&out.get_output().stdout).expect("MCP JSON-RPC");
+        let result = &frame["result"];
+        assert_eq!(result["isError"], false, "{name}: {frame}");
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"]);
+        text
+    }
+}
+
+#[test]
+fn claude_summary_keeps_the_mcp_decision_it_read_after_cli_replacement() -> anyhow::Result<()> {
+    let (mut project, _daemon) = Project::start()?;
+    let key = "database/production";
+    let session = "claude-database";
+    let postgres = "fn postgres() {\n    connect(\"postgres\");\n}";
+    let sqlite = "fn embedded() {\n    connect(\"sqlite\");\n}";
+    let file = format!("// production backends\n{postgres}\n\n{sqlite}\n");
+    std::fs::create_dir(project.repo.join("src"))?;
+    std::fs::write(project.repo.join("src/db.rs"), &file)?;
+    let create = json!({"choice_key":"Database/Production", "content":"Use PostgreSQL",
+        "rationale":"Concurrent writers need row locks", "file":"src/db.rs:2-4", "request_id":"create-pg"});
+    let receipt = project.mcp("decision_write", &create);
+    let a = receipt["id"].as_str().unwrap();
+    assert_eq!(receipt["replay"], false);
+    let replay = json!({"id":a, "replay":true});
+    assert_eq!(project.mcp("decision_write", &create), replay);
+    let lookup = || project.mcp("decision_get", &json!({"choice_key":key}));
+    let current = lookup();
+    let holder = &current["holder"];
+    assert_eq!(current["status"], "available");
+    assert_eq!(current["choice_key"], key);
+    assert_eq!(holder["id"], a);
+    assert_eq!(holder["memory_type"], "ArchitectureDecision");
+    assert_eq!(holder["origin_source"], "mcp");
+    assert_eq!(holder["trust_class"], "agent_attested");
+    assert_eq!(holder["human_curated"], false);
+    assert_eq!(holder["content"], create["content"]);
+    assert_eq!(holder["context"], create["rationale"]);
+    assert_eq!(holder["source_status"], "recorded_unverified");
+    assert_eq!(
+        holder["anchors"],
+        json!([{"kind":"file", "value":"src/db.rs", "start_line":2,
+        "end_line":4, "file_hash":content_hash(file.as_bytes()), "range_hash":content_hash(postgres.as_bytes())}])
+    );
+
+    // Only the text result was surfaced. No startup, prompt injection or manual link to A.
+    project.hook(
+        session,
+        json!({"hook_event_name":"PostToolUse", "tool_name":"mcp__rusty-brain__decision_get",
+        "tool_input":{"choice_key":key}, "tool_response":current.to_string()}),
+    );
+    let correction = "Correction: database/production: use SQLite for the embedded deployment";
+    let transcript = project.dir.path().join("session.jsonl");
+    let line = |id: &str, text: &str| json!({"uuid":id,"message":{"role":"user","content":text}});
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            line("goal", "Implement database failover checks"),
+            line("correction", correction)
+        ),
+    )?;
+    project.hook(
+        session,
+        json!({"hook_event_name":"SessionEnd", "reason":"other", "transcript_path":transcript}),
+    );
+    let captured = project.cli(&["list", "--source", "hook"]);
+    let by_tag = |tag: &str| {
+        captured
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|note| {
+                note["session_id"] == session
+                    && note["tags"].as_array().unwrap().iter().any(|v| v == tag)
+            })
+            .expect("session summary and separate correction")
     };
+    let summary = by_tag("session-summary");
+    assert!(summary["content"]
+        .as_str()
+        .unwrap()
+        .contains("Implement database failover checks"));
+    let s = summary["id"].as_str().unwrap();
+    let fact = by_tag("confirmed-decision");
+    assert_eq!(fact["content"], correction);
+    assert_eq!(fact["trust_class"], "agent_attested");
+    assert!(fact["choice_key"].is_null() && summary["choice_key"].is_null());
+    let assert_source = || {
+        let note = project.cli(&["get", s]);
+        let targets: Vec<_> = note["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edge| edge["link_type"] == "DerivedFrom")
+            .map(|edge| &edge["target_id"])
+            .collect();
+        assert_eq!(targets, [&receipt["id"]]);
+    };
+    assert_source();
+    let unchanged = lookup();
+    assert_eq!(unchanged["holder"]["id"], a);
+    assert_eq!(unchanged["holder"]["contested"], false);
+    let reason = "The deployment is now single-writer";
+    project.mcp(
+        "link",
+        &json!({"from":fact["id"],"to":a,"type":"contradicts","reason":reason}),
+    );
+    assert_eq!(lookup()["holder"]["contested"], true);
+    let history = |id: &str| project.mcp("history", &json!({"id":id}));
+    let disputed = history(a);
+    assert!(disputed["history"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|edge| edge["link_type"] == "Contradicts"
+            && edge["local"] == a
+            && edge["other"] == fact["id"]
+            && edge["outbound"] == false
+            && edge["reason"] == reason));
+
+    let replace = [
+        "decision",
+        "write",
+        key,
+        "Use SQLite",
+        "--rationale",
+        reason,
+        "--file",
+        "src/db.rs:6-8",
+        "--request-id",
+        "replace-pg",
+        "--supersedes",
+        a,
+    ];
+    let second = project.cli(&replace);
+    let b = second["id"].as_str().unwrap();
+    assert_ne!(a, b);
+    assert_eq!(second["replay"], false);
+    assert_eq!(project.cli(&replace), json!({"id":b,"replay":true}));
+    let stale = project
+        .command(Path::new(EXE))
+        .args([
+            "--json",
+            "decision",
+            "write",
+            key,
+            "Use MySQL",
+            "--rationale",
+            "Legacy replicas",
+            "--file",
+            "src/db.rs:2-4",
+            "--request-id",
+            "stale-mysql",
+            "--supersedes",
+            a,
+        ])
+        .assert()
+        .failure();
+    assert!(String::from_utf8_lossy(&stale.get_output().stderr).contains("stale_plan"));
+    assert!(!project
+        .cli(&["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note["content"] == "Use MySQL"));
+    assert_eq!(project.mcp("decision_write", &create), replay);
+    let latest = lookup();
+    let successor = &latest["holder"];
+    assert_eq!(successor["id"], b);
+    assert_eq!(successor["content"], "Use SQLite");
+    assert_eq!(successor["context"], reason);
+    assert_eq!(successor["origin_source"], "cli");
+    assert_eq!(successor["trust_class"], "agent_attested");
+    assert_eq!(successor["contested"], false);
+    assert_eq!(
+        successor["anchors"][0]["range_hash"],
+        content_hash(sqlite.as_bytes())
+    );
+    let prior = history(a);
+    let chain = prior["history"]["chain"].as_array().unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0]["id"], a);
+    assert_eq!(chain[0]["archived"], true);
+    assert_eq!(chain[0]["superseded_by"], b);
+    assert_eq!(chain[0]["evidence"]["context"], create["rationale"]);
+    assert_eq!(chain[0]["evidence"]["anchors"], holder["anchors"]);
+    assert_eq!(chain[0]["evidence"]["source_status"], "recorded_unverified");
+    assert_eq!(chain[1]["id"], b);
+    assert_eq!(chain[1]["predecessors"], json!([a]));
+    assert!(!prior["history"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|edge| edge["other"] == fact["id"]));
+    let impact = project.mcp("decision_impact", &json!({"source_id":a}));
+    assert_eq!(impact["source_id"], a);
+    assert_eq!(impact["items"].as_array().unwrap().len(), 1);
+    assert_eq!(impact["items"][0]["id"], s);
+    assert_eq!(impact["items"][0]["events"][0]["event"], "superseded");
+    assert_eq!(impact["items"][0]["snoozed"], false);
+    assert_eq!(
+        project.mcp("decision_impact", &json!({"source_id":b}))["items"],
+        json!([])
+    );
+    assert_source();
+    assert_eq!(successor["dependency_review"], false);
+    let prompt = "Implement database failover checks";
+    let reply = project.hook(
+        "claude-after-replacement",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}),
+    );
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("fresh prompt must return the dependent summary");
+    let prefix = format!("- {s} ");
+    let row = context
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .expect("summary preview");
+    assert!(row
+        .split_once(" subject=")
+        .unwrap()
+        .0
+        .ends_with(rb_tokens::context::DEPENDENCY_REVIEW_MARKER));
+
+    let other = &mut project;
+    other.repo = other.dir.path().join("other-project");
+    std::fs::create_dir(&other.repo)?;
+    other.git(&["init", "-q"]);
+    assert_eq!(other.cli(&["decision", "get", key])["status"], "absent");
+    assert_eq!(
+        other.mcp("decision_impact", &json!({"source_id":a}))["items"],
+        json!([])
+    );
+    let isolated = other.hook(
+        "claude-after-replacement",
+        json!({"hook_event_name": "UserPromptSubmit", "prompt": prompt}),
+    );
+    let other_context = isolated["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("empty project should report abstention");
+    assert!(other_context.contains("No memory injected"));
+    for hidden in [a, b, s, rb_tokens::context::DEPENDENCY_REVIEW_MARKER] {
+        assert!(!other_context.contains(hidden));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_summary_reaffirms_file_then_flags_superseded_source() -> anyhow::Result<()> {
+    let (project, _daemon) = Project::start()?;
+    let cli = |args: &[&str]| project.cli(args);
+    let hook = |session: &str, event| project.hook(session, event);
+    let git = |args: &[&str]| project.git(args);
+    let repo = &project.repo;
 
     let source = cli(&["remember", "Store invoice totals in integer cents"]);
     let source_id = source["id"].as_str().unwrap();
@@ -179,13 +468,13 @@ async fn session_summary_reaffirms_file_then_flags_superseded_source() -> anyhow
 
     // Interactive review requires a TTY. Use its real keep path against the daemon.
     let mut client =
-        rb_proto::Client::connect(&socket, Namespace::Project("ledger".into())).await?;
+        rb_proto::Client::connect(&project.socket, Namespace::Project("ledger".into())).await?;
     let keep = ReviewAction::Keep {
         bump: false,
         observations: vec![],
         state: None,
     };
-    let action = rusty_brain::anchors::reaffirm_action(&mut client, &repo, item, keep).await?;
+    let action = rusty_brain::anchors::reaffirm_action(&mut client, repo, item, keep).await?;
     let resolved = client.resolve_listed_item(item, action, None).await?;
     assert_eq!(resolved.action, "keep");
     assert_eq!(

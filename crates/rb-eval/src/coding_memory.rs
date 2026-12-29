@@ -1,6 +1,7 @@
 //! Bounded #85 coding evidence probes; retrieval coverage is not answer quality.
 use crate::assertion_precision::{assert_exact_ids, IdSetAssertion, ReturnedEvidence};
 use crate::backend::SqliteBackend;
+use crate::evidence::{Counted, Request, Run};
 use crate::replay::{text_sha256, EmbeddingFixture, ReplayProvider};
 use rb_embed::{EmbedKind, EmbeddingProvider};
 use rb_engine::{MemoryBackend, MemoryEngine, Provenance, RememberInput};
@@ -10,7 +11,7 @@ use rb_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-const SOURCE: &str = include_str!("../fixtures/coding_memory.json");
+pub(crate) const SOURCE: &str = include_str!("../fixtures/coding_memory.json");
 pub const VECTOR_PATH: &str = "fixtures/embeddings/coding-memory-all-MiniLM-L6-v2.json";
 
 #[derive(Deserialize)]
@@ -76,7 +77,7 @@ struct GraphOnly {
 }
 
 /// Production direct candidate sets and independently checked authored topology.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CandidateEvidence {
     pub keyword_ids: Vec<MemoryId>,
     pub vector_ids: Vec<MemoryId>,
@@ -310,21 +311,36 @@ pub async fn record_inputs<P: EmbeddingProvider>(
 
 /// Require real model replay with exact input kinds; missing vectors never degrade silently.
 pub async fn run_replay(raw: &str) -> anyhow::Result<CodingReport> {
+    replay_into(raw, &mut Run::default()).await
+}
+
+pub(crate) async fn replay_into(raw: &str, run: &mut Run) -> anyhow::Result<CodingReport> {
     let vectors: EmbeddingFixture = serde_json::from_str(raw)?;
     anyhow::ensure!(
         vectors.model_id == "all-MiniLM-L6-v2" && vectors.dim == 384,
         "coding baseline requires the recorded local all-MiniLM-L6-v2 model"
     );
-    let mut report =
-        run_with(|| ReplayProvider::from_fixture_strict(&vectors).map_err(anyhow::Error::msg))
-            .await?;
+    let mut report = run_cases(
+        || ReplayProvider::from_fixture_strict(&vectors).map_err(anyhow::Error::msg),
+        ReplayProvider::query_fallbacks,
+        run,
+    )
+    .await?;
     report.vectors_sha256 = Some(text_sha256(raw));
     Ok(report)
 }
 
 /// Existing production engine/store path; alternate providers are instrument tests only.
 pub async fn run_with<P: EmbeddingProvider>(
+    provider: impl FnMut() -> anyhow::Result<P>,
+) -> anyhow::Result<CodingReport> {
+    run_cases(provider, |_| 0, &mut Run::default()).await
+}
+
+async fn run_cases<P: EmbeddingProvider>(
     mut provider: impl FnMut() -> anyhow::Result<P>,
+    substitutions: fn(&P) -> usize,
+    run: &mut Run,
 ) -> anyhow::Result<CodingReport> {
     let fixture = fixture()?;
     let mut cases = Vec::new();
@@ -335,10 +351,11 @@ pub async fn run_with<P: EmbeddingProvider>(
         let ns = Namespace::Project(format!("rb-eval-coding-{}", case.id));
         let engine = MemoryEngine::new(
             SqliteBackend::in_memory(embedder.dim())?,
-            embedder,
+            Counted::new(embedder, substitutions),
             ns.clone(),
         )
         .with_fixed_now(fixture.clock);
+        let engine = run.configure(engine);
         for belief in &case.memories {
             let (mut note, vector) = engine.compose_note(input(belief)).await?;
             anyhow::ensure!(vector.is_some(), "provider omitted coding document vector");
@@ -368,8 +385,20 @@ pub async fn run_with<P: EmbeddingProvider>(
         for id in &case.archives {
             engine.backend().archive_for_eval(id)?;
         }
+        let allowed = run.scope(case.memories.iter().map(|m| &m.id));
         let mut queries = Vec::new();
-        for query in case.queries {
+        for (ordinal, query) in case.queries.into_iter().enumerate() {
+            let request = Request {
+                case: &case.id,
+                ordinal,
+                allowed: &allowed,
+                query: &query.query,
+                limit: query.limit,
+                expected: &query.expected_ids,
+                forbidden: &query.forbidden_ids,
+                contested: &query.expected_contested_ids,
+            };
+            let before = run.start(&engine);
             let mut failures = Vec::new();
             let mut history = None;
             let mut candidates = None;
@@ -413,6 +442,7 @@ pub async fn run_with<P: EmbeddingProvider>(
                 if timeline.truncated {
                     failures.push("history_truncated".into());
                 }
+                run.history(&request, &timeline, &engine, before, &failures)?;
                 history = Some(timeline);
             } else {
                 surface = "MemoryEngine::recall_with_status";
@@ -465,35 +495,17 @@ pub async fn run_with<P: EmbeddingProvider>(
                     graph_only_target: query.graph_only.as_ref().map(|g| g.target.clone()),
                     authored_hops: query.graph_only.as_ref().map(|g| g.hops),
                 });
-                let outcome = engine
-                    .recall_with_status(&query.query, query.limit, &RecallFilter::default())
+                let observed = run
+                    .recall(&engine, request, candidates.as_ref(), before)
                     .await?;
-                anyhow::ensure!(
-                    !outcome.degraded,
-                    "coding semantic baseline degraded in {}",
-                    case.id
-                );
-                returned_ids = outcome
-                    .results
+                returned_ids = observed
+                    .rows
                     .iter()
-                    .map(|r| r.memory.id.clone())
+                    .map(|r| r.id.clone())
                     .collect::<Vec<_>>();
-                observed_contested_ids = outcome
-                    .results
-                    .iter()
-                    .filter(|r| r.memory.contested)
-                    .map(|r| r.memory.id.clone())
-                    .collect::<Vec<_>>();
-                abstain_reason = outcome.abstained;
-                returned_evidence = outcome
-                    .results
-                    .into_iter()
-                    .map(|r| ReturnedEvidence {
-                        id: r.memory.id,
-                        score: r.score,
-                        channels: r.channels,
-                    })
-                    .collect();
+                observed_contested_ids = observed.contested;
+                abstain_reason = observed.abstained;
+                returned_evidence = observed.rows;
             }
             if !assert_exact_ids(&query.expected_contested_ids, &observed_contested_ids).passed {
                 failures.push("contested_annotation".into());

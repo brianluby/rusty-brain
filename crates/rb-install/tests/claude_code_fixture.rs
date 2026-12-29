@@ -28,6 +28,35 @@ const OUR_EVENTS: [&str; 6] = [
     "PreCompact",
 ];
 
+#[cfg(unix)]
+#[test]
+fn passive_groups_require_one_exact_command_per_event() {
+    use rb_config::layout::{inspect_groups, Groups, CLAUDE};
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("a 'quoted' $bin");
+    let (_, settings) = install_into_fixture(tmp.path(), &bin);
+    assert_eq!(inspect_groups(&settings, CLAUDE), Groups::Target(bin));
+    let mut broken = settings.clone();
+    broken["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("SessionEnd");
+    assert_eq!(inspect_groups(&broken, CLAUDE), Groups::Drift);
+    let mut broken = settings.clone();
+    let groups = broken["hooks"]["SessionEnd"].as_array_mut().unwrap();
+    groups.push(groups.iter().find(|g| g[SENTINEL] == true).unwrap().clone());
+    assert_eq!(inspect_groups(&broken, CLAUDE), Groups::Drift);
+    let mut broken = settings;
+    let tool = broken["hooks"]["PostToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g[SENTINEL] == true)
+        .unwrap();
+    tool["matcher"] = "other".into();
+    assert_eq!(inspect_groups(&broken, CLAUDE), Groups::Drift);
+}
+
 /// Parse the recorded fixture.
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/claude_code_settings.json"))

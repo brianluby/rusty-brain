@@ -26,6 +26,7 @@ type CapturedMessage = {
 const environmentKeys = [
   "RB_OMP_HOOKS_BIN", "RB_SCORECARD_INJECTION_DIR", "RB_SCORECARD_PLACEBO_SOURCE",
   "RB_SCORECARD_FORBIDDEN", "RB_OMP_FIXTURE_LOG",
+  "RUSTY_BRAIN_NAMESPACE",
 ];
 let directory: string;
 let receipts: string;
@@ -379,8 +380,262 @@ test("ownership: anonymous and task sessions do not attribute history", async ()
   await task.emit("tool_result", successfulTool);
   await task.emit("session_shutdown");
   const records = await fixtureRecords();
+  expect(records).toEqual([]);
+});
+
+test("ownership: rejecting a foreign callback does not erase uncaptured history", async () => {
+  const branch: unknown[] = [];
+  const instance = host("owner", branch);
+  await instance.emit("session_start");
+  branch.push(user("mine", "Decision: keep this one"));
+  await instance.emit("tool_result", { ...successfulTool, session_id: "foreign" });
+  await instance.emit("session_shutdown");
+  const records = await fixtureRecords();
+  expect(records.map(r => r.envelope?.type)).toEqual(["session_shutdown"]);
+  expect(capturedTranscript(records[0].envelope?.transcript_jsonl).messages.map(m => m.id)).toEqual(["mine"]);
+});
+
+test("project_admission: failed post-probe cannot acknowledge an unseen correction", async () => {
+  const instance = host();
+  await instance.emit("session_start");
+  await instance.emit("before_agent_start", { prompt: "alpha" });
+  expect(await instance.emit("before_agent_start", { prompt: "fixture/discard-correction" })).toBeUndefined();
+  await instance.emit("before_agent_start", { prompt: "beta" });
+  await instance.emit("before_agent_start", { prompt: "fixture/empty" });
+  const turns = (await fixtureRecords()).map(r => r.envelope!);
+  expect(turns[0].preparation_id).toBeString();
+  expect(turns[1].accepted_preparation).toBe(turns[0].preparation_id);
+  expect(turns[2].accepted_preparation).not.toBe(turns[1].preparation_id);
+  expect(turns[3].accepted_preparation).toBe(turns[2].preparation_id);
+  expect(await receiptMessages()).toEqual(["Stored alpha decision", "Stored β decision 𐐀"]);
+});
+
+test("project_admission: history accumulated while the manager cannot attest identity is never inherited", async () => {
+  const branch: unknown[] = [];
+  const instance = host("known", branch);
+  await instance.emit("session_start");
+  Object.assign(instance.context.sessionManager, { getSessionId: () => { throw new Error("disposed"); } });
+  branch.push(user("stranger", "Decision: unrelated project"));
+  await instance.emit("tool_result", successfulTool);
+  Object.assign(instance.context.sessionManager, { getSessionId: () => "known" });
+  await instance.emit("session_switch");
+  branch.push(user("mine", "Decision: my project"));
+  await instance.emit("session_shutdown");
+  const folds = (await fixtureRecords()).filter(r => r.envelope?.transcript_jsonl);
+  expect(folds.map(r => capturedTranscript(r.envelope?.transcript_jsonl).messages.map(m => m.id))).toEqual([["mine"]]);
+});
+
+test("project_admission: reject missing or contradictory identities before projection", async () => {
+  for (const id of [null, "", " ", " padded ", 42]) {
+    const instance = host(id);
+    await instance.emit("session_start");
+    await instance.emit("tool_result", successfulTool);
+    expect(await instance.emit("before_agent_start", { prompt: "alpha" })).toBeUndefined();
+    await instance.emit("session_shutdown");
+  }
+  const owner = host();
+  for (const invalid of [{ sessionId: "foreign" }, { session_id: null }, { cwd: "/other" },
+    { directory: null }, { agent_id: "foreign" }, { isSidechain: true }]) {
+    await owner.emit("tool_result", { ...successfulTool, ...invalid });
+    expect(await owner.emit("before_agent_start", { prompt: "alpha", ...invalid })).toBeUndefined();
+    await owner.emit("session_shutdown", invalid);
+  }
+  for (const header of [{ id: "other" }, { cwd: "/other" }, { forkTrigger: "task" }]) {
+    Object.assign(owner.context.sessionManager, { getHeader: () => header });
+    await owner.emit("tool_result", successfulTool);
+  }
+  for (const cwd of [undefined, "", "."]) {
+    const invalid = host();
+    Object.assign(invalid.context, { cwd });
+    expect(await invalid.emit("before_agent_start", { prompt: "alpha" })).toBeUndefined();
+  }
+  expect(await fixtureRecords()).toEqual([]);
+  expect(await receiptMessages()).toEqual([]);
+});
+
+test("project_admission: switched launch directories isolate queued tools, transcripts, startup and MCP", async () => {
+  const other = join(directory, "nested-project");
+  await mkdir(other);
+  const old: unknown[] = [];
+  const instance = host("stable-session", old);
+  await instance.emit("session_start");
+  old.push(user("a", "Decision: old"));
+  const tool = instance.emit("tool_result", { ...successfulTool, input: { path: "old.ts", cwd: other } });
+  const prompt = instance.emit("before_agent_start", { prompt: "alpha" });
+  const queued = instance.emit("session_before_switch");
+  Object.assign(instance.context, { cwd: other });
+  await instance.emit("session_switch");
+  expect(await prompt).toBeUndefined();
+  await Promise.all([tool, queued]);
+  expect(await receiptMessages()).toEqual([]);
+  await instance.emit("tool_result", { toolName: "rusty_brain.get", input: {}, isError: false,
+    content: [{type: "text", text: '{"memory":{"id":"foreign"}}'}] });
+  old.push(user("b", "Decision: local"));
+  await instance.emit("tool_result", successfulTool);
+  expect(returnedMessage(await instance.emit("before_agent_start", { prompt: "beta" }))).toBe("Stored β decision 𐐀");
+  await instance.emit("session_shutdown");
+  const envelopes = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(envelopes.every(e => e.expected_namespace === e.cwd)).toBe(true);
+  expect(envelopes.filter(e => e.type === "tool_result").map(e => [e.cwd, e.tool_input])).toEqual([
+    [directory, { path: "old.ts" }], [other, { path: "src/result.ts" }],
+  ]);
+  const folds = envelopes.filter(e => e.transcript_jsonl);
+  expect(folds.map(e => [e.cwd, capturedTranscript(e.transcript_jsonl).messages.map(m => m.id)]))
+    .toEqual([[directory, ["a"]], [other, ["b"]]]);
+});
+
+test("project_admission: a directory change without a lifecycle transition cannot rebind a session", async () => {
+  const instance = host();
+  await instance.emit("session_start");
+  const other = join(directory, "other");
+  await mkdir(other);
+  Object.assign(instance.context, { cwd: other });
+  await instance.emit("tool_result", successfulTool);
+  expect(await instance.emit("before_agent_start", { prompt: "alpha" })).toBeUndefined();
+  await instance.emit("session_shutdown");
+  Object.assign(instance.context, { cwd: directory });
+  await instance.emit("tool_result", successfulTool);
+  const calls = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(calls.map(e => [e.cwd, e.type])).toEqual([[directory, "tool_result"]]);
+});
+
+test("project_admission: same cwd and session A → B → A never import intervening history", async () => {
+  for (const other of ["different", ""]) {
+    const branch: unknown[] = [];
+    const id = other ? "switched" : "unresolved";
+    const instance = host(id, branch);
+    process.env.RUSTY_BRAIN_NAMESPACE = "original";
+    await instance.emit("session_start");
+    branch.push(user("before", "Decision: before"));
+    await instance.emit("session_before_switch");
+    process.env.RUSTY_BRAIN_NAMESPACE = other;
+    await instance.emit("session_switch");
+    branch.push(user("foreign", "Decision: another project"));
+    await instance.emit("session_before_switch");
+    process.env.RUSTY_BRAIN_NAMESPACE = "original";
+    await instance.emit("session_switch");
+    branch.push(user("after", "Decision: after"));
+    await instance.emit("session_shutdown");
+    const folds = (await fixtureRecords()).filter(r => r.envelope?.session_id === id && r.envelope?.transcript_jsonl);
+    expect(folds.map(r => capturedTranscript(r.envelope?.transcript_jsonl).messages.map(m => m.id)))
+      .toEqual([["before"], ["after"]]);
+  }
+});
+
+test("project_admission: failed revalidation quarantines history even without a switch callback", async () => {
+  const branch: unknown[] = [];
+  const instance = host("owned", branch);
+  process.env.RUSTY_BRAIN_NAMESPACE = "original";
+  await instance.emit("session_start");
+  process.env.RUSTY_BRAIN_NAMESPACE = "";
+  await instance.emit("tool_result", successfulTool);
+  branch.push(user("foreign", "Decision: unknown ownership"));
+  process.env.RUSTY_BRAIN_NAMESPACE = "original";
+  await instance.emit("session_shutdown");
+  const records = await fixtureRecords();
   expect(records).toHaveLength(1);
   expect(capturedTranscript(records[0].envelope?.transcript_jsonl).messages).toEqual([]);
+});
+
+test("project_admission: a changed namespace never settles a previous binding or releases late recall", async () => {
+  const instance = host();
+  process.env.RUSTY_BRAIN_NAMESPACE = "original";
+  await instance.emit("session_start");
+  const prompt = instance.emit("before_agent_start", { prompt: "alpha" });
+  process.env.RUSTY_BRAIN_NAMESPACE = "different";
+  expect(await prompt).toBeUndefined();
+  await instance.emit("tool_result", successfulTool);
+  await instance.emit("session_shutdown");
+  expect(await fixtureRecords()).toEqual([]);
+  expect(await receiptMessages()).toEqual([]);
+});
+
+for (const event of ["tool_result", "before_agent_start"]) {
+  test(`project_admission: a late ${event} binding cannot discard another session's queued shutdown`, async () => {
+    // Fake timers can't drive spawned hooks. Poll real file signals; only removing a hold releases a probe.
+    await writeFile(process.env.RB_OMP_HOOKS_BIN!, `#!${process.execPath}
+import { appendFile, writeFile } from "node:fs/promises";
+const envelope = JSON.parse(await Bun.stdin.text());
+const namespace = process.env.RUSTY_BRAIN_NAMESPACE;
+if (envelope.type === "project_binding") {
+  const hold = namespace + ".hold";
+  if (await Bun.file(hold).exists()) {
+    await writeFile(namespace + ".waiting", "");
+    while (await Bun.file(hold).exists()) await Bun.sleep(1);
+  }
+} else {
+  if (envelope.type === "before_agent_start") await writeFile("alpha.hold", "");
+  await appendFile(process.env.RB_OMP_FIXTURE_LOG, JSON.stringify({ phase: "received", envelope }) + "\\n");
+}
+console.log(JSON.stringify({ continue: true, namespace, prepared: true, message: "old recall" }));
+`);
+    process.env.RUSTY_BRAIN_NAMESPACE = "alpha";
+    const instance = host("A");
+    await instance.emit("session_start");
+    if (event === "tool_result") await writeFile(join(directory, "alpha.hold"), "");
+    const stale = instance.emit(event, event === "tool_result" ? successfulTool : { prompt: "alpha" });
+    const waiting = join(directory, "alpha.waiting");
+    const deadline = Date.now() + 2000;
+    while (!await Bun.file(waiting).exists() && Date.now() < deadline) await Bun.sleep(1);
+    expect(await Bun.file(waiting).exists()).toBe(true);
+
+    process.env.RUSTY_BRAIN_NAMESPACE = "beta";
+    const branch: unknown[] = [];
+    instance.switchTo("B", branch);
+    await instance.emit("session_switch");
+    branch.push(user("local", "Decision: beta only"));
+    await writeFile(join(directory, "beta.hold"), "");
+    const shutdown = instance.emit("session_shutdown");
+    await rm(join(directory, "alpha.hold"));
+    expect(await stale).toBeUndefined();
+    await rm(join(directory, "beta.hold"));
+    await shutdown;
+
+    const records = await fixtureRecords();
+    expect(records.filter(r => r.envelope?.type === "tool_result")).toEqual([]);
+    expect(await receiptMessages()).toEqual([]);
+    const folds = records.filter(r => r.envelope?.type === "session_shutdown");
+    expect(folds.map(r => [r.envelope?.session_id, r.envelope?.expected_namespace,
+      capturedTranscript(r.envelope?.transcript_jsonl).messages.map(m => m.id)]))
+      .toEqual([["B", "beta", ["local"]]]);
+  });
+}
+
+test("project_admission: MCP attribution does not follow a namespace switch in the same directory", async () => {
+  const instance = host();
+  process.env.RUSTY_BRAIN_NAMESPACE = "first";
+  await instance.emit("session_start");
+  process.env.RUSTY_BRAIN_NAMESPACE = "second";
+  instance.switchTo("next");
+  await instance.emit("session_switch");
+  await instance.emit("tool_result", { toolName: "mcp__rusty_brain_get", input: {}, isError: false,
+    content: [{ type: "text", text: '{"memory":{"id":"old"}}' }] });
+  await instance.emit("tool_result", successfulTool);
+  const tools = (await fixtureRecords()).filter(r => r.envelope?.type === "tool_result");
+  expect(tools.map(r => r.envelope?.tool_name)).toEqual(["write"]);
+});
+
+test("project_admission: only an accepted transition cancels a pending prompt", async () => {
+  const instance = host();
+  await instance.emit("session_start");
+  const valid = instance.emit("before_agent_start", { prompt: "alpha" });
+  await instance.emit("session_switch", { session_id: "foreign" });
+  expect(returnedMessage(await valid)).toBe("Stored alpha decision");
+
+  const stale = instance.emit("before_agent_start", { prompt: "beta" });
+  await instance.emit("session_tree");
+  expect(await stale).toBeUndefined();
+  expect(await receiptMessages()).toEqual(["Stored alpha decision"]);
+});
+
+test("project_admission: lost ownership during a pending prompt suppresses delivery", async () => {
+  const instance = host();
+  await instance.emit("session_start");
+  const prompt = instance.emit("before_agent_start", { prompt: "alpha" });
+  await Promise.resolve();
+  instance.switchTo("foreign");
+  expect(await prompt).toBeUndefined();
+  expect(await receiptMessages()).toEqual([]);
 });
 
 test("structural_noise: exclude machinery before selecting first goal and preserve adjacent prose", async () => {
@@ -480,6 +735,45 @@ test("lookup: OMP 19.8.14 producer names, structured result and mismatched metad
   const outputs = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!.tool_response as JsonObject);
   expect(outputs.map(o => o.structuredContent)).toEqual([{results: []}, {stable: []}, {memory: null}]);
   expect(outputs.every(o => Array.isArray(o.content) && o.content.length === 2)).toBe(true);
+});
+
+test("lookup: decision_get preserves both JSON views without forwarding arguments or conflicts", async () => {
+  const current = await Bun.file(new URL("../../crates/rb-hooks/tests/fixtures/decision-get-v1.json", import.meta.url)).json();
+  const instance = host();
+  const rawContent = [{ type: "text", text: JSON.stringify(current) }];
+  const content = [...rawContent, { type: "text", text: "```json\n" + JSON.stringify(current, null, 2) + "\n```" }];
+  const details = { serverName: "rusty_brain", mcpToolName: "decision_get", rawContent, structuredContent: current };
+  const event = { toolName: "mcp__rusty_brain_decision_get", input: { choice_key: "Database/Production" }, content, details, isError: false };
+  await instance.emit("tool_result", event);
+  await instance.emit("tool_result", { ...event, details: undefined, content: rawContent });
+  for (const extra of [
+    { isError: true }, { partial: true }, { details: { ...details, mcpToolName: "get" } },
+    { details: false }, { meta: "invalid" }, { serverName: "other" }, { mcpToolName: "history" },
+    { details: { ...details, sessionId: "foreign" } }, { details: { ...details, cwd: "/foreign" } },
+    { details: { ...details, meta: { partial: true } } }, { metadata: { isError: true } },
+    { content: [{ ...rawContent[0], serverName: "other" }] },
+    { content: [{ ...rawContent[0], details: { sessionID: "other" } }] },
+    { details: { ...details, details: { metadata: { mcpToolName: "history" } } } },
+    { input: { choice_key: "other" } }, { input: { choice_key: false } },
+    { details: { ...details, meta: { truncation: false } } },
+    { content: [{ ...rawContent[0], structuredContent: { status: "restricted" } }] },
+    { details: { ...details, serverName: "other" } }, { details: { ...details, truncated: true } },
+    { details: { ...details, rawContent: [{ type: "text", text: "{}" }] } },
+    { status: "restricted" }, { details: { ...details, holder: null } },
+    { content: [{ ...rawContent[0], status: "absent" }] },
+    { content: [{ ...rawContent[0], isError: true }] },
+    { details: { ...details, structuredContent: { ...current, extra: "x".repeat(262144) } } },
+    ...["decision_write", "decision_impact", "history"].map(operation => ({
+      toolName: "mcp__rusty_brain_" + operation, isError: true, details: undefined,
+      content: [{ type: "text", text: "private refusal" }],
+    })),
+  ]) await instance.emit("tool_result", { ...event, ...extra });
+  const calls = (await fixtureRecords()).filter(r => r.envelope).map(r => r.envelope!);
+  expect(calls.map(call => call.tool_input)).toEqual([{}, {}]);
+  expect(calls.map(call => call.tool_response)).toEqual([
+    { content, structuredContent: current, is_error: false },
+    { content: rawContent, is_error: false },
+  ]);
 });
 
 test("lookup: share the exact Rust namespace and operation matrix", async () => {

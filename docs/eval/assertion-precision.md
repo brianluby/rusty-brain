@@ -195,6 +195,193 @@ and list receipts, not the prompt. This checks the returned context, not host
 consumption or an agent's answer or patch. The second command checks sanitized
 replay data, not real host behavior.
 
+## Milestone 2 closeout
+
+The [trace contract](../../openspec/specs/retrieval-evidence-tracing/spec.md)
+explains what was measured. The [qualification](../../openspec/specs/query-evidence-qualification/spec.md)
+and [graph](../../openspec/specs/bounded-graph-evidence/spec.md) criteria describe
+what a candidate must demonstrate, not what the shipped engine guarantees.
+
+**Keep one-hop Linear.** No experimental strategy met all promotion gates.
+The required regressions passed on stock Linear (4/4 recorded, 3/3 deterministic),
+but all five diagnostic cases still failed across six ranked questions.
+
+- [M2.1 — Trace parity](#milestone-21-paired-development-evidence). Ordinary and
+  traced Linear agreed on all 14 phases. All 29 served IDs reached fresh frames,
+  but previews cut two labeled phrases short. Preparation does not establish
+  host consumption or answer quality.
+- [M2.2 — Reject query qualification](#milestone-22-query-evidence-qualification).
+  Joint corrected all five targeted questions, not the two-hop miss. It retained
+  every contrast positive but returned extra IDs: only 38/46 development and
+  25/34 confirmation turns were exact. Three development turns added backend
+  calls where none were allowed. Only 3/4 intended confirmation controls were
+  vector-only; a revised rule needs fresh independent confirmation.
+- [M2.3 — Reject two-hop admission](#milestone-23-bounded-graph-evidence).
+  Unlike stock Linear, the trials discovered ID 8, but none established enough
+  support to serve or credit it. Graph admission preserved semantic scores,
+  but those splits do not test reachability. Even within the one-extra-request allowance,
+  excluded links increased SQLite work and controlled fanout exceeded latency limits.
+
+Joint and the combined strategy each lost more than 0.01 on every semantic
+metric on both splits, fell below 0.80 holdout recall@5 and exceeded the 10%
+paired latency allowance. The quality losses alone rule both out. Holdout
+results are aggregate only; local timings are not service guarantees.
+
+## Milestone 2.1: paired development evidence
+
+```sh
+cargo run --offline --locked -q -p rb-eval --bin retrieval-evidence
+cargo test --offline --locked -p rb-eval --test retrieval_evidence
+cargo test --offline --locked -p rb-hooks --bin rusty-brain-hooks -- fresh_replay delivered_hit
+```
+
+The first command writes a versioned JSON side report to stdout. It takes **no arguments**. Only the three reviewed development hashes above are accepted; no database, alternate recording, input text or holdout selector. The `run` timestamp identifies the invocation, not the fixed fixture clock. Join by suite, case, zero-based ordinal and fixture ID. This is not a production tracing interface. Errors exit 2 without a partial report. A completed comparison exits 0 even when capability diagnostics miss. Use the existing required gates as well.
+
+Each arm starts from fresh SQLite stores; questions in one case share a store. The requested strategy is checked against the rank dispatch and observer receipt. The stock semantic gate accepts ordinary Linear, not detailed observation. `retrieval-evidence` compares only ordinary and instrumented Linear. Use `query-qualification` for qualification trials and `bounded-graph` for graph and combined trials. Traces contain channel positions (zero-based), actual weighted terms, source factors, order, effective thresholds where evaluated, disposition and accepted credit. `null` means unobserved, not zero. `not_retrieved` is separate from a floor rejection. Independent recorded-suite probes cost six embedding calls and 16 backend operations **per arm**, outside the ranked calls; they never count as traversal. Backend counts are bridge operations, not SQL statement counts.
+
+### Development observations
+
+Against the unchanged Milestone 1 inputs, all 14 phases agreed between ordinary and instrumented Linear, including history state, ordered hits, scores, channel signals, warnings, snapshot availability, refusals, calls, credits and preparation. All 13 ranked snapshots were available. No execution failures, duplicates, substitutions, degraded queries, contested-label discrepancies or additional embeddings. The five diagnostic misses are unchanged.
+
+| Suite | Required / diagnostic passed | Missing / extra / forbidden IDs | Missed refusals | Ranked calls / backend operations / credits | Prepared IDs / visible fact labels |
+|---|---|---|---:|---|---|
+| Recorded MiniLM | 4 of 4 / 0 of 2 | 1 / 1 / 1 | 1 | 6 / 60 / 10 | 10 / 8 |
+| Deterministic | 3 of 3 / 0 of 3 | 0 / 9 / 0 | 1 | 7 / 68 / 19 | 19 / 19 |
+
+Forbidden is a subset of extra. One recorded phase is explicit history (one backend operation, no scoring, embedding, preparation or credit). Across the two suites, 37 candidate observations ended in 29 served, two below-floor and six scored but not tested against the floor after slots filled. For the six diagnostic questions all 17 observed rows agreed with the discovery reconstruction within 0.000001 for each applicable distance, weighted channel term, raw and adjusted score and floor. All six top bars were 0.176. The recorded resolution ending in 8 was absent at discovery: requested depth one, separate probe depth two. Its 0.136 score versus a 0.144 floor was a prediction in M2.1, not a rejection by stock Linear. [M2.3 measured both](#what-the-path-established) in a separate trial.
+
+`renderer` is direct admission; `hook` is fresh-turn preparation with no prior ledger or working directory. Both use the shared 600-token frame. No whole row was dropped here, but the 80-character preview cut off the complete `unbounded queue` phrase (recorded 3) and the end of `do not enable automatic retries for payment writes` (recorded 12). Both disputed IDs retained their warning. `visible_facts` is a conservative check for the complete labeled phrase on that ID's own line, **not** a relevance verdict or proof a host read it. Separate offline hook tests compare actual final frames, including refusal notices and a previously covered result suppressed until a changed anchor restores it first with a stale warning.
+
+Disabled-path timing: ten alternating pairs after one warm-up pair, same local debug profile, pre-change `71daaf2` versus M2.1, whole process including startup, SQLite setup and JSON. Median recorded replay 48.75 → 49.16 ms; deterministic 46.46 → 46.09 ms. These small samples describe overhead, not a production performance guarantee. The frozen gate retained golden recall@5/MRR/nDCG 0.962963/0.983796/0.953734 and aggregate-only holdout 0.975000/0.950000/0.949753, with no degradation or query substitution.
+
+## Milestone 2.2: query evidence qualification
+
+**Decision: reject the candidate; keep stock Linear.** The trial corrected the five motivating questions but failed independent precision, cost and semantic retention. No ranking switch, second model, wire change or persistent migration. These measurements are about evidence selection, not answer accuracy.
+
+```sh
+cargo run --offline --locked -q -p rb-eval --bin query-qualification > qualification.json
+```
+
+Exit 0 means the offline gates passed, not authorization to deploy. Exit 1 emits a complete negative result (the expected decision for this rule). Exit 2 means invalid arguments or incomplete execution, with no partial evidence. No user data or recording overrides. Compare `baseline` and `trials` by case/ordinal, and the two contrast partitions by subject, facet, order and swapped provenance. Each question reports the actual IDs in order, exact label errors, refusal, channel and credit evidence. The semantic section contains aggregates only.
+
+### Frozen experiment
+
+From `30d7868`, M2.1 inputs and thresholds unchanged. New labeled inputs in `crates/rb-eval/fixtures/qualification/`, SHA-256 before trials: development `00632ede4b6052fc16e16ec92d8fb006d4eab5a91caebe9869948303a275969a`, confirmation `f03a3c594325d367e9ed16d2070eb9aa7f055f56a101df85475117a987653044`. Their subjects, texts, queries and IDs are disjoint. Repeats of the original topic pair are a separate development diagnostic included in development totals. Reused golden vectors are **not** independent of the golden suite. No holdout rows were used to design policy.
+
+Selected **Joint, retain uncertainty** before confirmation, not the best arm in hindsight. In the `eval-trace` build only, test eligible Linear candidates before slots. Compare numeric values and modifiers witnessed next to a common term, check interrogative focus and coverage relative to the strongest compatible row, and avoid exclusive matching on compounds/comparisons. Query and content scans stop at 512/2048 bytes and 32/128 terms. Graph-only hits inherit the eligible seed's support and require its floor. A denied candidate receives neither a slot nor credit. If all eligible evidence is denied, `below_threshold` takes precedence over incidental filter drops, but not `degraded_backend`. The existing best-survivor bar still applies; zero disables only that bar.
+
+Vector-only cosine before priors: below 0.24 unsupported, 0.24 to below 0.38 uncertain, otherwise supported. The recorded development paraphrase (grade 3) and decoy measured 0.246313 and 0.202191; unrelated deterministic neighbors reached 0.379111. This overlap makes the brackets experimental, not calibrated. Exact query and composed document keys, strict input kinds and actual channels matter: the no-overlap development positive was vector-only; the weaker grade-1 confirmation positive also hit FTS despite no shared literal token. Only 3/4 intended vector-only controls in confirmation qualified. Do not count that positive as independent vector-only proof.
+
+### Measured outcomes
+
+On the original suites, isolate qualifier/property/vector and then combine. Counts below cover ranked questions; explicit history stayed identical. The unobserved two-hop ID is one additional missing ID in every arm, not an M2.2 success.
+
+| Arm | Exact targets / 5 | Healthy refusals / 2 | Retained baseline positives / 19 | Extra IDs | Recorded required / 4 | Synthetic required / 3 |
+|---|---:|---:|---:|---:|---:|---:|
+| Linear | 0 | 0 | 19 | 10 | 4 | 3 |
+| Qualifier | 1 | 0 | 19 | 7 | 4 | 3 |
+| Property | 3 | 1 | 19 | 2 | 4 | 3 |
+| Vector | 1 | 1 | 19 | 8 | 4 | 3 |
+| Joint | 5 | 2 | 19 | 0 | 4 | 3 |
+| Reject uncertain | 5 | 2 | 16 | 0 | 2 | 3 |
+
+Joint refused region and payroll without credit; the remaining targets returned only deterministic IDs 1, 23 and 24 respectively (suffix convention in the baseline). Both contested warnings and the five deployment requirements reached fresh frames; the two M2.1 preview limitations remain. Ranked provider calls stayed at 13, backend calls fell from 128 to 122 and credits from 29 to 19. No unexpected degradation, substitutions, duplicate IDs or lost ranked snapshots.
+
+| Partition / arm | Exact turns | Positive IDs retained | Extra IDs | Healthy refusals | Turns over backend budget |
+|---|---:|---:|---:|---:|---:|
+| Development / Linear | 4/46 | 35/38 | 99 | 0/10 | 0 |
+| Development / Joint | 38/46 | 38/38 | 11 | 4/10 | 3 |
+| Development / reject uncertain | 40/46 | 30/38 | 0 | 10/10 | 3 |
+| Confirmation / Linear | 8/34 | 26/26 | 62 | 3/10 | 0 |
+| Confirmation / Joint | 25/34 | 26/26 | 15 | 4/10 | 0 |
+| Confirmation / reject uncertain | 26/34 | 16/26 | 0 | 10/10 | 0 |
+
+Counts include repeated turns, not independent samples. Joint's development extras were on Lark conflict, Fir explanation, Moss unrelated (both provenances), Pipit missing and all three Orchard contrasts. Confirmation extras occurred on Tundra missing/unrelated, Harbor east/reversed/conflict, Dune explanation, Otter unrelated (both provenances) and Birch missing. Rejecting uncertainty lost seven property positives and the recorded paraphrase in development, then ten property positives in confirmation. No loss under Joint. No threshold selection from these results.
+
+For each of isolated, forward and reverse turns, stock authentication/storage returned `[23,24,25,26,27]` / `[24,23,27,26]`; swapping provenance gave `[25,26,23,24,27]` / `[]` (`below_threshold`). Joint returned `[23]` / `[24]` for every order and both provenances. The three swapped storage turns went from refusal to one served answer; annotation and credit raised backend operations from 8 to 10. That still breaches the zero-added-call rule.
+
+### Transport scope
+
+`recall_delivery_` tests use **stock** Linear on a shared offline dispute through UDS, HTTP `/recall` and `/ops`, CLI, stdio MCP and prompt hooks. They check refusal, empty outage, useful lexical fallback, contested and dependency warnings, withheld evidence and persisted access counts after shutdown. A hook displays the fallback evidence, not a degradation bit. The opt-in policy runs inside the evaluation engine, **not** inside those daemons; shared preparation checks the candidate's fresh frames separately. This is a compatibility check, not a production rollout.
+
+### Matched semantic gate
+
+One local debug run, same pinned clock, strict all-MiniLM-L6-v2 replay and `semantic_gate.json` locks, fresh 205-memory stores. No per-row holdout diagnostics. Latencies are recall microseconds; small samples, not service percentiles. No embedding errors, substitutions or degraded queries; equal total embedding/backend calls including ingest per pair (277/1557 and 225/1037).
+
+| Split / arm | Recall@5 | MRR | nDCG@5 | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|---:|---:|
+| Golden 72 / Linear | 0.962963 | 0.983796 | 0.953734 | 1959 | 2066 | 2116 |
+| Golden 72 / Joint | 0.821759 | 0.972222 | 0.887413 | 2358 | 2595 | 2699 |
+| Holdout 20 / Linear | 0.975000 | 0.950000 | 0.949753 | 2014 | 2236 | 2297 |
+| Holdout 20 / Joint | 0.750000 | 0.825000 | 0.792905 | 2398 | 2652 | 2684 |
+
+All six quality losses exceeded 0.01. Holdout recall also fell below 0.80. Each measured percentile exceeded its paired 10% allowance. Reject the policy even without the latency evidence. A revised rule requires fresh independent confirmation, **not** tuning against these exposed controls.
+
+## Milestone 2.3: bounded graph evidence
+
+**Decision: reject promotion.** The extension found the missing incident but did not establish independent support for serving it. Excluded links also increased storage work. Keep one-hop production Linear, the original `coding-memory` verdict and the separate graph browser unchanged.
+
+```sh
+cargo run --offline --locked -q -p rb-eval --bin bounded-graph > graph.json
+cargo test --offline --locked -p rb-store --lib provenance_fanout_measures_one_hop_and_added_work_separately -- --nocapture
+cargo test --offline --locked -p rb-eval --test semantic_gate graph_gate_diagnostic -- --ignored --exact --nocapture
+```
+
+The first command takes no arguments. Exit 1 with a complete report means rejection, 2 means invalid inputs, incomplete comparison or output error. Exit 0 would mean the gates passed, not authorization to deploy. Inputs are the hash-locked M2.1 replays, frozen M2.2 contrasts and aggregate-only semantic splits. `baseline` is traced Linear checked against ordinary Linear. `graph: discover` only observes, `graph: admit` tests independent support, and `combined` applies the same rule after M2.2 Joint. First-pass candidates and `trace.expansion` are separate. No selection from holdout results.
+
+### What the path established
+
+Both directed references must be present at the opening generation in one SQLite read, with a matching latest link event. Generated hints, ambiguous similarity or unknown reasons and provenance links cannot establish a path. All three nodes must pass the active, scoped request including contest selection. The trial removes raw outgoing links from its result notes; it does not change production payloads. A changed generation prevents certification and discards the pending addition before access credit. The daemon tests use its actual read pool and buffered writer, not a new public switch.
+
+After ordinary admission, at most four served bridges contribute eight ordered references each. Excluded nodes consume their position, not a replacement. The frozen lexical experiment requires at least two distinct meaningful terms on the seed, the last requested term on the target and a separate topic shared by bridge and target. When paths converge, any eligible bridge can supply that topic; the endpoint is hydrated, ranked and credited at most once. Competing supported endpoints or a potentially incomplete window prevent admission. Discovery and truncated windows do not assess support. This is a narrow hypothesis for noun phrases, not general entailment.
+
+The recorded `Admissionlock` query supplies only a subject. All trials actually discovered 8 at distance two without FTS or vector attribution. Its measured score was **0.136**, ordinary floor **0.144**. None served or credited 8; `{6,7}` still fails `{6,7,8}`. All preserved `{4,5}` (5 graph-only at one hop) and `{2,3}` (both direct), 4/4 recorded and 3/3 deterministic required cases. No new diagnostic failures, duplicate IDs or lost dispute markers. One explicit history phase stayed unchanged.
+
+| 13 ranked questions | Exact | Missing / extra IDs | Backend calls | Embeddings | Credits |
+|---|---:|---:|---:|---:|---:|
+| Linear | 7 | 1 / 10 | 128 | 13 | 29 |
+| Discovery | 7 | 1 / 10 | 131 | 13 | 29 |
+| Admission | 7 | 1 / 10 | 131 | 13 | 29 |
+| Combined | 12 | 1 / 0 | 125 | 13 | 19 |
+
+Each trial made three path requests, examining one qualifying reference in total. Combined kept Joint's two healthy refusals but repeated its contrast failures: 38/46 exact development, 25/34 confirmation, 11/15 extra IDs respectively. No paths exist in these contrasts. All three swapped storage turns still exceeded the call budget.
+
+### Controlled fanout and work
+
+Local debug run, four warm-ups and 100 timed recalls per arm, rotating start order, fresh in-memory stores per arm. Deterministic vector only on the seed; weak eligible keyword matches fill the 16-candidate window without filling the four output slots. These are capacity controls, not natural semantic hits. The positive used a requested rollback and a shared canary topic. The additional hit was credited only on admission. All 11 scenarios passed their behavioral controls, with zero false additions, missing dependency warnings or durable credit mismatches. A 64-reference bridge charged eight, reported truncation and added nothing. Each measured path cost one extra backend operation (10 → 11), no extra embedding. The 10% latency ceiling applies separately to p50, p95 and p99.
+
+| Traced recall, µs (p50 / p95 / p99) | Sparse | Same graph + 128 provenance links | 64 references |
+|---|---|---|---|
+| Linear | 598 / 633 / 776 | 831 / 883 / 918 | 676 / 750 / 793 |
+| Discovery | 733 / 786 / 874 | 966 / 1090 / 1179 | 972 / 1028 / 1140 |
+| Admission | 743 / 821 / 948 | 970 / 1050 / 1123 | 975 / 1021 / 1141 |
+| Combined | 772 / 828 / 933 | 1005 / 1064 / 1257 | 1009 / 1053 / 1084 |
+
+The sparse and provenance-heavy windows returned the same one ranking edge but consumed 104 and 744 SQLite VM steps. The separate store probe inserts provenance **after** the reference on both sources, exercising the history lookup too. `EXPLAIN QUERY PLAN` shows a keyed first edge, a source-only primary-key range for the window and `idx_oplog_memory_seq` for link history. Neither source scan hits its limit. Key counts below are counted full ranges, not VM steps or a hardware row counter. The one-hop column measures only the existing walk, not all baseline hydration.
+
+| Excluded links per source | Link keys per source | One-hop VM steps (1 statement) | Added read VM steps (12 statements) | Window VM steps within added read |
+|---:|---:|---:|---:|---:|
+| 0 | 1 | 98 | 501 | 103 |
+| 32 | 33 | 226 | 2037 | 935 |
+| 512 | 513 | 2146 | 25077 | 13415 |
+
+The cap bounds candidates, **not indexed work**. A future storage change would need a separate review covering both directed-edge filtering and origin lookup. No migration here.
+
+### Matched semantic replay
+
+Same locked 205-memory replay, fresh stores per pair, no per-query holdout output, substitutions, embedding errors, unverified queries or degradation. Equal embeddings (277 golden, 225 holdout including ingest). No graph-only increase in aggregate backend calls; combined added one on golden. These splits do not establish graph reachability. Combined failed the 0.01 maximum quality-loss bound on all three metrics in both splits and the 0.80 holdout recall floor. Timings are descriptive, not service percentiles.
+
+| Split / arm | Recall@5 | MRR | nDCG@5 | p50 / p95 / p99 µs |
+|---|---:|---:|---:|---|
+| Golden 72 / Linear | 0.962963 | 0.983796 | 0.953734 | 1867 / 1980 / 2355 |
+| Golden / Admission | 0.962963 | 0.983796 | 0.953734 | 1833 / 1958 / 2235 |
+| Holdout 20 / Linear | 0.975000 | 0.950000 | 0.949753 | 1906 / 2109 / 2218 |
+| Holdout / Admission | 0.975000 | 0.950000 | 0.949753 | 1915 / 2118 / 2165 |
+| Golden 72 / Linear | 0.962963 | 0.983796 | 0.953734 | 1867 / 2107 / 2226 |
+| Golden / Combined | 0.821759 | 0.972222 | 0.887413 | 2220 / 2344 / 2423 |
+| Holdout 20 / Linear | 0.975000 | 0.950000 | 0.949753 | 1867 / 2105 / 2128 |
+| Holdout / Combined | 0.750000 | 0.825000 | 0.792905 | 2263 / 2555 / 2576 |
+
 ## Run offline
 
 From the repository root (with the locked Rust dependencies already cached):
@@ -291,7 +478,7 @@ semantic model. Ingestion deliberately uses compose + store rather than remember
 implicit similarity-link generation so graph topology is explicitly authored.
 This does not test auto-linking, daemon writer concurrency, transport, capture,
 consolidation, authorization, or agent response quality. Five returned slots are
-exercised; the hooks' 200-character rendering projection is not.
+exercised; the 80-character hook projection is measured separately by `retrieval-evidence`.
 
 ## Observed baseline, not requested failures invented after the fact
 

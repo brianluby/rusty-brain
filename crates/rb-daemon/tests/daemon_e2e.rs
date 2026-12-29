@@ -35,7 +35,14 @@ impl RunningDaemon {
     }
 
     async fn start_with_embedder(pool_size: usize, embedder: SharedEmbedder) -> RunningDaemon {
-        let dir = tempdir();
+        Self::start_in(tempdir(), pool_size, embedder).await
+    }
+
+    async fn start_in(
+        dir: tempfile::TempDir,
+        pool_size: usize,
+        embedder: SharedEmbedder,
+    ) -> RunningDaemon {
         let socket = dir.path().join("runtime").join("sock");
         let db = dir.path().join("memory.db");
         let cfg = DaemonConfig {
@@ -89,7 +96,11 @@ impl RunningDaemon {
         }
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
+        self.stop_into_dir().await;
+    }
+
+    async fn stop_into_dir(mut self) -> tempfile::TempDir {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -99,6 +110,7 @@ impl RunningDaemon {
                 .expect("daemon task did not shut down within 5s")
                 .expect("daemon task failed during shutdown");
         }
+        self._dir
     }
 }
 
@@ -4620,6 +4632,470 @@ async fn remember_keyed(
         )
         .await?;
     Ok((id, client.last_remember_replayed()))
+}
+
+fn decision_write(
+    request_id: &str,
+    content: &str,
+    supersedes: Option<rb_types::MemoryId>,
+) -> rb_types::DecisionWrite {
+    rb_types::DecisionWrite {
+        choice_key: "Database/Production".into(),
+        content: content.into(),
+        rationale: "Requires durable transactions".into(),
+        file: ranged_anchors(1).pop().unwrap(),
+        request_id: request_id.into(),
+        supersedes,
+    }
+}
+
+async fn send_decision(client: &mut Client, write: &rb_types::DecisionWrite) -> rb_proto::Response {
+    client
+        .request(rb_proto::Request::Decision(rb_types::Decision::Write(
+            write.clone(),
+        )))
+        .await
+        .unwrap()
+}
+
+async fn mcp_writer(daemon: &RunningDaemon, ns: &Namespace) -> Client {
+    Client::connect_with_identity(
+        &daemon.socket,
+        ns.clone(),
+        Some(ClientIdentity {
+            source: Some("mcp".into()),
+            agent: Some("writer".into()),
+            session_id: Some("session".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_recovery_never_adopts_a_decision_or_retires_a_newly_keyed_summary() {
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("fold-identity".into());
+    let mut cli = cli_client(&daemon.socket, &ns).await.unwrap();
+    let connect = |session: &str| {
+        Client::connect_with_identity(
+            &daemon.socket,
+            ns.clone(),
+            Some(ClientIdentity {
+                source: Some("hook".into()),
+                session_id: Some(session.into()),
+                agent: Some("omp".into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut hook = connect("my-session").await.unwrap();
+    let tags = ["hook", "session-summary"];
+    let receipt = |key: &str| rb_proto::Request::FoldReceipt {
+        request_id: key.into(),
+    };
+    assert!(matches!(
+        hook.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    assert!(
+        matches!(cli.request(receipt("fold-1")).await.unwrap(), rb_proto::Response::Error {kind,..} if kind == "permission_denied")
+    );
+    let fold = rb_types::derived_request_id(&["my-session", "session_end", "0"]);
+    let rb_proto::Response::Remembered { id: decision, .. } =
+        send_decision(&mut cli, &decision_write(&fold, "Use SQLite", None)).await
+    else {
+        unreachable!()
+    };
+    assert!(matches!(
+        remember_keyed(&mut hook, &fold, "changed", &tags, 5).await,
+        Err(Error::RequestIdReused {
+            memory_id: None,
+            ..
+        })
+    ));
+    let (id, _) = remember_keyed(&mut hook, "fold-1", "one", &tags, 5)
+        .await
+        .unwrap();
+    assert!(
+        matches!(hook.request(receipt("fold-1")).await.unwrap(), rb_proto::Response::FoldReceipt {id:Some(found)} if found==id)
+    );
+    assert!(matches!(
+        hook.request(receipt(&fold)).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    assert!(
+        matches!(remember_keyed(&mut hook,"fold-1","two",&tags,5).await,
+        Err(Error::RequestIdReused {memory_id:Some(prior),..}) if prior==id)
+    );
+    for (project, agent) in [
+        (ns.clone(), "codex"),
+        (Namespace::Project("other".into()), "omp"),
+    ] {
+        let mut foreign = Client::connect_with_identity(
+            &daemon.socket,
+            project,
+            Some(ClientIdentity {
+                source: Some("hook".into()),
+                session_id: Some("my-session".into()),
+                agent: Some(agent.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            foreign.request(receipt("fold-1")).await.unwrap(),
+            rb_proto::Response::FoldReceipt { id: None }
+        ));
+    }
+    let mut other = connect("other-session").await.unwrap();
+    assert!(matches!(
+        other.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    assert!(matches!(
+        remember_keyed(&mut other, "fold-1", "two", &tags, 5).await,
+        Err(Error::RequestIdReused {
+            memory_id: None,
+            ..
+        })
+    ));
+    cli.update(
+        id.clone(),
+        MemoryUpdates {
+            choice_key: Some(Some("runtime".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        hook.request(receipt("fold-1")).await.unwrap(),
+        rb_proto::Response::FoldReceipt { id: None }
+    ));
+    for holder in [id, decision] {
+        assert!(matches!(
+            hook.remember_superseding(
+                "new summary".into(),
+                None,
+                MemoryType::Insight,
+                5,
+                vec![],
+                vec!["session-summary".into()],
+                vec![],
+                None,
+                holder.clone()
+            )
+            .await,
+            Err(Error::StalePlan(_))
+        ));
+        assert!(matches!(
+            hook.delete(holder.clone()).await,
+            Err(Error::StalePlan(_))
+        ));
+        let live = cli.get(holder).await.unwrap().unwrap();
+        assert!(
+            live.archived_at.is_none() && live.superseded_by.is_none() && live.choice_key.is_some()
+        );
+    }
+    assert_eq!(cli.list(None, 10).await.unwrap().len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_clients_race_one_receipt_and_one_successor_over_uds() {
+    use rb_proto::Response;
+    use rb_types::ChangeKind;
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("decision-race".into());
+    let mut cli = cli_client(&daemon.socket, &ns).await.unwrap();
+    let mut mcp = mcp_writer(&daemon, &ns).await;
+    let mut sub = Client::connect(&daemon.socket, ns.clone()).await.unwrap();
+    sub.subscribe().await.unwrap();
+    let create = decision_write("a", "Use SQLite", None);
+    let (one, two) = tokio::join!(
+        send_decision(&mut cli, &create),
+        send_decision(&mut mcp, &create)
+    );
+    let (
+        Response::Remembered {
+            id: a,
+            replay: left,
+        },
+        Response::Remembered {
+            id: other,
+            replay: right,
+        },
+    ) = (one, two)
+    else {
+        panic!("identical requests must both succeed")
+    };
+    assert_eq!(a, other);
+    assert_ne!(left, right);
+    let created = next_change(&mut sub).await;
+    assert_eq!((&created.id, created.kind), (&a, ChangeKind::Created));
+
+    let first = decision_write("b", "Use Postgres", Some(a.clone()));
+    let second = decision_write("c", "Use MySQL", Some(a.clone()));
+    let results = tokio::join!(
+        send_decision(&mut cli, &first),
+        send_decision(&mut mcp, &second)
+    );
+    let (b, winner, loser) = match results {
+        (Response::Remembered { id, replay: false }, Response::Error { kind, .. })
+            if kind == "stale_plan" =>
+        {
+            (id, &first, &second)
+        }
+        (Response::Error { kind, .. }, Response::Remembered { id, replay: false })
+            if kind == "stale_plan" =>
+        {
+            (id, &second, &first)
+        }
+        other => panic!("expected one replacement and one stale refusal: {other:?}"),
+    };
+    assert!(
+        matches!(send_decision(&mut cli, winner).await, Response::Remembered { id, replay: true } if id == b)
+    );
+    let live = cli.list(None, 10).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, b);
+    assert_eq!(live[0].choice_key.as_deref(), Some("database/production"));
+    assert_eq!(live[0].content, winner.content);
+    assert_eq!(
+        cli.get(a.clone()).await.unwrap().unwrap().superseded_by,
+        Some(b.clone())
+    );
+    let db = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    let counts: (i64, i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM memories), (SELECT count(*) FROM memory_vectors),
+                (SELECT count(*) FROM memory_anchors), (SELECT count(*) FROM remember_requests)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 1, 2, 2));
+    for (expected, kind, op) in [
+        (&b, ChangeKind::Created, "insert"),
+        (&a, ChangeKind::Archived, "supersede"),
+    ] {
+        let event = next_change(&mut sub).await;
+        assert_eq!((&event.id, event.kind), (expected, kind));
+        let row: (String, String) = db
+            .query_row(
+                "SELECT memory_id, op FROM memory_oplog WHERE seq=?1",
+                [event.seq.unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (expected.to_string(), op.into()));
+    }
+    // Retrying the loser against the actual tip both proves its ID is free and
+    // fences the stream: no notification from a refusal or replay can precede it.
+    let corrected = rb_types::DecisionWrite {
+        supersedes: Some(b),
+        ..loser.clone()
+    };
+    let Response::Remembered { id, replay: false } = send_decision(&mut mcp, &corrected).await
+    else {
+        panic!("refusal consumed a request ID")
+    };
+    assert_eq!(next_change(&mut sub).await.id, id);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_receipts_outlive_restart_retirement_and_purge_without_composition() {
+    use rb_proto::Response;
+    use std::sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    };
+    let daemon = RunningDaemon::start(2).await;
+    let ns = Namespace::Project("decision-restart".into());
+    let mut mcp = mcp_writer(&daemon, &ns).await;
+    let mut create = decision_write("a", "Use SQLite", None);
+    let Response::Remembered {
+        id: a,
+        replay: false,
+    } = send_decision(&mut mcp, &create).await
+    else {
+        panic!("create failed")
+    };
+    let change = decision_write("b", "Use Postgres", Some(a.clone()));
+    let Response::Remembered {
+        id: b,
+        replay: false,
+    } = send_decision(&mut mcp, &change).await
+    else {
+        panic!("replacement failed")
+    };
+    let latest = decision_write("c", "Use MySQL", Some(b.clone()));
+    let Response::Remembered {
+        id: c,
+        replay: false,
+    } = send_decision(&mut mcp, &latest).await
+    else {
+        panic!("second replacement failed")
+    };
+    let original = mcp.get(b.clone()).await.unwrap().unwrap();
+    assert_eq!(original.origin_channel, Some(rb_types::WriteChannel::Mcp));
+    assert_eq!(original.origin_source.as_deref(), Some("mcp"));
+    assert_eq!(original.origin_agent.as_deref(), Some("writer"));
+    assert_eq!(original.session_id.as_deref(), Some("session"));
+    assert_eq!(original.trust_class, rb_types::TrustClass::AgentAttested);
+    assert!(!original.human_curated);
+    remember_keyed(&mut mcp, "ordinary", "plain", &[], 5)
+        .await
+        .unwrap();
+    drop(mcp);
+    let dir = daemon.stop_into_dir().await;
+    let budget = Arc::new(AtomicI64::new(0));
+    let daemon = RunningDaemon::start_in(
+        dir,
+        2,
+        SharedEmbedder::new(ArmableFailingProvider {
+            inner: DeterministicProvider::new(DIM),
+            budget: Arc::clone(&budget),
+        }),
+    )
+    .await;
+    let mut cli = cli_client(&daemon.socket, &ns).await.unwrap();
+    create.choice_key = "database/production".into();
+    let replay = async |client: &mut Client| {
+        for (write, expected) in [(&create, &a), (&change, &b), (&latest, &c)] {
+            assert!(
+                matches!(send_decision(client, write).await, Response::Remembered {id, replay: true} if &id == expected)
+            );
+        }
+    };
+    replay(&mut cli).await;
+    let changes: &[fn(&mut rb_types::DecisionWrite)] = &[
+        |w| w.request_id = "ordinary".into(),
+        |w| w.file.file_hash = Some("f".repeat(64)),
+        |w| w.file.range_hash = Some("e".repeat(64)),
+        |w| w.file.end_line = Some(4),
+        |w| w.file.value = "src/other.rs".into(),
+        |w| w.rationale.push('!'),
+        |w| w.supersedes = None,
+    ];
+    for alter in changes {
+        let mut conflict = change.clone();
+        alter(&mut conflict);
+        assert!(
+            matches!(send_decision(&mut cli, &conflict).await, Response::Error {kind, ..} if kind == "request_id_reused")
+        );
+    }
+    assert!(matches!(
+        remember_keyed(&mut cli, "a", "Use SQLite", &[], 5).await,
+        Err(Error::RequestIdReused { .. })
+    ));
+    let reread = cli.get(b.clone()).await.unwrap().unwrap();
+    assert_eq!(reread.origin_channel, original.origin_channel);
+    assert_eq!(reread.origin_agent, original.origin_agent);
+    assert_eq!(reread.session_id, original.session_id);
+    let db = rusqlite::Connection::open(daemon._dir.path().join("memory.db")).unwrap();
+    db.execute("UPDATE memories SET created_at=1,importance=2,base_importance=2 WHERE memory_id IN (?1,?2)", [a.to_string(), b.to_string()]).unwrap();
+    let outcome = cli
+        .forget_execute(
+            rb_types::RetentionPolicy {
+                enabled: true,
+                max_age_days: Some(30),
+                ..Default::default()
+            },
+            rb_types::ForgetMode::Hard,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.purged, 2);
+    replay(&mut cli).await;
+    assert_eq!(
+        budget.load(Ordering::SeqCst),
+        0,
+        "known receipts must bypass embedding"
+    );
+    assert!(
+        cli.get(a.clone()).await.unwrap().is_none() && cli.get(b.clone()).await.unwrap().is_none()
+    );
+    let current = cli.get(c.clone()).await.unwrap().unwrap();
+    assert!(current.archived_at.is_none() && current.superseded_by.is_none());
+    assert_eq!(current.choice_key.as_deref(), Some("database/production"));
+    budget.store(1, Ordering::SeqCst);
+    let stale = decision_write("d", "Use Oracle", Some(b));
+    assert!(
+        matches!(send_decision(&mut cli, &stale).await, Response::Error {kind, ..} if kind == "stale_plan")
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_rechecks_curation_after_composition_starts() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    struct PauseReplacement(Arc<Notify>, Arc<Notify>);
+    #[async_trait::async_trait]
+    impl rb_embed::EmbeddingProvider for PauseReplacement {
+        fn model_id(&self) -> &str {
+            "deterministic"
+        }
+        fn dim(&self) -> usize {
+            DIM
+        }
+        async fn embed(
+            &self,
+            texts: &[String],
+            kind: rb_embed::EmbedKind,
+        ) -> rb_types::Result<Vec<Vec<f32>>> {
+            if texts.iter().any(|text| text.contains("Postgres")) {
+                self.0.notify_one();
+                self.1.notified().await;
+            }
+            DeterministicProvider::new(DIM).embed(texts, kind).await
+        }
+    }
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let daemon = RunningDaemon::start_with_embedder(
+        2,
+        SharedEmbedder::new(PauseReplacement(entered.clone(), resume.clone())),
+    )
+    .await;
+    let ns = Namespace::Project("decision-curation".into());
+    let mut cli = cli_client(&daemon.socket, &ns).await.unwrap();
+    let mut mcp = mcp_writer(&daemon, &ns).await;
+    let rb_proto::Response::Remembered { id, .. } =
+        send_decision(&mut cli, &decision_write("a", "Use SQLite", None)).await
+    else {
+        panic!("create failed")
+    };
+    let change = decision_write("b", "Use Postgres", Some(id.clone()));
+    let curate = async {
+        entered.notified().await;
+        cli.update(
+            id.clone(),
+            MemoryUpdates {
+                human_curated: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(send_decision(&mut mcp, &change), curate)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, rb_proto::Response::Error {kind, ..} if kind == "stale_plan"));
+    let live = cli.list(None, 10).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, id);
+    assert!(live[0].human_curated && live[0].superseded_by.is_none());
+    daemon.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

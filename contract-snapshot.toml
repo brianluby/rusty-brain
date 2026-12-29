@@ -11,8 +11,8 @@ contract_version = 5
 "crates/rb-proto/src/messages.rs::Handshake" = "0e5a28374c8f0a527ab97db51e530b91b6a6cbaa1f9a2cf328a1bcffb9246961"
 "crates/rb-proto/src/messages.rs::HandshakeAck" = "50a6688e1f1471bb61e82460a1c3b8a6d82a27b3e8e8866933a2ab8b00a0ebd4"
 "crates/rb-proto/src/messages.rs::RecallChannelTotals" = "2aac88f5866b68f3291c4f3c1d5b922eec1c691533b5a3d9008598547e226f78"
-"crates/rb-proto/src/messages.rs::Request" = "d721982be4ce431987005ca6630fac478f0fa4a37eee714a11c59f4c3a779e08"
-"crates/rb-proto/src/messages.rs::Response" = "a496c65006e7b5eb900d7ef561c50ddaef4920c9d6ca29825dae56556f7d759e"
+"crates/rb-proto/src/messages.rs::Request" = "acebd3bcae0a6c7a52a8da02f9793adb257750a8c88fa98703e8baef862aefe2"
+"crates/rb-proto/src/messages.rs::Response" = "585e0d1684df60dda5733b53f5db3c19327742567cfdd45e405d0f8da7e31616"
 "crates/rb-proto/src/messages.rs::ScrubResult" = "39aeef7e831dff5465a03ac162a7d17b616de8445a1aa6e6aac690b6b1bbd785"
 "crates/rb-types/src/abstention.rs::AbstainReason" = "4bc07498ec9861b37f02e12677cfee436787b3ece8e6817566e036afce48b282"
 "crates/rb-types/src/abstention.rs::CorpusSnapshot" = "b701ad8ebbf056d8693132379f666bf922bcbd70bf59300b2ce17205ec452dd0"
@@ -29,8 +29,21 @@ contract_version = 5
 "crates/rb-types/src/as_of.rs::TimePrecision" = "5147441f2aa46be6e7797adc8cbdf977b1ab9a0b3181d7b4824e425a61b636e6"
 "crates/rb-types/src/change.rs::ChangeKind" = "430e596bd1727da88b410e86c1983963e6460e510733dbe7c16487d0c5e2344e"
 "crates/rb-types/src/change.rs::MemoryChanged" = "3647593fa6f3e2fa56fc6acc5ee24b079f638564598be97a4dd6ca9b5c314773"
+"crates/rb-types/src/decision.rs::Decision" = "21ccc958c7c2ffa172cb1c9ea2582fdc5a9ab7e4b8e64393cf8d73030c2cdb79"
+"crates/rb-types/src/decision.rs::DecisionCurrent" = "1c01b44229fc2c46df9033fe77e2b6d7631f8d0af1d2c3a4040cd88a165725bc"
+"crates/rb-types/src/decision.rs::DecisionDependent" = "75e066ee2614b0d9807b7ffe2e940f454b2e811a19cd2fbbccb4aac71d70fb68"
+"crates/rb-types/src/decision.rs::DecisionEvent" = "2a7159e85a178e8dbea87cb9f844ada63de1866c88b8ecac208a6067127b197b"
+"crates/rb-types/src/decision.rs::DecisionFile" = "d5167dafc78fb37ea01a031440a1a1426279c3ade4bf6cee553dbea19040df2f"
+"crates/rb-types/src/decision.rs::DecisionHolder" = "e2679afa33e6477e24a6f3f47a90528dfd1e7621ac70b1b9f217f0940c4b0483"
+"crates/rb-types/src/decision.rs::DecisionImpact" = "87f23afd05cbca1d5a5def17f7e9edc16bb2b242fe040d88f9683631ad826b4b"
+"crates/rb-types/src/decision.rs::DecisionObservation" = "be96b8b34006dc1ae9a512f24a8601d2ecd3e7d063922e0ce65afa2af403263a"
+"crates/rb-types/src/decision.rs::DecisionStatus" = "28fd5fd12ba14e1f50e84ada2a494508aa0b81f594839d26600b2b6b3775570c"
+"crates/rb-types/src/decision.rs::DecisionWrite" = "0af3e932f099268399fea07574b328b8f6e2d7e926342fb520a2537eb36503e4"
 "crates/rb-types/src/embedding.rs::EmbeddingInputFingerprint" = "073401e15c3580d9a4ed7ebd4471a2ae3966bf9cccf9554f1122d187a64425e2"
 "crates/rb-types/src/feedback_kind.rs::FeedbackKind" = "8ca2edbd8aca8e2b087ea630e10209a51a307efdf1a84b0bbccc74a06f2da7b6"
+"crates/rb-types/src/graph.rs::GraphBatch" = "7b2d01abaebe185b0d5cea52ac10f0f1d09788590d1ecc985c832b9fa87a27e3"
+"crates/rb-types/src/graph.rs::GraphRequest" = "bb8e93fe707fd52c7d882012ec6f6420be8cbcb179e901fe80a35971eaf5e82e"
+"crates/rb-types/src/graph.rs::GraphTarget" = "e170d21f67c1b5d0ae5db011311c06bb6672debd29262dc8893fd97ea64df25f"
 "crates/rb-types/src/history.rs::HistoryEdge" = "2eeaea0b396c0c0e1b4fc9d88088f34c3d701115e0d3af739b335f057c656195"
 "crates/rb-types/src/history.rs::HistoryEntry" = "8ce49694bd44414c8df2c8d6d305ce0850198947b4c87a9368c13b25949ffd66"
 "crates/rb-types/src/history.rs::HistoryEvidence" = "5b095f24e0e71f32d8d492d2b22677ca67f3616363f9febd64ed7ab61a026ef4"
@@ -82,6 +95,8 @@ contract_version = 5
 "crates/rb-types/src/stats.rs::FeedbackTotals" = "ab6a1ea796d5866a566a9372536caed43217046b16245604cf41225963bbcd23"
 "crates/rb-types/src/stats.rs::GrowthBucket" = "552aa8d7fcb065ccc8275263b55fb0b5e1aad3493bbffa4e1c695bcd14174de6"
 "crates/rb-types/src/stats.rs::MemoryStats" = "6cdf03d9b6e773409b8ad574a18b26833509bb41685adf5c240926cb11ff2233"
+"crates/rb-types/src/stats.rs::ProjectCoverage" = "243487dc2ff6f1c6d2fb280f0382fd4df011ef17f3567af3bea8ae286656659a"
+"crates/rb-types/src/stats.rs::ProjectReadiness" = "584cc7dd8d7784212dc1b9c1cffa15ee1545ed443702d20614e982daa92f501d"
 "crates/rb-types/src/stats.rs::TopRecalled" = "8d416dd284f9995cd45563cfe7d9fa56db1ca81e211dce44e09b45e850db8dd6"
 "crates/rb-types/src/trust_class.rs::CaptureEvidence" = "9979e1e3ffe3c887d266edcb7c2acf6d248bc8b15e5e41a5ab0639a4c43f527b"
 "crates/rb-types/src/trust_class.rs::TrustClass" = "70d4abb23bd2faf014d2f321db594d0c98a72f90ecace74bcf5f8d4cd96062fa"
@@ -283,3 +298,28 @@ note = "Milestone 1: migrations 020–022 preserve generated link provenance, pu
 contract_version = 5
 intent = "additive"
 note = "Optional MemoryStats.db_file_identity reports the daemon admission device and inode so live snapshot readers can reject file replacement."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "M2.3: GraphRequest, GraphBatch and GraphTarget are in-process backend types tracked by the whole rb-types guard. No serialized messages, protocol versions or SQLite migrations change."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "M3.1: v5 agent_decisions and anchors capabilities gate exact decision writes, lookups and impact pages. No schema, ordinary Remember digest or v5 peer change; Rust exhaustive Request and Response matches require new arms."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "M3.1: reject positional arrays in decision holders while preserving named objects, null, and duplicate-field checks. No change to emitted v5 frames."
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Capability-gated same-user project readiness probe"
+
+[[log]]
+contract_version = 5
+intent = "additive"
+note = "Capability-gated fold_receipt lookup for same-user project hooks recovers a lost summary acknowledgement without a write. Add FoldReceipt to exhaustive Request and Response matches; v5 and migrations unchanged."

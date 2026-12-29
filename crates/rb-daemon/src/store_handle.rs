@@ -141,6 +141,11 @@ enum SupersedeMode {
     PlannedDuplicate(f32),
 }
 
+enum Receipt {
+    Remember(Option<rb_types::RequestKey>),
+    Decision(rb_types::RequestKey),
+}
+
 enum WriteCommand {
     Insert {
         note: Box<MemoryNote>,
@@ -158,12 +163,12 @@ enum WriteCommand {
         recorded_now: bool,
         reply: oneshot::Sender<Result<()>>,
     },
-    /// Settle hook suppression and optional request-id replay in the insert transaction.
+    /// Settle hook suppression, guarded decisions and request-id replay under the same lock.
     InsertWithReceipt {
         note: Box<MemoryNote>,
         embedding: Option<Vec<f32>>,
         supersedes: Option<(MemoryId, bool)>,
-        key: Option<rb_types::RequestKey>,
+        receipt: Receipt,
         reply: oneshot::Sender<Result<rb_types::KeyedWrite>>,
     },
     /// Store client-reported anchor observations (openspec `anchor-drift`).
@@ -191,6 +196,7 @@ enum WriteCommand {
     ArchiveUnattended {
         namespace: Namespace,
         id: MemoryId,
+        hook: bool,
         reply: oneshot::Sender<Result<bool>>,
     },
     AddLink {
@@ -768,6 +774,85 @@ impl StoreHandle {
         Ok(stats)
     }
 
+    /// Never queue a diagnostic behind required reads. A timeout or dropped
+    /// future invalidates the weak token observed by SQLite's progress hook.
+    pub(crate) async fn project_readiness(
+        &self,
+        namespace: &Namespace,
+        model: &str,
+        dimension: usize,
+        enrichment_active: bool,
+    ) -> rb_types::ProjectReadiness {
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+        let admission = self.pool.stores.database_guard.as_deref();
+        let path = admission
+            .and_then(|g| g.canonical_path.as_deref())
+            .and_then(Path::to_str);
+        let read = async {
+            let identity = admission?.file_identity;
+            path?;
+            let permit = Arc::clone(&self.pool.permits).try_acquire_owned().ok()?;
+            let deadline = std::time::Instant::now() + BUDGET;
+            let active = Arc::new(());
+            let token = Arc::downgrade(&active);
+            let ns = namespace.clone();
+            let provider = model.to_owned();
+            let read = self.read_with_permit(permit, move |store| {
+                if token.strong_count() == 0 {
+                    return Err(Error::Storage("project readiness cancelled".into()));
+                }
+                store.project_readiness(
+                    &ns,
+                    &provider,
+                    crate::EMBEDDING_INPUT_VERSION,
+                    deadline,
+                    move || token.strong_count() == 0,
+                )
+            });
+            let sample = tokio::time::timeout(BUDGET, read).await.ok()?.ok()?;
+            (sample.file_identity == identity).then_some(sample)
+        };
+        let sample = read.await;
+        rb_types::ProjectReadiness {
+            namespace: namespace.as_db_string(),
+            db_path: path.unwrap_or_default().to_owned(),
+            db_file_identity: admission.map(|g| g.file_identity),
+            site_matches: sample.as_ref().and_then(|s| s.site_matches),
+            writer_alive: self.writer_alive(),
+            enrichment_active,
+            model: model.to_owned(),
+            dimension,
+            input_version: crate::EMBEDDING_INPUT_VERSION.into(),
+            db_dimension: sample.as_ref().and_then(|s| s.db_dimension),
+            coverage: sample.as_ref().and_then(|s| s.coverage),
+            db_model: sample.and_then(|s| s.db_model),
+        }
+    }
+
+    /// Inspect the exact slot without recording an access or enqueueing a write.
+    pub async fn decision_get(
+        &self,
+        namespace: Namespace,
+        key: String,
+    ) -> Result<rb_types::DecisionCurrent> {
+        self.with_read(move |store| store.decision_get(&namespace, &key))
+            .await
+    }
+
+    /// Inspect one page of pending direct dependents in a single read snapshot.
+    pub async fn decision_impact(
+        &self,
+        namespace: Namespace,
+        source_id: MemoryId,
+        after: Option<MemoryId>,
+        limit: usize,
+    ) -> Result<rb_types::DecisionImpact> {
+        self.with_read(move |store| {
+            store.decision_impact(&namespace, &source_id, after.as_ref(), limit)
+        })
+        .await
+    }
+
     /// Decision-history timeline for one memory (PRD 2026-07-02). Goes
     /// through the bounded read pool — the history path issues zero writer
     /// ops (W1.8) by construction. `depth` bounds the chain walk per
@@ -1006,6 +1091,24 @@ impl StoreHandle {
         self.send_write(cmd, rx).await
     }
 
+    async fn insert_with_receipt(
+        &self,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<(MemoryId, bool)>,
+        receipt: Receipt,
+    ) -> Result<rb_types::KeyedWrite> {
+        let (reply, rx) = oneshot::channel();
+        let cmd = WriteCommand::InsertWithReceipt {
+            note: Box::new(note),
+            embedding,
+            supersedes,
+            receipt,
+            reply,
+        };
+        self.send_write(cmd, rx).await
+    }
+
     async fn send_write<T>(
         &self,
         cmd: WriteCommand,
@@ -1059,7 +1162,8 @@ impl StoreHandle {
                 .fetch_max(wait_ns, Ordering::Relaxed);
         }
 
-        self.read_with_permit(permit, f).await
+        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
+        self.read_with_permit(permit, move |s| f(s)).await
     }
 
     /// Never queue optional evidence behind a required read. Timing out
@@ -1070,10 +1174,14 @@ impl StoreHandle {
         F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
     {
         let permit = Arc::clone(&self.pool.permits).try_acquire_owned().ok()?;
-        tokio::time::timeout(self.audit_timeout, self.read_with_permit(permit, f))
-            .await
-            .ok()?
-            .ok()
+        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
+        tokio::time::timeout(
+            self.audit_timeout,
+            self.read_with_permit(permit, move |s| f(s)),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     async fn read_with_permit<T, F>(
@@ -1083,9 +1191,8 @@ impl StoreHandle {
     ) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
+        F: FnOnce(&mut SqliteStore) -> Result<T> + Send + 'static,
     {
-        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
         let stores = Arc::clone(&self.pool.stores);
         tokio::task::spawn_blocking(move || {
             // Cancellation must not release admission before the guard returns.
@@ -1097,12 +1204,12 @@ impl StoreHandle {
                 })?;
 
             // RAII guard: returns `store` to the pool in Drop, even on panic.
-            let guard = PoolGuard {
+            let mut guard = PoolGuard {
                 store: Some(store),
                 pool: Arc::clone(&stores),
             };
 
-            let reader = guard.store.as_ref().ok_or_else(|| {
+            let reader = guard.store.as_mut().ok_or_else(|| {
                 Error::Storage("pool guard store unexpectedly missing".to_string())
             })?;
             // A stale middle read would invalidate even matching audit endpoints.
@@ -1221,10 +1328,20 @@ impl StoreHandle {
     /// Archive an uncurated row from an unattended review policy.
     /// The store rechecks namespace and curation in the archive transaction.
     pub async fn archive_unattended(&self, namespace: Namespace, id: MemoryId) -> Result<bool> {
+        self.guarded_archive(namespace, id, false).await
+    }
+
+    pub(crate) async fn guarded_archive(
+        &self,
+        namespace: Namespace,
+        id: MemoryId,
+        hook: bool,
+    ) -> Result<bool> {
         let (reply, rx) = oneshot::channel();
         let cmd = WriteCommand::ArchiveUnattended {
             namespace,
             id,
+            hook,
             reply,
         };
         self.send_write(cmd, rx).await
@@ -2010,7 +2127,7 @@ fn writer_loop(
                 note,
                 embedding,
                 supersedes,
-                key,
+                receipt,
                 reply,
             } => {
                 let namespace = note.namespace.clone();
@@ -2023,15 +2140,24 @@ fn writer_loop(
                     embedding_model.as_deref(),
                     |s| {
                         let supersedes = supersedes.as_ref().map(|(old, allow)| (old, *allow));
-                        written = Some(match key {
-                            Some(key) => s.insert_memory_keyed(
+                        written = Some(match receipt {
+                            Receipt::Decision(key) => s.insert_decision(
+                                &note,
+                                embedding.as_deref(),
+                                supersedes.map(|(id, _)| id),
+                                &key,
+                                chrono::Utc::now().timestamp(),
+                            )?,
+                            Receipt::Remember(Some(key)) => s.insert_memory_keyed(
                                 &note,
                                 embedding.as_deref(),
                                 supersedes,
                                 &key,
                                 chrono::Utc::now().timestamp(),
                             )?,
-                            None => s.insert_hook(&note, embedding.as_deref(), supersedes)?,
+                            Receipt::Remember(None) => {
+                                s.insert_hook(&note, embedding.as_deref(), supersedes)?
+                            }
                         });
                         Ok(())
                     },
@@ -2205,6 +2331,7 @@ fn writer_loop(
             WriteCommand::ArchiveUnattended {
                 namespace,
                 id,
+                hook,
                 reply,
             } => {
                 let mut archived = None;
@@ -2214,7 +2341,11 @@ fn writer_loop(
                     embedding_dim,
                     embedding_model.as_deref(),
                     |s| {
-                        archived = Some(s.archive_unattended(&namespace, &id)?);
+                        archived = Some(if hook {
+                            s.archive_hook_fact(&namespace, &id)?
+                        } else {
+                            s.archive_unattended(&namespace, &id)?
+                        });
                         Ok(())
                     },
                 );
@@ -2978,15 +3109,24 @@ impl MemoryBackend for StoreHandle {
         supersedes: Option<(MemoryId, bool)>,
         key: Option<rb_types::RequestKey>,
     ) -> Result<rb_types::KeyedWrite> {
-        let (reply, rx) = oneshot::channel();
-        let cmd = WriteCommand::InsertWithReceipt {
-            note: Box::new(note),
+        self.insert_with_receipt(note, embedding, supersedes, Receipt::Remember(key))
+            .await
+    }
+
+    async fn write_decision(
+        &self,
+        note: MemoryNote,
+        embedding: Option<Vec<f32>>,
+        supersedes: Option<MemoryId>,
+        key: rb_types::RequestKey,
+    ) -> Result<rb_types::KeyedWrite> {
+        self.insert_with_receipt(
+            note,
             embedding,
-            supersedes,
-            key,
-            reply,
-        };
-        self.send_write(cmd, rx).await
+            supersedes.map(|id| (id, false)),
+            Receipt::Decision(key),
+        )
+        .await
     }
 
     async fn get(&self, ns: Namespace, id: MemoryId) -> Result<Option<MemoryNote>> {
@@ -3045,6 +3185,11 @@ impl MemoryBackend for StoreHandle {
             Ok(filtered)
         })
         .await
+    }
+
+    async fn graph_paths(&self, request: rb_types::GraphRequest) -> Result<rb_types::GraphBatch> {
+        self.with_read(move |store| store.graph_paths(&request))
+            .await
     }
 
     async fn list(
@@ -3227,6 +3372,8 @@ mod tests {
     use super::*;
     use rb_engine::MemoryBackend;
     use rb_types::MemoryType;
+
+    mod graph_paths;
 
     const DIM: usize = 8;
 
@@ -3835,7 +3982,7 @@ mod tests {
                 note: Box::new(incoming.clone()),
                 embedding: Some(vec![1.; DIM]),
                 supersedes: None,
-                key: Some(key.clone()),
+                receipt: Receipt::Remember(Some(key.clone())),
                 reply,
             })
             .await
@@ -3970,6 +4117,92 @@ mod tests {
         assert_eq!(archived_events.len(), 1);
         assert_eq!(archived_events[0].id, b_id);
         assert_eq!(archived_events[0].seq, expected_seq);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_races_publish_only_committed_positions_and_reads_issue_no_writes() {
+        use rb_types::{KeyedWrite, RequestKey};
+        let dir = tempfile::tempdir().unwrap();
+        let writer = StoreHandle::start(dir.path().join("race.db"), DIM, 2).unwrap();
+        let peer = writer.clone();
+        let ns = Namespace::Project("production".into());
+        let decision = |text| {
+            let mut n = note(&ns, text);
+            n.memory_type = MemoryType::ArchitectureDecision;
+            n.choice_key = Some("runtime".into());
+            n
+        };
+        let a = decision("initial");
+        let id = a.id.clone();
+        let key = |s: &str| RequestKey::new(s.into(), s.as_bytes()).unwrap();
+        writer
+            .write_decision(a, None, None, key("initial"))
+            .await
+            .unwrap();
+        let mut events = writer.subscribe();
+        let b = decision("winner");
+        let (first, second) = tokio::join!(
+            writer.write_decision(b, None, Some(id.clone()), key("change")),
+            peer.write_decision(decision("winner"), None, Some(id.clone()), key("change")),
+        );
+        let winner = writer
+            .get(ns.clone(), id.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .superseded_by
+            .unwrap();
+        assert!(matches!((first.unwrap(), second.unwrap()),
+            (KeyedWrite::Stored, KeyedWrite::Replay(replay)) |
+            (KeyedWrite::Replay(replay), KeyedWrite::Stored) if replay == winner));
+        assert!(matches!(
+            peer.write_decision(decision("loser"), None, Some(id.clone()), key("stale"))
+                .await,
+            Err(Error::StalePlan(_))
+        ));
+        assert!(
+            matches!(writer.write_decision(decision("conflict"), None, None, key("conflict")).await,
+            Err(Error::ChoiceKeyConflict { holder, .. }) if holder == winner)
+        );
+        let ops = writer.writer_ops_count();
+        let current = writer
+            .decision_get(ns.clone(), "runtime".into())
+            .await
+            .unwrap();
+        assert_eq!(current.holder.unwrap().id, winner);
+        assert!(peer
+            .decision_impact(ns.clone(), id.clone(), None, 5)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+        assert_eq!(writer.writer_ops_count(), ops);
+        assert_eq!(
+            writer
+                .get(ns.clone(), id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .superseded_by,
+            Some(winner.clone())
+        );
+        for (expected, kind) in [(winner, ChangeKind::Created), (id, ChangeKind::Archived)] {
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.id, expected);
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.namespace, ns);
+            let position = writer
+                .with_read(move |store| store.latest_oplog_seq_for(&expected))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.seq, Some(position));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        writer.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4624,6 +4857,70 @@ mod tests {
         }
         h.flush_accesses().await.unwrap();
         assert_eq!(h.get(ns, a.id).await.unwrap().unwrap().access_count, 3);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_readiness_requires_admission_before_attributing_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let h =
+            StoreHandle::start_with_model(dir.path().join("missing.db"), DIM, "model".into(), 1)
+                .unwrap();
+        let ns = Namespace::Project("test".into());
+        let sample = h.project_readiness(&ns, "model", DIM, false).await;
+        assert!(sample.writer_alive);
+        assert_eq!(
+            (
+                sample.db_file_identity,
+                sample.site_matches,
+                sample.coverage
+            ),
+            (None, None, None)
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_readiness_busy_and_cancelled_probe_release_reader_without_partial_counts() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let guard = DatabaseGuard::acquire_in(&db, dir.path()).unwrap();
+        let h =
+            StoreHandle::start_with_model_admission(db, DIM, "model".into(), 1, Arc::new(guard))
+                .unwrap();
+        let ns = Namespace::Project("test".into());
+        let permit = Arc::clone(&h.pool.permits).try_acquire_owned().unwrap();
+        let busy = h.project_readiness(&ns, "model", DIM, false).await;
+        assert!(busy.writer_alive);
+        assert_eq!((busy.site_matches, busy.coverage), (None, None));
+        drop(permit);
+
+        // Hold the stores lock until the probe owns the sole permit, then
+        // cancel the awaiting future while its blocking task is in flight.
+        let lock = h.pool.stores.stores.lock().await;
+        let probe = h.project_readiness(&ns, "model", DIM, false);
+        tokio::select! {
+            biased;
+            _ = probe => unreachable!("pool lock held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(h.pool.permits.available_permits(), 0);
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(1), h.with_read(|s| s.recall_revision()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.read_pool_len_for_test().await, 1);
+        assert_eq!(
+            h.project_readiness(&ns, "model", DIM, false)
+                .await
+                .coverage
+                .unwrap()
+                .live,
+            0
+        );
+        assert_eq!(h.writer_ops_count(), 0);
         h.shutdown().await;
     }
 

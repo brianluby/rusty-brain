@@ -3,6 +3,9 @@
 use super::*;
 use crate::error::storage_err;
 
+/// Unicode White_Space for SQLite trim(X,Y), matching Rust's str::trim.
+pub(super) const WHITESPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
 /// Read one `meta` value; `None` when the key was never seeded.
 pub(crate) fn meta_value(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
     conn.query_row(
@@ -54,18 +57,24 @@ pub(crate) fn append_oplog(
     memory_id: &MemoryId,
     details: &str,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
+    let inserted = conn
+        .execute(
+            "INSERT INTO memory_oplog (site_id, op, memory_id, namespace, at, details)
          SELECT ?1, ?2, ?3, namespace, ?4, ?5 FROM memories WHERE memory_id = ?3",
-        rusqlite::params![
-            site_id,
-            op,
-            memory_id.to_string(),
-            chrono::Utc::now().timestamp(),
-            details
-        ],
-    )
-    .map_err(|e| Error::Storage(e.to_string()))?;
+            rusqlite::params![
+                site_id,
+                op,
+                memory_id.to_string(),
+                chrono::Utc::now().timestamp(),
+                details
+            ],
+        )
+        .map_err(storage_err)?;
+    if inserted != 1 {
+        return Err(Error::Storage(
+            "mutation did not record its operation".into(),
+        ));
+    }
     Ok(())
 }
 /// Archive one memory (soft delete) with an oplog `details` payload: sets

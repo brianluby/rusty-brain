@@ -259,6 +259,21 @@ pub enum Command {
 
     /// Seed memory from existing project context (first-run cold start).
     Init {
+        /// Preview project identity offline, instead of importing memories.
+        #[arg(long, conflicts_with_all = ["yes", "dry_run", "max_files", "max_bytes", "importance", "undo", "list_batches"])]
+        project: bool,
+        /// Proposed bare project name. Activation requires a manual Git commit.
+        #[arg(long, requires = "project")]
+        name: Option<String>,
+        /// Create a missing root identity only. Never stage, replace or migrate.
+        #[arg(long, requires_all = ["project", "name"], conflicts_with_all = ["compare", "previous_name"])]
+        apply: bool,
+        /// Compare a local checkout in preview (repeat up to 16 times).
+        #[arg(long, requires = "project")]
+        compare: Vec<std::path::PathBuf>,
+        /// Check a historical project name in preview (repeat up to 16 times).
+        #[arg(long, requires = "project")]
+        previous_name: Vec<String>,
         /// Skip the confirmation prompt and store the planned memories.
         #[arg(long, short = 'y')]
         yes: bool,
@@ -358,6 +373,12 @@ pub enum Command {
         /// Preview what would be restored without storing.
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Record, inspect or trace a named decision in this namespace.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
     },
 
     /// Store a new memory.
@@ -701,7 +722,11 @@ pub enum Command {
 
     /// Run health checks (daemon, socket/DB permissions, embedding model vs
     /// DB meta, WAL size) and exit non-zero if any check fails.
-    Doctor,
+    Doctor {
+        /// Inspect local project, host and daemon evidence without starting services.
+        #[arg(long)]
+        project: bool,
+    },
 
     /// Trigger one bounded evolution-job pass on the running daemon.
     Evolve {
@@ -824,6 +849,35 @@ pub enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum DecisionCommand {
+    /// Create a decision, or replace only the specified current holder.
+    Write {
+        key: String,
+        claim: String,
+        #[arg(long)]
+        rationale: String,
+        /// Project-relative path, optionally with an inclusive :START-END range.
+        #[arg(long)]
+        file: String,
+        /// Reuse only for an identical retry with unchanged evidence.
+        #[arg(long)]
+        request_id: String,
+        #[arg(long, value_name = "UUID")]
+        supersedes: Option<rb_types::MemoryId>,
+    },
+    /// Inspect the exact current holder and its recorded evidence.
+    Get { key: String },
+    /// List pending direct dependents of one decision version.
+    Impact {
+        source_uuid: rb_types::MemoryId,
+        #[arg(long, value_name = "UUID")]
+        after: Option<rb_types::MemoryId>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum AnchorsCommand {
     /// Compare this namespace's hashed file anchors with the working tree and
     /// report which files were edited or deleted since the memories were
@@ -837,6 +891,9 @@ pub enum AnchorsCommand {
         /// Stop after this many milliseconds instead of the default 10000.
         #[arg(long, hide = true)]
         time_limit_ms: Option<u64>,
+        /// Background verification must not restart a stopped daemon.
+        #[arg(long, hide = true)]
+        no_autostart: bool,
     },
 }
 
@@ -923,7 +980,8 @@ mod tests {
             cli.command,
             Command::Anchors {
                 command: AnchorsCommand::Verify {
-                    time_limit_ms: None
+                    time_limit_ms: None,
+                    no_autostart: false,
                 }
             }
         ));
@@ -934,7 +992,8 @@ mod tests {
             cli.command,
             Command::Anchors {
                 command: AnchorsCommand::Verify {
-                    time_limit_ms: Some(250)
+                    time_limit_ms: Some(250),
+                    no_autostart: false,
                 }
             }
         ));
@@ -1451,6 +1510,7 @@ mod tests {
                 importance,
                 undo,
                 list_batches,
+                ..
             } => {
                 assert!(yes);
                 assert!(dry_run);
@@ -2021,9 +2081,36 @@ mod tests {
     fn parses_doctor_subcommand() {
         let cli = Cli::parse_from(["rusty-brain", "doctor"]);
         assert!(
-            matches!(cli.command, Command::Doctor),
+            matches!(cli.command, Command::Doctor { project: false }),
             "`rusty-brain doctor` must parse to Command::Doctor"
         );
+    }
+
+    #[test]
+    fn project_modes_do_not_accept_pin_or_explicit_seed_options() {
+        for mode in ["doctor", "init"] {
+            assert!(Cli::try_parse_from(["rb", mode, "--project", "--json"]).is_ok());
+            // A global option before the subcommand isn't visible to its local
+            // conflict checks. The shared entry point must reject both orders.
+            for args in [
+                ["rb", "--accept-namespace-override", mode, "--project"],
+                ["rb", mode, "--project", "--accept-namespace-override"],
+            ] {
+                let cli = Cli::try_parse_from(args).unwrap();
+                assert!(matches!(crate::run::project_command(&cli), Some(Err(_))));
+            }
+        }
+        for arg in [
+            "--yes",
+            "--dry-run",
+            "--max-files=50",
+            "--max-bytes=65536",
+            "--importance=6",
+            "--undo=x",
+            "--list-batches",
+        ] {
+            assert!(Cli::try_parse_from(["rb", "init", "--project", arg]).is_err());
+        }
     }
 
     #[test]

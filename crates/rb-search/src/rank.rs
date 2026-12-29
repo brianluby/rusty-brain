@@ -138,8 +138,29 @@ pub struct Signals {
     pub confidence: f32,
 }
 
+/// Actual weighted terms. Absent channels are distinct from zero-weight hits.
+#[cfg(feature = "eval-trace")]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct LinearScore {
+    /// Zero-based rank after eligibility, as supplied to the scorer.
+    pub keyword_rank: Option<usize>,
+    pub keyword: Option<f32>,
+    pub vector: Option<f32>,
+    pub graph: Option<f32>,
+    pub importance: f32,
+    pub recency: f32,
+    pub confidence_multiplier: f32,
+    /// After clamping and confidence, before the engine's source priors.
+    pub raw: f32,
+}
+
 /// Normalize a single candidate's signals into a weighted score in `[0, 1]`.
-fn score_one(s: &Signals, w: &Weights, now: chrono::DateTime<chrono::Utc>) -> f32 {
+fn score_one(
+    s: &Signals,
+    w: &Weights,
+    now: chrono::DateTime<chrono::Utc>,
+    #[cfg(feature = "eval-trace")] observe: &mut impl FnMut(&MemoryId, LinearScore),
+) -> f32 {
     // Vector similarity: RAW cosine similarity `1 - d` (cosine distance d in
     // [0, 2]), with anti-correlated candidates (d > 1, cos < 0) clamped to 0.
     // W1.1 recalibration: the store's vec0 index now really measures cosine
@@ -173,11 +194,12 @@ fn score_one(s: &Signals, w: &Weights, now: chrono::DateTime<chrono::Utc>) -> f3
     let recency = recency_decay(s.created_at, now);
 
     let finite_weight = |weight: f32| if weight.is_finite() { weight } else { 0.0 };
-    let score = finite_weight(w.vector) * vector_sim
-        + finite_weight(w.keyword) * keyword
-        + finite_weight(w.graph) * graph
-        + finite_weight(w.importance) * importance
-        + finite_weight(w.recency) * recency;
+    let vector = finite_weight(w.vector) * vector_sim;
+    let keyword = finite_weight(w.keyword) * keyword;
+    let graph = finite_weight(w.graph) * graph;
+    let importance = finite_weight(w.importance) * importance;
+    let recency = finite_weight(w.recency) * recency;
+    let score = vector + keyword + graph + importance + recency;
 
     let score = if score.is_finite() {
         score.clamp(0.0, 1.0)
@@ -187,7 +209,23 @@ fn score_one(s: &Signals, w: &Weights, now: chrono::DateTime<chrono::Utc>) -> f3
     // Confidence dampener (Feature C): multiplicatively suppress low-confidence
     // memories on the FINAL score, with a floor so they are never fully zeroed.
     // Neutral at confidence 1.0, so the default corpus is byte-for-byte unchanged.
-    score * confidence_dampener(s.confidence, CONFIDENCE_FLOOR)
+    let confidence_multiplier = confidence_dampener(s.confidence, CONFIDENCE_FLOOR);
+    let raw = score * confidence_multiplier;
+    #[cfg(feature = "eval-trace")]
+    observe(
+        &s.id,
+        LinearScore {
+            keyword_rank: s.keyword_rank,
+            keyword: s.keyword_rank.map(|_| keyword),
+            vector: s.vector_distance.map(|_| vector),
+            graph: s.graph_hops.map(|_| graph),
+            importance,
+            recency,
+            confidence_multiplier,
+            raw,
+        },
+    );
+    raw
 }
 
 /// Rank candidates by weighted, normalized signal score.
@@ -202,9 +240,36 @@ pub fn rank(
     now: chrono::DateTime<chrono::Utc>,
     limit: usize,
 ) -> Vec<(MemoryId, f32)> {
+    rank_observed(
+        signals,
+        weights,
+        now,
+        limit,
+        #[cfg(feature = "eval-trace")]
+        |_, _| {},
+    )
+}
+
+/// Observe each Linear computation in input order, before ranking/truncation.
+pub fn rank_observed(
+    signals: Vec<Signals>,
+    weights: Weights,
+    now: chrono::DateTime<chrono::Utc>,
+    limit: usize,
+    #[cfg(feature = "eval-trace")] mut observe: impl FnMut(&MemoryId, LinearScore),
+) -> Vec<(MemoryId, f32)> {
     let mut scored: Vec<(MemoryId, f32)> = signals
         .iter()
-        .map(|s| (s.id.clone(), score_one(s, &weights, now)))
+        .map(|s| {
+            let score = score_one(
+                s,
+                &weights,
+                now,
+                #[cfg(feature = "eval-trace")]
+                &mut observe,
+            );
+            (s.id.clone(), score)
+        })
         .collect();
     // Stable sort descending by score; `total_cmp` keeps ordering deterministic for
     // every public input shape, including values sanitized from non-finite signals.
@@ -225,6 +290,40 @@ mod tests {
     /// call, so each test is internally deterministic.
     fn now() -> chrono::DateTime<chrono::Utc> {
         Utc::now()
+    }
+
+    #[cfg(feature = "eval-trace")]
+    #[test]
+    fn trace_observes_zero_weight_hits_and_confidence_before_truncation() {
+        let n = now();
+        let hit = Signals {
+            id: MemoryId::new(),
+            keyword_rank: Some(1),
+            vector_distance: Some(1.2),
+            graph_hops: Some(1),
+            importance: 5,
+            created_at: n,
+            confidence: 0.5,
+        };
+        let absent = Signals {
+            id: MemoryId::new(),
+            vector_distance: None,
+            ..hit.clone()
+        };
+        let signals = vec![hit, absent];
+        let ordinary = rank(signals.clone(), Weights::default(), n, 1);
+        let mut seen = Vec::new();
+        let ranked = rank_observed(signals, Weights::default(), n, 1, |_, score| {
+            seen.push(score);
+        });
+        assert_eq!(ranked, ordinary);
+        assert_eq!(seen[0].vector, Some(0.0));
+        assert_eq!(seen[1].vector, None);
+        assert_eq!(seen[0].keyword, Some(0.15));
+        assert_eq!(seen[0].graph, Some(0.1));
+        assert_eq!(seen[0].confidence_multiplier, 0.75);
+        assert!((seen[0].raw - 0.2625).abs() < 1e-6);
+        assert_eq!(seen[0].raw, ranked[0].1);
     }
 
     #[test]

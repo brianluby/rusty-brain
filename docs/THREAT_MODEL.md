@@ -43,6 +43,8 @@ agent / CLI / hooks (same user) ──UDS──▶ daemon ──▶ SQLite file
      partition keys, server-side subscribe filtering). But nothing stops a
      same-user client from handshaking into any other namespace. Do not model
      namespaces as tenant isolation — they are organization, not security.
+     For different trust domains use separate protected databases **and**
+     sockets, with OS access isolation (for example separate user accounts).
 
 3. **Peer identity is kernel-verified; handshake identity is not (W2.6).**
    The handshake's `ClientIdentity` (user/host/agent/session/source) is
@@ -55,7 +57,7 @@ agent / CLI / hooks (same user) ──UDS──▶ daemon ──▶ SQLite file
    and never bypasses namespace, trust or recall eligibility checks.
    - **Admin ops** (`RunJob`, `Reembed`, `NamespaceRename`, `Scrub` — the
      cross-namespace maintenance surface) require the peer uid to equal the
-     daemon's effective uid; everything else stays namespace-scoped. The check
+     daemon's effective uid. Namespace-scoped decisions also require this check. It
      fails closed: unreadable peer credentials are non-admin. Root gets no
      special grant (root does not need one; it can read the DB file directly).
    - In the normal single-user deployment the socket's `0600` mode already
@@ -89,6 +91,33 @@ History/source inspection returns only namespace-visible stored reference data i
 one read snapshot. It never fetches cited paths/URLs/transcripts or upgrades their
 trust, verifies their content, or infers freshness from a recorded pointer.
 
+
+## Named decisions
+
+Decision reads and writes require the daemon user's kernel-verified UID on
+UDS and a declared CLI or MCP surface. The HTTP `/ops` endpoint, unknown
+peers and capture hooks cannot use them. `RB_MCP_FULL_TOOLSET` gates both
+advertisement and direct invocation of the three decision tools before the
+client opens a file. Only `1` or `true` (case-insensitive) enables the full
+set. Missing, empty, `0`, `false` and unrecognized values do not enable it.
+This is opt-in, not authentication: the declared surface
+is not a verified executable, and a same-user process can also use the CLI.
+No new tool is auto-approved. Ordinary operations retain their existing policy.
+
+A decision is an agent-attested claim, not human confirmation. The MCP host
+keeps its startup directory handle so a replacement checkout at the old path
+cannot supply evidence for the session. The client opens a single regular
+project file without following symlinks, caps reads
+at 5 MiB plus a size probe, and sends the relative locator and hashes, not
+file contents. The daemon checks the shape, not the client's honesty, and
+never resolves that locator. Hashes may reveal matches to known content;
+recorded hashes and drift observations don't establish present validity.
+Authored claims and rationales are stored text: keep secrets out of both.
+
+A replacement checks current ownership, not a lease or an unchanged-content
+guarantee. Replays identify an earlier write, even after retirement or purge.
+Use exact lookup for current status and explicit history for audit. Impact
+is read-only and returns IDs and event metadata, never deleted source text.
 
 ## The write path (Vikunja #69: write gate + channel trust tags)
 
@@ -242,7 +271,8 @@ connection carries nothing. Two consequences, both handled fail-closed:
 1. **HTTP is NEVER admin.** Every HTTP request dispatches as an
    untrusted peer (`PeerIdentity::untrusted()`, uid absent), which the W2.6
    gate treats exactly like a UDS peer whose credentials could not be read:
-   `RunJob`/`Reembed`/`NamespaceRename`/`Scrub`/hard-execute `Forget` return
+   `RunJob`/`Reembed`/`NamespaceRename`/`Scrub`/`RetryCleanup`, hard-execute
+   `Forget` and `Decision` return
    `permission_denied`. The HTTP surface is strictly MORE gated than UDS,
    never differently gated (pinned by
    `admin_ops_over_http_are_denied` in `crates/rb-daemon/tests/http_e2e.rs`).
@@ -349,6 +379,34 @@ not executable SQL or a supplied database image. Stop the live writer before
 applying. The namespace and embedding space must agree; conflicting records
 abort the transaction. Allow private staging space. An individual encoded
 recovery frame over 256 MiB is rejected rather than partially applied.
+
+## Changing a checkout's identity
+
+`rusty-brain init --project` inspects the current checkout offline. A fork
+can inherit its parent's name and share memories, and a rename can leave
+history behind. Compare intended siblings explicitly (`--compare PATH`) and
+include prior project names (`--previous-name NAME`). These are risk signals,
+not proof of ownership or a search of stored data. Review a fork's committed
+name before using it. Never put secrets in a project name.
+
+Before switching live use, pause writers, take private v2 recovery backups
+of each affected namespace and verify recovery in an isolated destination
+under the **original namespace** with the daemon and auto-start clients
+stopped. An older JSON export is not that backup. Stop if recovery is
+uncertain; project mode does not perform or verify these steps.
+
+`init --project --apply --name NAME` can create a missing root
+`.rusty-brain.toml`, not replace one. Rechecking the checkout does not lock
+Git. Inspect the file and index manually, especially after an uncertain
+result; only a manual commit activates the identity. Re-preview every
+worktree and branch with the intended environment. Restart MCP clients and
+check hooks from their actual session directories; an override can still win.
+
+To roll back, remove only an unchanged, newly created **untracked** file
+after review. Undo any staging manually or revert the committed identity
+change, then check fresh clients again. Use `--namespace OLD` on the same
+store to select a previous project explicitly. No rows moved: old and new
+memories stay in their respective namespaces.
 
 ## Data-flow exposures (deliberate, user-controlled)
 

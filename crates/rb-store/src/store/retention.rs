@@ -106,7 +106,6 @@ fn retention_where(
     if !policy.protected_tags.is_empty() {
         // SQLite's default trim only strips spaces. Use Unicode White_Space
         // (Rust str::trim) and the same ASCII fold on both raw inputs.
-        const WHITESPACE: &str = "\t\n\x0b\x0c\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
         params.push(Box::new(WHITESPACE));
         let ws = params.len();
         sql.push_str(&format!(
@@ -157,6 +156,20 @@ impl SqliteStore {
     pub fn archive_unattended(&self, ns: &Namespace, id: &MemoryId) -> Result<bool> {
         archive_with_details(&self.conn, &self.site_id, id, "", true, Some(ns))
     }
+    /// A previously captured fact can acquire a choice key before a later correction.
+    pub fn archive_hook_fact(&self, ns: &Namespace, id: &MemoryId) -> Result<bool> {
+        immediate_tx(&self.conn, || {
+            let keyed: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id=?1 AND namespace=?2 AND choice_key IS NOT NULL)",
+                rusqlite::params![id.to_string(), ns.as_db_string()], |row| row.get(0)
+            ).map_err(storage_err)?;
+            if keyed {
+                return Ok(false);
+            }
+            archive_in_tx(&self.conn, &self.site_id, id, "", true, Some(ns))
+        })
+    }
+
     /// The forget plan: exactly the candidate set one sweep pass in `mode`
     /// would touch (bounded by `batch_limit`, oldest first) plus the total
     /// eligible count. Read-only — this IS the dry-run (RET-2), and

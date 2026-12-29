@@ -11,9 +11,13 @@ description = "Pure, deterministic hybrid ranking for rusty-brain: combine keywo
 name = "rb_search"
 path = "src/lib.rs"
 
+[features]
+eval-trace = ["dep:serde"]
+
 [dependencies]
 rb-types = { workspace = true }
 chrono = { workspace = true }
+serde = { workspace = true, optional = true }
 
 [lints]
 workspace = true

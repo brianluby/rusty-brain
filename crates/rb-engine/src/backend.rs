@@ -71,6 +71,16 @@ pub trait MemoryBackend: Send + Sync {
         id: MemoryId,
         depth: u8,
     ) -> rb_types::Result<Vec<(MemoryId, u8)>>;
+    /// Optional bounded extension. Both edges, eligibility and annotations must
+    /// be read together at the opening generation, never via two graph calls.
+    async fn graph_paths(
+        &self,
+        _request: rb_types::GraphRequest,
+    ) -> rb_types::Result<rb_types::GraphBatch> {
+        Err(rb_types::Error::Storage(
+            "bounded graph read unavailable".into(),
+        ))
+    }
     /// List up to `limit` memories matching `filter`, newest first: the
     /// metadata dimensions (the [`RecallFilter::matches`] semantics: types,
     /// tags, importance/confidence ranges, created-at window, sources,
@@ -230,6 +240,20 @@ pub trait MemoryBackend: Send + Sync {
         _request_id: String,
     ) -> rb_types::Result<Option<rb_types::RequestRecord>> {
         Ok(None)
+    }
+
+    /// Settle the receipt and compare a decision's expected holder atomically.
+    /// Generic supersession cannot enforce this contract on a stale target.
+    async fn write_decision(
+        &self,
+        _note: MemoryNote,
+        _embedding: Option<Vec<f32>>,
+        _supersedes: Option<MemoryId>,
+        _key: rb_types::RequestKey,
+    ) -> rb_types::Result<rb_types::KeyedWrite> {
+        Err(rb_types::Error::InvalidArgument(
+            "this backend does not support guarded decision writes".into(),
+        ))
     }
 
     /// Atomically settle a hook capture or a keyed remember, returning the actual

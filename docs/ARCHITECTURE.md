@@ -145,9 +145,11 @@ types and migrations from source and checks the compatibility snapshot in CI.
 
 - **CLI:** local client and operator commands, including `init`/`import`,
   `doctor`/`stats`, and portable `export`/`backup`/JSON `restore`.
-- **MCP:** 12 routable tools over stdio; the default `tools/list` advertises a
-  six-tool token-economy subset, with the other six gated by
-  `RB_MCP_FULL_TOOLSET`.
+- **MCP:** 12 existing tools remain routable over stdio; the default
+  `tools/list` advertises six of them. Setting `RB_MCP_FULL_TOOLSET` to `1`
+  or `true` (case-insensitive) advertises all 15. This opt-in gates both discovery
+  and invocation of `decision_write`, `decision_get` and `decision_impact`.
+  It is not authorization.
 - **HTTP:** an optional, default-off loopback listener that mirrors the common
   wire operations for local non-MCP clients. It is not multi-host and is not an
   authentication boundary; admin and streaming operations remain unavailable
@@ -161,6 +163,11 @@ custom backend or a direct crate consumer:
 - Replace `MemoryBackend::write_keyed` with `write_with_receipt`. `Some(key)`
   requires atomic ledger handling; `None` is an unkeyed capture. A collapsed
   write returns `KeyedWrite::Collapsed` with the actual survivor, not a replay.
+- Handle `Request::Decision`, `Response::DecisionCurrent` and
+  `Response::DecisionImpact` in exhaustive Rust matches. On the v5 wire,
+  clients require `agent_decisions` and anchor support. They do not downgrade
+  a decision to an ordinary remember or an unhashed write. Custom backends
+  without an atomic `MemoryBackend::write_decision` implementation refuse it.
 - Use `rb_types::WalCheckpointOutcome` instead of `rb_proto::ScrubCheckpoint`
   or `rb_store::WalCheckpointOutcome`. The serialized `busy`, `log_frames`
   and `checkpointed_frames` fields are unchanged.
@@ -178,6 +185,26 @@ Reads are served from a pool of separate connections over SQLite WAL, so they ne
 block the writer or each other. After each committed write, the daemon publishes a
 small change event on an in-process broadcast channel, which is how the CLI's
 `subscribe` command and the MCP `poll_changes` tool learn about cross-agent activity.
+
+Decision writes use this same writer, not a separate decision database. A
+verified local CLI or MCP client supplies a normalized key, claim, rationale,
+hashed file evidence and request ID. The daemon applies ordinary write policy,
+provenance and embedding to an architecture decision without granting human
+curation. A known receipt avoids composition. Under the immediate transaction,
+the writer checks the namespace's 30-day receipt again **before** inspecting
+ownership. A matching retry returns the original UUID even after retirement or
+purge, without extending expiry. Changed arguments or a different operation
+under that ID are refused.
+
+Creation requires a vacant key. Replacement requires the expected UUID to
+still hold that key in the same namespace and rejects curated, quarantined or
+confidence-exhausted holders. A dispute alone does not release the key.
+Unlike a best-effort session fold, a stale replacement never stores a separate
+note. Insertion, archival, the successor pointer, key transfer and receipt
+commit together; only a successful first write publishes changes at their
+committed log positions. Exact lookup and direct impact inspection each use
+a read-pool snapshot, not ranked recall or an access bump. A receipt is not
+proof of current ownership.
 
 ```mermaid
 flowchart LR
@@ -489,6 +516,40 @@ begins, through one shared implementation (`rb-config`), first hit wins:
 
 Detection shells out to git and reads files, so it runs synchronously off the runtime
 to respect the "no blocking I/O on async workers" rule.
+
+**Inspection versus activation.** `init --project` and `doctor --project` share
+this selector and additionally inspect the physical checkout, HEAD tree, index,
+disk and local pin evidence separately. Bounded system-Git plumbing runs without
+caller PATH lookup, lazy fetches or optional writes. Unsupported layouts and
+unavailable evidence remain unknown, not a verified absence. Only `init --project
+--apply --name NAME` may create a missing root identity. It rechecks the snapshot
+before no-replace publication; it does not lock Git or activate a staged name.
+Installation uses the selected project directory or explicit user scope, MCP binds
+at startup, and hooks resolve the host event directory. Check each independently.
+
+**Lost hook acknowledgements.** If a transcript is unavailable, a same-user
+project hook can use the v5 `fold_receipt` capability to look up its original
+summary ID without writing a replacement. The daemon checks the session and
+agent before returning the ID. Only the original read targets are linked;
+later activity waits for a complete summary. With an older daemon or no
+verified receipt, the reservation stays pending. A prompt prepared without
+scratch warns that earlier context cannot be verified.
+
+**Project readiness.** A v5 daemon advertises `project_readiness` on local UDS.
+The operator client verifies private files and kernel peer UID before sending a
+project handshake without identity or cwd. The five-second budget covers connect,
+handshake and one request. No autostart or fallback SQLite open. Server dispatch
+requires a verified same-user peer and project namespace; no HTTP or MCP route.
+The additive request and response require updating exhaustive Rust matches, not
+an upgrade for legacy v5 clients. Missing capability is a compatibility warning.
+
+One read-pool transaction checks the connection's site against metadata and counts
+live project rows by vector presence in the same partition, then model/input stamp.
+Missing takes precedence over stale; pending is their sum. Busy, interrupted or
+inconsistent samples never yield partial counts. The client compares namespace,
+canonical path and device/inode before and after against admission, plus site
+agreement. Mismatches fail without displaying foreign counts. No historical site
+ID is configured; a match does not prove the operator picked the intended profile.
 
 ## Storage layout
 

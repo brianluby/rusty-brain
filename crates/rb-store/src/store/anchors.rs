@@ -177,6 +177,7 @@ impl SqliteStore {
     }
 
     /// The latest observation of each hashed anchor of `memory_id` in `ns`.
+    /// A broken mirror must fail the required path decode, not hide drift or expose another anchor.
     pub fn anchor_observations(
         &self,
         ns: &Namespace,
@@ -188,7 +189,8 @@ impl SqliteStore {
                 "SELECT a.path, a.start_line, a.end_line, o.status, o.current_hash,
                         o.current_range_hash, o.head_commit, o.worktree_clean, o.observed_at
                  FROM anchor_observations o
-                 JOIN memory_anchors a ON a.id = o.anchor_id
+                 LEFT JOIN memory_anchors a ON a.id = o.anchor_id
+                   AND a.namespace = o.namespace AND a.memory_id = o.memory_id
                  WHERE o.namespace = ?1 AND o.memory_id = ?2
                  ORDER BY a.id",
             )

@@ -24,6 +24,57 @@ fn fake_claude_path(dir: &std::path::Path) -> String {
     format!("{}:{}", dir.display(), existing)
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_preserves_user_hooks_without_registering_unproven_prompt_delivery() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let home = root.join("home");
+    let host = root.join("codex");
+    fs::write(&host, "#!/bin/sh\necho codex 0.144.1\n").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        bin()
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", root)
+            .current_dir(&project)
+            .args(args)
+            .assert()
+            .success();
+    };
+    for (base, global) in [(&project, false), (&home, true)] {
+        let path = base.join(".codex/hooks.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user = serde_json::json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"user-linter"}]}]}});
+        let original = user.to_string();
+        fs::write(&path, &original).unwrap();
+        let mut args = vec!["install", "--agents", "codex"];
+        if global {
+            args.push("--global");
+        }
+        args.push("--dry-run");
+        run(&args);
+        args.pop();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        run(&args);
+        run(&args);
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+        let installed = read();
+        assert!(has_user_linter(&installed));
+        assert!(installed["hooks"].get("UserPromptSubmit").is_none());
+        assert!(matches!(
+            rb_config::layout::inspect_groups(&installed, rb_config::layout::CODEX),
+            rb_config::layout::Groups::Target(_)
+        ));
+        args[0] = "uninstall";
+        run(&args);
+        assert_eq!(read(), user);
+    }
+}
 #[test]
 fn dry_run_install_writes_nothing_and_prints_json() {
     let dir = tempfile::tempdir().unwrap();

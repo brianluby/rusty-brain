@@ -16,10 +16,11 @@ path = "src/lib.rs"
 # OFF by default: the default build closure MUST NOT compile or link
 # fastembed/ort/onnxruntime. Enabled in CI only by the `build-local` job
 # and at runtime via `--features local`.
-local = ["dep:fastembed", "dep:hf-hub", "dep:tokio"]
+local = ["dep:fastembed", "dep:hf-hub", "dep:tokio", "dep:libc"]
 
 [dependencies]
-rb-types = { workspace = true }
+libc = { workspace = true, optional = true }
+rb-types = { path = "../rb-types" }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -35,6 +36,8 @@ hf-hub = { version = "0.5", optional = true, default-features = false, features 
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+libc = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 wiremock = { workspace = true }
 

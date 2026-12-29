@@ -687,7 +687,7 @@ fn edge_verb(link_type: rb_types::LinkType, outbound: bool) -> &'static str {
     }
 }
 
-fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.chars().any(char::is_control) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -797,7 +797,17 @@ pub fn render_history(history: &rb_types::MemoryHistory, json: bool) -> String {
                 let anchors = evidence
                     .anchors
                     .iter()
-                    .map(|anchor| terminal_text(&anchor.to_string()).into_owned())
+                    .map(|anchor| {
+                        let mut label = anchor.to_string();
+                        for (name, hash) in
+                            [("file", &anchor.file_hash), ("range", &anchor.range_hash)]
+                        {
+                            if let Some(hash) = hash {
+                                label.push_str(&format!(" {name} sha256:{hash}"));
+                            }
+                        }
+                        terminal_text(&label).into_owned()
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let anchors = if anchors.is_empty() {

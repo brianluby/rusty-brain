@@ -23,6 +23,24 @@ succeeding.
 
 ## Shared capture contract
 
+**Upgrade boundary:** finish sessions and drain retries with the matching old
+hooks before switching. Back up the store and keep the prior binaries and
+owned assets. Upgrade hooks and bridges together, then restart hosts and the
+matching daemon. Do not overlap old and new writers. A v2 scratch file binds
+one adapter, namespace and session, with a separate adapter-specific fold
+receipt. A retained legacy file cannot establish that ownership. On refusal,
+finish with the old installation in isolation or start a fresh session ID;
+never delete pending files to unblock capture. Normal activity expires after
+24 hours, but replay state may be retained for 30 days. To downgrade, drain
+new sessions first, remove only intact owned assets with their installer,
+check for concurrent edits, restore matching tools and restart in fresh
+sessions. Do not replay across generations or replace edited host settings.
+
+Events need a host session and an available absolute project directory, not a
+tool argument. Unresolved, conflicting, delegated or implicit-global events
+continue without capture or injection. Namespace isolation is logical: separate
+security domains need separate protected stores and sockets with OS isolation.
+
 - Hooks continue on handled errors/panics and exit zero. The five-second
   connect/capture timer is cooperative (connection timeout: two seconds), **not
   a whole-process deadline**. Waiting for stdin EOF, synchronous preprocessing,
@@ -173,7 +191,9 @@ preservation, not whether the claimed repair works in a real project.
 
 ## Claude Code (stable)
 
-The lead adapter; fully supported for capture, retrieval, and configuration.
+The lead adapter supports capture, retrieval and configuration. Lifecycle
+fixtures from 2.1.175 and lookup examples from 2.1.332 are not proof of live
+decision delivery or PreCompact timing. Ownership controls are synthetic.
 
 ```bash
 rusty-brain-install install --agents claude-code            # project scope
@@ -219,15 +239,20 @@ installers and skip OMP.
 
 **Lifecycle:**
 
-- A fresh `session_start` marks startup preparation as pending; it starts no hook
-  process. The first `before_agent_start` connects, auto-starts the daemon if
+- A fresh `session_start` asks the hooks binary to bind the session's project
+  without contacting the daemon. It marks startup preparation as pending.
+  Anonymous managers cannot authorize capture. Queued callbacks carry their
+  original namespace and skip on disagreement. There is no registered native
+  compaction callback. The first `before_agent_start` connects, auto-starts the daemon if
   needed, and performs deferred preparation of stable context and prompt-relevant
   memory in one hidden, agent-attributed message under one 600-token budget,
   including the shared untrusted-data framing. Full UUID handles lead to exact
   `get`/`history` detail; previews are not complete claims.
 - Later prompts suppress unchanged stable previews. A changed or unavailable
   current state produces a correction rather than silently treating old text as
-  current. Prepared output is not a host-delivery acknowledgement.
+  current. If the bridge drops a prepared correction, the next prompt warns
+  that earlier previews are unverified. Bridge acceptance is not proof that
+  the host displayed or retained the message.
 - Failed startup preparation retries on the next prompt. Successful empty
   preparation does not keep retrying startup.
 - Cold `--resume` also emits `session_start`. Retained conversation, compaction
@@ -313,8 +338,8 @@ provider billing. See [dated verification evidence](eval/2026-10-16-closeout-ver
 This is lifecycle/detail-access evidence, not universal model-level poisoning
 resistance, generated-answer quality, or a completed N=5 efficacy scorecard.
 
-**Troubleshooting:** run `rusty-brain-install status --agents omp` and
-`rusty-brain doctor` first. Verify the OMP working directory and binary locations.
+**Troubleshooting:** start with a trusted build's `doctor --project` from the
+actual OMP launch directory. Verify the extension and its hooks target there.
 `--no-extensions` disables native discovery; explicitly pass
 `--extension .omp/extensions/rusty-brain.ts` when using it. If OMP ignores the
 asset because of discovery settings or ignore rules, use that explicit path.
@@ -338,8 +363,9 @@ rusty-brain-install install --agents codex --global   # writes ~/.codex/hooks.js
 - Events wired: `SessionStart`, `PostToolUse`, `Stop`, `PreCompact`.
 - Capture — **partial**: shell (`Bash`) tool use and `apply_patch` file edits
   are captured into the per-session scratch, but Codex's native `Stop` stays
-  mapped to canonical `Stop` (a no-op boundary), so the scratch is never
-  folded into a summary. The terminus mapping is fixture-gated: it will not
+  mapped to canonical `Stop` (no fold). `PreCompact` routes to a retaining
+  fold **if delivered**; the fixtures do not establish its timing, an ordinary
+  fold or a terminal event. The terminus mapping is fixture-gated: it will not
   be promoted until a recorded Codex lifecycle fixture proves whether `Stop`
   fires per-turn or per-session
   (`docs/plans/2026-06-26-cross-cli-terminus-mapping.md`).
@@ -356,7 +382,7 @@ rusty-brain-install install --agents codex --global   # writes ~/.codex/hooks.js
   `docs/follow-ups/2026-06-02-codex-apply-patch-capture.md`.
 - Retrieval — **unsupported**: the closest equivalent to Claude's
   `UserPromptSubmit` injection is Codex's `SessionStart` context injection
-  (returned via `hookSpecificOutput.additionalContext`), which is active.
+  (prepared via `hookSpecificOutput.additionalContext`), whose consumption is unproven.
   Native `UserPromptSubmit` payloads parse to `Other` and are not acted on
   until a recorded fixture verifies their shape. There is no prompt-time
   recall for Codex today; do not assume parity.
@@ -366,21 +392,19 @@ rusty-brain-install install --agents codex --global   # writes ~/.codex/hooks.js
 
 ## OpenCode (experimental)
 
-- Capture — **supported** and fixture-backed: `session.created` maps to
-  canonical `SessionStart`, `tool.execute.after` records tool use (including
-  `apply_patch` file edits, with the edited path parsed from the V4A patch
-  text), and `session.idle` maps to canonical `SessionCheckpoint`, which
-  folds the scratch checkpoint-safely (`session.idle` can fire more than once
-  per session).
-- Config — **installer deferred, by decision**: OpenCode loads hooks through a
-  JS/TS plugin in `.opencode/plugins/`, not a JSON hooks block, so
-  rusty-brain's JSON-writing installer would be inert.
-  `rusty-brain-install install --agents opencode` therefore fails closed with
-  `[E_INSTALL_AGENT_DEFERRED]` instead of pretending to install. The adapter
-  itself is fully functional: a plugin that pipes hook payloads to
-  `rusty-brain-hooks --agent opencode` gets capture today. The
-  fixture-recording plugin under `scripts/fixtures/opencode-logger/` shows the
-  wiring; a maintained install path is a follow-on task.
+- Capture — **partial, adapter replay only**. A directory-bound `session.idle`
+  checkpoints accumulated work, retaining it across repeated idle and later
+  edits. Neither deletion nor `session.compacted` authorizes a fold. The 1.17.5
+  logger flattened callbacks; the patch example was derived from CLI output.
+  Missing session or directory metadata cannot be supplied by a tool workdir.
+- Config — **deferred**. The historical logger was explicitly registered, not
+  evidence of standalone discovery. `rusty-brain-install install --agents opencode`
+  reports `[E_INSTALL_AGENT_DEFERRED]` without changing files. The offline
+  [fixture collector](../scripts/fixtures/opencode-logger/README.md) needs a
+  harness sink and is not an installable bridge. Before enabling one, verify
+  project-local load-once, ownership, ordered callbacks, unload and restart
+  for the same version and mode. Until then use deliberate CLI or approved
+  MCP calls. There is no plugin to remove or global install to roll back.
 - Retrieval — **unsupported**: no OpenCode prompt-submission event is mapped;
   there is no recorded fixture proving one exists with a stable shape. No
   injection channel is active for OpenCode.
@@ -451,6 +475,25 @@ claim of native support — the matrix rows above stay authoritative.
 
 ## Validation
 
+**Offline decision handoff** (no host or model required):
+
+```bash
+cargo build --locked --offline -p rusty-brain -p rb-hooks -p rb-install
+bun crates/rb-install/tests/cross_agent_handoff.ts target/debug/rusty-brain target/debug/rusty-brain-hooks target/debug/rusty-brain-install
+```
+
+Use sibling artifacts from one build. The harness uses an isolated daemon,
+Git checkouts, the actual installed OMP asset and synthetic callbacks, not
+live host discovery. It checks explicit MCP creation of A, a reported OMP
+read and dependent summary S, explicit CLI replacement by B, history and
+impact inspection, the warning on S, and a second project that sees neither.
+The result distinguishes **client interoperability** from **native parity**.
+Codex and OpenCode replay does not qualify native lookup attribution or prompt
+injection. A missing `decision` command or missing `agent_decisions` or `anchors`
+capability requires a matching upgrade and restart. Do not use ranked recall
+as a substitute. Full MCP requires `RB_MCP_FULL_TOOLSET=1` or `true` (case
+insensitive) and separate host approval. Six tools are advertised by default.
+
 ```bash
 cargo test -p rb-agents -p rb-hooks -p rb-install
 scripts/memory-scorecard.sh --self-test
@@ -464,13 +507,17 @@ sh scripts/memory-scorecard.test.sh                     # agent-targeting functi
 
 ## Troubleshooting
 
-**Hooks don't seem to fire.** Run `rusty-brain-install status` — it reports,
-per CLI, whether the CLI was detected and whether our sentinel-marked hook
-block is present in its config. Reinstall with
-`rusty-brain-install install --agents <id>` (add `--global` for the per-user
-config). Hooks are fail-open: a broken hook degrades silently rather than
-blocking the agent, so a misconfigured binary path looks like "nothing
-happens".
+**Hooks don't seem to fire.** Use a trusted current CLI by absolute path and
+run `doctor --project` in each actual launch directory before using installer
+status (which can execute discovered binaries). Check the Git root separately:
+OMP discovery is cwd-local, and other project and user hooks can overlap.
+`binary_skew` means different files, not a known version order. The same version
+string can identify builds with different commands. `group_drift` means a
+managed hook group is incomplete or changed; `absent` under OMP means no asset
+there. A matching file is not delivery. Check `RB_OMP_HOOKS_BIN`, the actual
+MCP launch environment, tool registration and permissions separately. Review
+the installation with trusted tools before reinstalling. Restart clients after
+any change. Hooks fail open, so an ordinary host exit cannot prove capture.
 
 **`[E_INSTALL_AGENT_DEFERRED]` when installing OpenCode.** Expected: OpenCode
 needs a JS/TS plugin and has no persistent installer. The fixture under
@@ -506,12 +553,17 @@ superseded, archived or marked wrong, the summary comes up in
 - **Injected:** whole memory entries in prepared context. Fetched entries
   cut by the token budget are not counted. Preparation is not evidence of
   host acknowledgement, attention, or causal use.
-- **Recalled:** every memory returned by a rusty-brain `recall`, `get` or
-  `context` tool call, when the harness reports tool results to hooks. A
-  harness that does not simply contributes no recalled entries; the read set
-  is a lower bound, never a guess. OMP forwards only complete, successful
-  lookup text blocks (256 KiB cap) to the local hook, without query arguments.
-  No inference from shell text, requested IDs, failures or quoted IDs.
+- **Recalled:** records returned by `recall`, `get`, `context` or an available
+  `decision_get`, only when a qualified Claude Code or OMP callback reports
+  a complete successful result. Codex and OpenCode lookups are unverified. A
+  harness that does not report them contributes no recalled entries. OMP
+  forwards bounded text blocks and any structured view to the local hook,
+  without query arguments. The 256 KiB lookup cap applies to the complete
+  response, not to each view separately. No inference from shell text,
+  requested IDs, failures or quoted IDs.
+- **Selection:** scratch keeps up to 500 distinct IDs. An explicit lookup
+  upgrades an injected ID to recalled; later injections never downgrade it.
+  Recalled entries take priority, then the most recently surfaced.
 - **At session end:** the summary is linked to at most 50 of them, recalled
   before injected and the most recently surfaced first. A memory that can no
   longer be linked (archived since, for one) is skipped. The summary's text is
@@ -543,4 +595,38 @@ superseded, archived or marked wrong, the summary comes up in
   summary ID and read-order counter for a settled fold until the 30-day
   request-ID window expires. The counter keeps concurrent reads ordered
   without retaining old read IDs, commands or delivery data.
+
+### Following a named decision across sessions
+
+Restart the MCP server with `RB_MCP_FULL_TOOLSET=1` to use `decision_get`,
+`decision_write` and `decision_impact`. Host approval may still be required.
+Reinstall the project-local OMP extension after upgrading the hooks. The CLI
+also supports `rusty-brain decision get database/production`, but shell output
+is not a reported MCP lookup.
+
+Claude Code's `PostToolUse` JSON text and OMP's `tool_result` text blocks
+(with or without a structured view) can attribute `decision_get`. Only the
+`available` holder's UUID counts, even when `contested` is true. The result
+and holder must agree on the normalized key and every reported JSON view
+must agree. Missing, restricted, malformed, oversized, truncated or conflicting
+results count as no read. Neither receipts (including replays), conflicts,
+`history` nor `decision_impact` identify a decision the session read. These
+callbacks alone create no summary, confirmation, curation or keyed write.
+
+For example, if a lookup returns **A** for `database/production` and the
+session does substantive work, its summary **S** can link to **A** with
+`derived_from`. A transcript `Correction:` may create a separate, unkeyed
+fact; it neither disputes nor replaces **A** automatically. Record a dispute
+explicitly with `link` and inspect its direction and reason in `history(A)`.
+To replace **A**, supply its UUID as `supersedes` with a new request ID,
+claim, rationale and file evidence. If another writer wins, re-read the key
+rather than retrying as a create. After **B** replaces **A**, a fresh lookup
+returns **B**, `history(A)` preserves **A**'s rationale and recorded hashes,
+and `decision_impact(A)` can show **S** pending review. **S** still points
+to **A**, never automatically to **B**. Recorded hashes do not establish
+freshness, and an agent-authored decision remains agent-attested.
+
+The offline Claude and OMP lifecycle fixtures exercise opposite CLI/MCP
+writer roles with disposable stores. These are synthetic callbacks, not
+proof of host delivery, model attention or use.
 

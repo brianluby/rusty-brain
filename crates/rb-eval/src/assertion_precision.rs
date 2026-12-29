@@ -1,14 +1,15 @@
 //! Assertion-grade, no-judge retrieval precision over fixed local beliefs.
 //! Uses the production engine and SQLite bridge; never reconstructs retrieval.
 use crate::backend::{SqliteBackend, EVAL_DIM};
+use crate::evidence::{Counted, Request, Run};
 use rb_embed::DeterministicProvider;
 use rb_engine::{MemoryBackend, MemoryEngine, Provenance, RememberInput};
-use rb_types::{LinkType, MemoryId, MemoryLink, MemoryType, Namespace, RecallFilter};
+use rb_types::{LinkType, MemoryId, MemoryLink, MemoryType, Namespace};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-const FIXTURE: &str = include_str!("../fixtures/assertion_precision.json");
+pub(crate) const FIXTURE: &str = include_str!("../fixtures/assertion_precision.json");
 const REQUIRED_GATE_CASES: [&str; 3] =
     ["supersede-chain", "five-slot-budget", "namespace-selection"];
 
@@ -132,6 +133,10 @@ pub struct PrecisionReport {
 /// within one case share the store. Only the clock and fixture identities are pinned;
 /// fusion weights, score floor, metadata filter and candidate assembly stay default.
 pub async fn run_committed() -> anyhow::Result<PrecisionReport> {
+    replay_into(&mut Run::default()).await
+}
+
+pub(crate) async fn replay_into(run: &mut Run) -> anyhow::Result<PrecisionReport> {
     let fixture: Fixture = serde_json::from_str(FIXTURE)?;
     anyhow::ensure!(
         fixture.schema_version == 2,
@@ -158,10 +163,17 @@ pub async fn run_committed() -> anyhow::Result<PrecisionReport> {
     for case in fixture.cases {
         let engine = MemoryEngine::new(
             SqliteBackend::in_memory(EVAL_DIM)?,
-            DeterministicProvider::new(EVAL_DIM),
+            Counted::new(DeterministicProvider::new(EVAL_DIM), |_| 0),
             Namespace::parse_db_string(&case.namespace)?,
         )
         .with_fixed_now(fixture.clock);
+        let engine = run.configure(engine);
+        let allowed = run.scope(
+            case.memories
+                .iter()
+                .filter(|m| m.namespace == case.namespace)
+                .map(|m| &m.id),
+        );
         for belief in case.memories {
             let (mut note, vector) = engine
                 .compose_note(RememberInput {
@@ -207,33 +219,25 @@ pub async fn run_committed() -> anyhow::Result<PrecisionReport> {
             engine.backend().supersede_for_eval(&old, &new)?;
         }
         let mut queries = Vec::new();
-        for query in case.queries {
-            let outcome = engine
-                .recall_with_status(&query.query, query.limit, &RecallFilter::default())
-                .await?;
-            anyhow::ensure!(
-                !outcome.degraded,
-                "unexpected degraded recall in {}",
-                case.id
-            );
-            let returned_ids: Vec<MemoryId> = outcome
-                .results
-                .iter()
-                .map(|r| r.memory.id.clone())
-                .collect();
+        for (ordinal, query) in case.queries.into_iter().enumerate() {
+            let request = Request {
+                case: &case.id,
+                ordinal,
+                allowed: &allowed,
+                query: &query.query,
+                limit: query.limit,
+                expected: &query.expected_ids,
+                forbidden: &[],
+                contested: &[],
+            };
+            let before = run.start(&engine);
+            let observed = run.recall(&engine, request, None, before).await?;
+            let returned_ids: Vec<_> = observed.rows.iter().map(|r| r.id.clone()).collect();
             queries.push(QueryReport {
                 query: query.query,
                 limit: query.limit,
                 assertion: assert_exact_ids(&query.expected_ids, &returned_ids),
-                returned_evidence: outcome
-                    .results
-                    .into_iter()
-                    .map(|r| ReturnedEvidence {
-                        id: r.memory.id,
-                        score: r.score,
-                        channels: r.channels,
-                    })
-                    .collect(),
+                returned_evidence: observed.rows,
             });
         }
         let passed = !queries.is_empty() && queries.iter().all(|q| q.assertion.passed);
@@ -263,7 +267,7 @@ pub async fn run_committed() -> anyhow::Result<PrecisionReport> {
         limits: vec![
             "Authored finite corpus, not semantic generalization or agent task success.".into(),
             "No daemon transport, capture hooks, auto-link generation, or concurrency coverage.".into(),
-            "Five-slot retrieval budget only; hook rendering and its 200-character projection are not exercised.".into(),
+            "Five-slot retrieval only; the separate retrieval-evidence replay checks the 80-character hook projection.".into(),
             "Namespace selection is not an authorization guarantee.".into(),
             "Non-required cases remain scored and visible as capability evidence; they cannot be averaged into or silently weaken the required gate.".into(),
         ],

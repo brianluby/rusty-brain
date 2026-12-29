@@ -88,11 +88,40 @@ fn collect_anchor_filters(
     file.into_iter().chain(commit).chain(symbol).collect()
 }
 
+/// Run project commands before logging, pin acceptance, or client setup. These
+/// inspect the invocation directory, not a caller-supplied resolved namespace.
+pub fn project_command(cli: &Cli) -> Option<anyhow::Result<()>> {
+    let doctor = match cli.command {
+        Command::Doctor { project: true } => true,
+        Command::Init { project: true, .. } => false,
+        _ => return None,
+    };
+    if cli.accept_namespace_override {
+        return Some(Err(anyhow::anyhow!(
+            "project inspection cannot accept a namespace override"
+        )));
+    }
+    Some(if doctor {
+        crate::doctor::project::run(cli)
+    } else {
+        crate::project_init::run(cli)
+    })
+}
+
 /// Execute the parsed CLI with a pre-resolved `namespace` (resolved OFF the
 /// async runtime by `main`, since detection shells out to git and reads files).
 /// `serve` blocks until Ctrl-C; client commands connect (auto-starting the
 /// daemon), issue one request, print to stdout, and return.
 pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()> {
+    if matches!(
+        cli.command,
+        Command::Init { project: true, .. } | Command::Doctor { project: true }
+    ) {
+        return tokio::task::spawn_blocking(move || project_command(&cli))
+            .await
+            .map_err(|_| anyhow::anyhow!("project inspection interrupted"))?
+            .context("expected a project command")?;
+    }
     // One resolution for every subcommand: env > ~/.config/rusty-brain/
     // config.toml > defaults (C1). A malformed config file fails closed here
     // with the file path in the message; unknown keys only warn.
@@ -108,6 +137,20 @@ pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()>
     );
 
     match cli.command {
+        Command::Decision { command } => {
+            let request = crate::decision::prepare(command).await?;
+            let mut daemon = client::connect_or_start(
+                &socket_path,
+                &db_path,
+                namespace,
+                std::env::current_exe()?,
+                Some(client::client_identity("cli")),
+                startup_timeout,
+            )
+            .await
+            .context("connecting to daemon")?;
+            crate::decision::execute(&mut daemon, request, cli.json).await
+        }
         Command::Serve {
             jobs_config,
             accept_model_change,
@@ -218,7 +261,7 @@ pub async fn run(cli: Cli, namespace: rb_types::Namespace) -> anyhow::Result<()>
         }
         // Doctor diagnoses the system AS IT IS: it must not auto-start the
         // daemon (run_client would), so it is dispatched before it.
-        Command::Doctor => {
+        Command::Doctor { .. } => {
             crate::doctor::run_doctor(
                 &socket_path,
                 &db_path,
@@ -275,15 +318,21 @@ async fn run_client(
     {
         anyhow::bail!("choices --conflicts requires a project namespace");
     }
-    let self_exe = std::env::current_exe().context("locating own executable")?;
     let started = std::time::Instant::now();
-    let verify_limit = match &command {
+    let (verify_limit, no_autostart) = match &command {
         Command::Anchors {
-            command: crate::cli::AnchorsCommand::Verify { time_limit_ms },
-        } => time_limit_ms
-            .map(std::time::Duration::from_millis)
-            .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
-        _ => std::time::Duration::MAX,
+            command:
+                crate::cli::AnchorsCommand::Verify {
+                    time_limit_ms,
+                    no_autostart,
+                },
+        } => (
+            time_limit_ms
+                .map(std::time::Duration::from_millis)
+                .unwrap_or(crate::anchors::DEFAULT_TIME_LIMIT),
+            *no_autostart,
+        ),
+        _ => (std::time::Duration::MAX, false),
     };
     if verify_limit.is_zero() {
         let report = crate::anchors::VerifyReport {
@@ -293,21 +342,38 @@ async fn run_client(
         println!("{}", crate::anchors::render(&report, json));
         return Ok(());
     }
-    let mut client = client::connect_or_start(
-        socket_path,
-        db_path,
-        namespace.clone(),
-        self_exe,
-        Some(client::client_identity("cli")),
-        startup_timeout.min(verify_limit),
-    )
-    .await
+    let timeout = startup_timeout.min(verify_limit);
+    let identity = Some(client::client_identity("cli"));
+    let mut client = if no_autostart {
+        tokio::time::timeout(
+            timeout,
+            rb_proto::Client::connect_with_identity(socket_path, namespace.clone(), identity),
+        )
+        .await
+        .context("deadline connecting to daemon")?
+    } else {
+        let self_exe = std::env::current_exe().context("locating own executable")?;
+        client::connect_or_start(
+            socket_path,
+            db_path,
+            namespace.clone(),
+            self_exe,
+            identity,
+            timeout,
+        )
+        .await
+    }
     .context("connecting to daemon")?;
 
     match command {
         Command::Serve { .. } => anyhow::bail!("internal: serve must be handled before run_client"),
         Command::Mcp => anyhow::bail!("internal: mcp must be handled before run_client"),
-        Command::Doctor => anyhow::bail!("internal: doctor must be handled before run_client"),
+        Command::Doctor { .. } => {
+            anyhow::bail!("internal: doctor must be handled before run_client")
+        }
+        Command::Decision { .. } => {
+            anyhow::bail!("internal: decision must be prepared before connecting")
+        }
         Command::Init {
             yes,
             dry_run,
@@ -316,6 +382,7 @@ async fn run_client(
             importance,
             undo,
             list_batches,
+            ..
         } => {
             if list_batches {
                 let batches = import::list_batches(db_path);
