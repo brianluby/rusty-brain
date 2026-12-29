@@ -20,7 +20,7 @@ local = ["dep:fastembed", "dep:hf-hub", "dep:tokio", "dep:libc"]
 
 [dependencies]
 libc = { workspace = true, optional = true }
-rb-types = { path = "../rb-types" }
+rb-types = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
