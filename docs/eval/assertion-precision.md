@@ -195,6 +195,38 @@ and list receipts, not the prompt. This checks the returned context, not host
 consumption or an agent's answer or patch. The second command checks sanitized
 replay data, not real host behavior.
 
+## Milestone 2 closeout
+
+The [trace contract](../../openspec/specs/retrieval-evidence-tracing/spec.md)
+explains what was measured. The [qualification](../../openspec/specs/query-evidence-qualification/spec.md)
+and [graph](../../openspec/specs/bounded-graph-evidence/spec.md) criteria describe
+what a candidate must demonstrate, not what the shipped engine guarantees.
+
+**Keep one-hop Linear.** No experimental strategy met all promotion gates.
+The required regressions passed on stock Linear (4/4 recorded, 3/3 deterministic),
+but all five diagnostic cases still failed across six ranked questions.
+
+- [M2.1 — Trace parity](#milestone-21-paired-development-evidence). Ordinary and
+  traced Linear agreed on all 14 phases. All 29 served IDs reached fresh frames,
+  but previews cut two labeled phrases short. Preparation does not establish
+  host consumption or answer quality.
+- [M2.2 — Reject query qualification](#milestone-22-query-evidence-qualification).
+  Joint corrected all five targeted questions, not the two-hop miss. It retained
+  every contrast positive but returned extra IDs: only 38/46 development and
+  25/34 confirmation turns were exact. Three development turns added backend
+  calls where none were allowed. Only 3/4 intended confirmation controls were
+  vector-only; a revised rule needs fresh independent confirmation.
+- [M2.3 — Reject two-hop admission](#milestone-23-bounded-graph-evidence).
+  Unlike stock Linear, the trials discovered ID 8, but none established enough
+  support to serve or credit it. Graph admission preserved semantic scores,
+  but those splits do not test reachability. Even within the one-extra-request allowance,
+  excluded links increased SQLite work and controlled fanout exceeded latency limits.
+
+Joint and the combined strategy each lost more than 0.01 on every semantic
+metric on both splits, fell below 0.80 holdout recall@5 and exceeded the 10%
+paired latency allowance. The quality losses alone rule both out. Holdout
+results are aggregate only; local timings are not service guarantees.
+
 ## Milestone 2.1: paired development evidence
 
 ```sh
@@ -205,7 +237,7 @@ cargo test --offline --locked -p rb-hooks --bin rusty-brain-hooks -- fresh_repla
 
 The first command writes a versioned JSON side report to stdout. It takes **no arguments**. Only the three reviewed development hashes above are accepted; no database, alternate recording, input text or holdout selector. The `run` timestamp identifies the invocation, not the fixed fixture clock. Join by suite, case, zero-based ordinal and fixture ID. This is not a production tracing interface. Errors exit 2 without a partial report. A completed comparison exits 0 even when capability diagnostics miss. Use the existing required gates as well.
 
-Each arm starts from fresh SQLite stores; questions in one case share a store. The requested strategy is checked against the rank dispatch and observer receipt. The stock semantic gate accepts ordinary Linear, not detailed observation. M2.2 runs qualification separately; graph and combined strategies remain unavailable, not aliases for baseline. Traces contain channel positions (zero-based), actual weighted terms, source factors, order, effective thresholds where evaluated, disposition and accepted credit. `null` means unobserved, not zero. `not_retrieved` is separate from a floor rejection. Independent recorded-suite probes cost six embedding calls and 16 backend operations **per arm**, outside the ranked calls; they never count as traversal. Backend counts are bridge operations, not SQL statement counts.
+Each arm starts from fresh SQLite stores; questions in one case share a store. The requested strategy is checked against the rank dispatch and observer receipt. The stock semantic gate accepts ordinary Linear, not detailed observation. `retrieval-evidence` compares only ordinary and instrumented Linear. Use `query-qualification` for qualification trials and `bounded-graph` for graph and combined trials. Traces contain channel positions (zero-based), actual weighted terms, source factors, order, effective thresholds where evaluated, disposition and accepted credit. `null` means unobserved, not zero. `not_retrieved` is separate from a floor rejection. Independent recorded-suite probes cost six embedding calls and 16 backend operations **per arm**, outside the ranked calls; they never count as traversal. Backend counts are bridge operations, not SQL statement counts.
 
 ### Development observations
 
@@ -216,7 +248,7 @@ Against the unchanged Milestone 1 inputs, all 14 phases agreed between ordinary 
 | Recorded MiniLM | 4 of 4 / 0 of 2 | 1 / 1 / 1 | 1 | 6 / 60 / 10 | 10 / 8 |
 | Deterministic | 3 of 3 / 0 of 3 | 0 / 9 / 0 | 1 | 7 / 68 / 19 | 19 / 19 |
 
-Forbidden is a subset of extra. One recorded phase is explicit history (one backend operation, no scoring, embedding, preparation or credit). Across the two suites, 37 candidate observations ended in 29 served, two below-floor and six scored but not tested against the floor after slots filled. For the six diagnostic questions all 17 observed rows agreed with the discovery reconstruction within 0.000001 for each applicable distance, weighted channel term, raw and adjusted score and floor. All six top bars were 0.176. The recorded resolution ending in 8 was absent at discovery: requested depth one, separate probe depth two. Its proposed 0.136 versus 0.144 floor remains **counterfactual**, not a measured rejection.
+Forbidden is a subset of extra. One recorded phase is explicit history (one backend operation, no scoring, embedding, preparation or credit). Across the two suites, 37 candidate observations ended in 29 served, two below-floor and six scored but not tested against the floor after slots filled. For the six diagnostic questions all 17 observed rows agreed with the discovery reconstruction within 0.000001 for each applicable distance, weighted channel term, raw and adjusted score and floor. All six top bars were 0.176. The recorded resolution ending in 8 was absent at discovery: requested depth one, separate probe depth two. Its 0.136 score versus a 0.144 floor was a prediction in M2.1, not a rejection by stock Linear. [M2.3 measured both](#what-the-path-established) in a separate trial.
 
 `renderer` is direct admission; `hook` is fresh-turn preparation with no prior ledger or working directory. Both use the shared 600-token frame. No whole row was dropped here, but the 80-character preview cut off the complete `unbounded queue` phrase (recorded 3) and the end of `do not enable automatic retries for payment writes` (recorded 12). Both disputed IDs retained their warning. `visible_facts` is a conservative check for the complete labeled phrase on that ID's own line, **not** a relevance verdict or proof a host read it. Separate offline hook tests compare actual final frames, including refusal notices and a previously covered result suppressed until a changed anchor restores it first with a stale warning.
 

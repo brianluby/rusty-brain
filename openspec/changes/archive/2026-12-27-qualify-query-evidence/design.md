@@ -2,7 +2,7 @@
 
 ## Context
 
-See [the measured development baseline](../trace-retrieval-evidence/design.md) for exact IDs, replay commands and limits. The selected failures are not equivalent:
+See [the measured development baseline](../2026-12-27-trace-retrieval-evidence/design.md) for exact IDs, replay commands and limits. The selected failures are not equivalent:
 
 - Region: the only note mentions deployment but answers an endpoint question. Rank-zero lexical evidence plus priors alone would score .336; the recorded vector plus priors alone would score .215442. Either clears .176. Requiring two channels would still admit it.
 - Environment: development beats production .373431 to .356963 because the deterministic vector advantage exceeds the reciprocal lexical rank gap. Removing that vector still leaves the wrong note above its floor. A higher cutoff or top-one truncation cannot recover the expected singleton.
