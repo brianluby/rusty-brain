@@ -77,10 +77,11 @@ If only publication failed, use **Re-run failed jobs** to reuse the tested
 archives. A rebuild may produce different bytes. The publisher uploads missing
 assets only, refuses conflicting or unverifiable digests, and never replaces
 an asset. It checks the tag against the tested commit before uploading and
-again before publishing a new draft. Existing drafts stay drafts and existing
-prerelease status and notes are preserved. After an interrupted draft creation,
-verify all three archives, checksums and attestations before publishing the
-completed draft manually. Do not move a tag while a run or draft still uses it.
+again before publishing a new draft. Existing prerelease status and notes are
+preserved. For an existing draft, the job reports failure even after all assets
+are verified: the draft is still unpublished. Verify all three archives,
+checksums and attestations, then publish the draft manually. Do not move a tag
+while a run or draft still uses it.
 
 If the source needs correction and there is no release or draft for the tag,
 wait for all runs to stop, delete the failed remote tag, recreate it at the

@@ -8,7 +8,8 @@
 # - GITHUB_SHA must match the commit behind the tag, including on retries.
 # - Existing release (draft or published): the tag must still exist; metadata,
 #   notes, prerelease and draft status are left untouched; only assets missing
-#   by name are uploaded, to that exact release ID.
+#   by name are uploaded, to that exact release ID. A recovered draft exits
+#   nonzero because it still needs manual publication.
 # - A same-name asset is accepted only when its GitHub sha256 digest matches
 #   the local file; any mismatch, incomplete upload or missing digest fails
 #   before anything is written.
@@ -66,6 +67,8 @@ if [ "$count" = 0 ]; then
     || die "could not verify new draft for $tag"
 fi
 
+is_draft="$(jq -r '.[0].draft | if type == "boolean" then . else error("expected boolean") end' <<<"$matches" 2>/dev/null)" \
+  || die "invalid draft status for $tag; refusing to upload"
 release_id="$(jq -r '.[0].id' <<<"$matches")"
 upload_url="$(jq -r '.[0].upload_url // "" | sub("\\{.*$"; "")' <<<"$matches")"
 case "$release_id" in ''|*[!0-9]*) die "release for $tag has no valid id" ;; esac
@@ -89,32 +92,27 @@ for f in "$@"; do
   [ "$state" = uploaded ] || die "$name is in state $state on release $tag; inspect it manually"
   remote="$(jq -r '.digest // empty' <<<"$existing")"
   [ -n "$remote" ] || die "$name has no digest on release $tag; cannot prove it matches"
-  local_digest="sha256:$(sha256sum -- "$f" | cut -d' ' -f1)"
+  local_digest="sha256:$(sha256sum < "$f" | cut -d' ' -f1)"
   # Rebuilt archives are not byte-reproducible, so a full workflow rerun conflicts with what was published.
   [ "$remote" = "$local_digest" ] || die "$name already exists with different content on release $tag. \
 If this is a rerun, use 'Re-run failed jobs' so the original build artifacts are published; never replace a published asset."
   echo "Keeping $name (digest matches)."
 done
 
-if [ "$count" = 1 ] && [ "$(jq -r '.[0].draft' <<<"$matches")" = true ]; then
-  echo "Release $tag is a draft; leaving its draft status unchanged."
+if [ ${#missing[@]} -gt 0 ]; then
+  echo "Uploading ${#missing[@]} missing asset(s) to release $tag (id $release_id)."
+  for f in "${missing[@]}"; do
+    name="$(basename -- "$f")"
+    encoded="$(jq -rn --arg n "$name" '$n | @uri')"
+    local_digest="sha256:$(sha256sum < "$f" | cut -d' ' -f1)"
+    # POST to the inspected release ID never replaces: a same-name asset (e.g. a concurrent upload) is a 422.
+    uploaded="$(gh api --method POST -H "Content-Type: application/octet-stream" --input "$f" \
+      "$upload_url?name=$encoded")" || die "upload of $f to release $release_id failed"
+    jq -e --arg name "$name" --arg digest "$local_digest" \
+      '.name == $name and .state == "uploaded" and .digest == $digest' <<<"$uploaded" >/dev/null \
+      || die "could not verify upload of $name"
+  done
 fi
-if [ ${#missing[@]} -eq 0 ]; then
-  echo "Release $tag already has every asset; nothing to publish."
-  exit 0
-fi
-echo "Uploading ${#missing[@]} missing asset(s) to existing release $tag (id $release_id)."
-for f in "${missing[@]}"; do
-  name="$(basename -- "$f")"
-  encoded="$(jq -rn --arg n "$name" '$n | @uri')"
-  local_digest="sha256:$(sha256sum -- "$f" | cut -d' ' -f1)"
-  # POST to the inspected release ID never replaces: a same-name asset (e.g. a concurrent upload) is a 422.
-  uploaded="$(gh api --method POST -H "Content-Type: application/octet-stream" --input "$f" \
-    "$upload_url?name=$encoded")" || die "upload of $f to release $release_id failed"
-  jq -e --arg name "$name" --arg digest "$local_digest" \
-    '.name == $name and .state == "uploaded" and .digest == $digest' <<<"$uploaded" >/dev/null \
-    || die "could not verify upload of $name"
-done
 
 # Only the invocation that created this draft may publish it.
 if [ "$count" = 0 ]; then
@@ -122,4 +120,6 @@ if [ "$count" = 0 ]; then
   gh api --method PATCH "repos/$repo/releases/$release_id" -F draft=false | \
     jq -e --arg tag "$tag" --argjson id "$release_id" '.id == $id and .tag_name == $tag and .draft == false' >/dev/null \
     || die "could not confirm publication of release $release_id"
+elif [ "$is_draft" = true ]; then
+  die "draft $tag (release $release_id) remains unpublished; verify the archives, checksums and attestations, then publish manually."
 fi

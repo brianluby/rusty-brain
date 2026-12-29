@@ -27,12 +27,12 @@ case "$*" in
     echo '{"id":7,"tag_name":"v1.2.3","draft":false}' ;;
   "api --paginate --slurp repos/o/r/releases/7/assets?per_page=100")
     printf '%s' "$MOCK_ASSETS" ;;
-  "api --method POST -H Content-Type: application/octet-stream --input dist/"*" https://uploads.github.com/repos/o/r/releases/7/assets?name="*)
+  "api --method POST -H Content-Type: application/octet-stream --input "*" https://uploads.github.com/repos/o/r/releases/7/assets?name="*)
     if [ -n "${MOCK_WRITE_FAIL:-}" ]; then echo "$MOCK_WRITE_FAIL" >&2; exit 1; fi
     if [ -n "${MOCK_UPLOAD:-}" ]; then echo "$MOCK_UPLOAD"; exit 0; fi
     file="$7"
     printf '{"name":"%s","state":"uploaded","digest":"sha256:%s"}\n' \
-      "${file##*/}" "$(sha256sum "$file" | cut -d' ' -f1)" ;;
+      "${file##*/}" "$(sha256sum < "$file" | cut -d' ' -f1)" ;;
   *) echo "mock: unexpected gh call: $*" >&2; exit 98 ;;
 esac
 MOCK
@@ -109,6 +109,14 @@ for bad in '' '{}' '[]' '[{}]' 'null' '[[{}]]' '[[null]]' '[[{"tag_name":""}]]';
   expect_no_writes malformed-listing
 done
 
+# An unknown publication state must not be treated as a published release.
+for field in '' '"draft":null,' '"draft":"false",' '"draft":0,'; do
+  releases "{\"id\":7,\"tag_name\":\"v1.2.3\",${field}$U}"
+  assets ''
+  expect_err invalid-draft 'invalid draft status'
+  expect_no_writes invalid-draft
+done
+
 # 4. Existing release with every asset already published identically: read-only no-op.
 releases "$EXISTING"
 assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset b.tar.gz uploaded "\"$B\""),$(asset SHA256SUMS uploaded "\"$S\"")"
@@ -121,14 +129,28 @@ for err in 'HTTP 404: Not Found' 'HTTP 401: Bad credentials'; do
   expect_calls tag-missing "$LIST" "$TAG"
 done
 
-# 6. Partial publication on a draft: upload only what is missing, bound to the inspected release ID.
+# 6. Recover missing assets but never signal publication of a pre-existing draft.
 releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":true,$U}"
+manual='draft v1.2.3 (release 7) remains unpublished'
+assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset b.tar.gz uploaded "\"$B\""),$(asset SHA256SUMS uploaded "\"$S\"")"
+expect_err complete-draft "$manual"
+expect_calls complete-draft "$LIST" "$TAG" "$ASSETS"
 assets "$(asset a.tar.gz uploaded "\"$A\""),$(asset unrelated.txt uploaded "\"$OTHER\"")"
-expect_ok partial
+expect_err partial "$manual"
 expect_calls partial "$LIST" "$TAG" "$ASSETS" "$(put b.tar.gz)" "$(put SHA256SUMS)"
 releases "{\"id\":7,\"tag_name\":\"v1.2.3\",\"draft\":false,\"prerelease\":true,$U}"
 expect_ok prerelease
 expect_calls prerelease "$LIST" "$TAG" "$ASSETS" "$(put b.tar.gz)" "$(put SHA256SUMS)"
+
+# GNU sha256sum escapes backslashes in paths. Check both an existing and a new asset.
+releases "$EXISTING"
+assets "$(asset a.tar.gz uploaded "\"$A\"")"
+cp -R "$WORKDIR/dist" "$WORKDIR/stage\\local"
+: > "$WORKDIR/calls"
+(cd "$WORKDIR" && "$SCRIPT" --repo o/r --tag v1.2.3 'stage\local/a.tar.gz' 'stage\local/b.tar.gz') \
+  > "$WORKDIR/out" 2>&1 || fail escaped-path
+expect_calls escaped-path "$LIST" "$TAG" "$ASSETS" \
+  "api --method POST -H Content-Type: application/octet-stream --input stage\\local/b.tar.gz ${UPLOAD}b.tar.gz"
 
 # 7. Same-name asset with different content, even after a missing one: fail before any write.
 releases "$EXISTING"

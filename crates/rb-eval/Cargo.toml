@@ -37,9 +37,7 @@ rb-search = { workspace = true }
 rb-embed = { workspace = true }
 rb-types = { workspace = true }
 rb-tokens = { workspace = true }
-rb-daemon = { workspace = true }
 rb-proto = { workspace = true }
-rb-mcp = { workspace = true }
 rb-redact = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -62,6 +60,8 @@ fake = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+rb-daemon = { workspace = true }
+rb-mcp = { workspace = true }
 # The scale harness is an example target so its high-throughput fixture loader
 # cannot enable `bench-utils` in normal workspace or release builds.
 rb-store = { workspace = true, features = ["bench-utils"] }
