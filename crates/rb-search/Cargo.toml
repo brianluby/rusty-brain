@@ -15,7 +15,7 @@ path = "src/lib.rs"
 eval-trace = ["dep:serde"]
 
 [dependencies]
-rb-types = { path = "../rb-types" }
+rb-types = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true, optional = true }
 

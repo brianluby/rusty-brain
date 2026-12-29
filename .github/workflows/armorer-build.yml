@@ -1,0 +1,15 @@
+name: Armorer unsigned build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: armorer-build-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: brianluby/armorer-workflows/.github/workflows/rust-build.yml@70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb

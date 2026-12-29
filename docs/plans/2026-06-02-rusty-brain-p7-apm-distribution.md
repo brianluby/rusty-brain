@@ -764,7 +764,7 @@ dependencies:
     fn validate_rejects_a_literal_secret() {
         let bad = GOOD.replace(
             "version: 0.1.0",
-            "version: 0.1.0\nenv:\n  VOYAGE_API_KEY: voy-abcdef0123456789abcdef",
+            "version: 0.1.0\nenv:\n  VOYAGE_API_KEY: voy-example-only",
         );
         let err = validate(&bad).unwrap_err();
         assert!(matches!(err, ValidationError::EmbeddedSecret { .. }), "{err}");
@@ -1487,7 +1487,7 @@ mod cli_integration {
         // A literal secret => validation failure => non-zero exit.
         std::fs::write(
             &bad,
-            "name: rusty-brain\nenv:\n  VOYAGE_API_KEY: voy-abcdef0123456789\ndependencies:\n  mcp:\n    - name: rusty-brain\n      registry: false\n      transport: stdio\n      command: rusty-brain\n      args: [\"mcp\"]\n",
+            "name: rusty-brain\nenv:\n  VOYAGE_API_KEY: voy-example-only\ndependencies:\n  mcp:\n    - name: rusty-brain\n      registry: false\n      transport: stdio\n      command: rusty-brain\n      args: [\"mcp\"]\n",
         )
         .unwrap();
         bin()

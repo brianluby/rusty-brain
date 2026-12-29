@@ -113,9 +113,10 @@ counts = '''sampled hit empty error timeout unknown judged unjudged relevant not
             unknown_capture corrections leaks unknown_safety prep_within prep_zero prep_over
             prep_unknown timed_within timed_over time_unknown'''.split()
 worksheet = dict(
-    schema_version=1, cohort='initial', estimator='host_tokens',
+    schema_version=1, cohort='initial',
     frozen_at_utc='2030-02-28T00:00:00Z', assessed_at_utc='2030-02-28T00:00:00Z',
     start_utc='2030-03-01T00:00:00Z', end_utc='2030-03-15T00:00:00Z',
+    estimator='host_tokens',
     gates=dict.fromkeys(gates, 'unavailable'),
     hosts={h: dict(lifecycle='unavailable', observability='unavailable') for h in hosts},
     withdrawn=False, incidents=dict.fromkeys(flags, False), off_sample=dict.fromkeys(flags, False),

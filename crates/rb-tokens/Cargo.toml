@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tiktoken-rs = { workspace = true }
-rb-types = { path = "../rb-types" }
+rb-types = { workspace = true }
 serde = { workspace = true }
 
 [lints]

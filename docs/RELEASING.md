@@ -7,7 +7,9 @@ tagged commit to be reachable from `main`.
 
 ## Prepare and publish
 
-1. Update `[workspace.package].version` in `Cargo.toml` and refresh the lockfile.
+1. Update `[workspace.package].version` and the matching exact versions of the
+   internal path dependencies in `[workspace.dependencies]` in `Cargo.toml`,
+   then refresh the lockfile.
 2. Move the release notes out of `[Unreleased]` into
    `## [X.Y.Z] - YYYY-MM-DD`, leaving a new `[Unreleased]` section behind.
 3. Merge the release commit to `main`, then create an annotated `vX.Y.Z` tag
@@ -71,9 +73,24 @@ other jobs' diagnostics, but no GitHub release is published until every target
 and native smoke test passes. Fix the failure on `main`; do not publish the
 partial artifacts manually.
 
-If the tag-triggered workflow failed before a GitHub release was published,
-delete the failed remote tag, recreate it at the corrected commit on `main`,
-and push it again:
+If only publication failed, use **Re-run failed jobs** to reuse the tested
+archives. A rebuild may produce different bytes. The publisher uploads missing
+assets only, refuses conflicting or unverifiable digests, and never replaces
+an asset. It checks the tag against the tested commit before uploading and
+again before publishing a new draft. Existing prerelease status and notes are
+preserved. For an existing draft, the job reports failure even after all assets
+are verified: the draft is still unpublished. Verify all three archives,
+checksums and attestations, then publish the draft manually. Do not move a tag
+while a run or draft still uses it.
+
+If the source needs correction, wait for all runs for the tag to stop. Confirm
+that the tag has never been published. If a failed run left an unpublished
+release draft, verify its tag and remove that draft and its assets in GitHub
+Releases before retagging. Otherwise the new build may conflict with the old
+assets. If publication status or draft ownership is uncertain, stop.
+
+Once no release or draft remains for the never-published tag, delete the failed
+remote tag, recreate it at the corrected commit on `main`, and push it again:
 
 ```bash
 git push origin :refs/tags/vX.Y.Z
