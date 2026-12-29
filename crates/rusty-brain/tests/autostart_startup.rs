@@ -296,6 +296,72 @@ fn background_anchor_pass_never_restarts_a_vanished_daemon() {
 }
 
 #[test]
+fn background_anchor_pass_records_drift_on_the_running_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("runtime/daemon.sock");
+    let db = dir.path().join("memory.db");
+    let _cleanup = DaemonCleanup(socket.clone());
+    let run = |args: &[&str]| {
+        let mut command = cli(
+            &cargo_bin("rusty-brain"),
+            &socket,
+            &db,
+            dir.path(),
+            dir.path(),
+        );
+        command
+            .current_dir(dir.path())
+            .env("RUSTY_BRAIN_NAMESPACE", "background-anchors")
+            .args(args);
+        let (out, _) = run_before_deadline(command, Duration::from_secs(10));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn original() {}\n").unwrap();
+    run(&["remember", "Original entry point", "--file", "lib.rs"]);
+    let pid = std::fs::read(socket.with_extension("pid")).unwrap();
+
+    std::fs::write(file, "fn renamed() {}\n").unwrap();
+    let output = run(&["anchors", "verify", "--no-autostart", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["changed"], 1);
+    assert_eq!(report["recorded"], 1);
+    assert_eq!(report["partial"], false);
+    assert_eq!(std::fs::read(socket.with_extension("pid")).unwrap(), pid);
+}
+
+#[test]
+fn background_anchor_pass_bounds_a_stalled_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("stalled.sock");
+    let db = dir.path().join("memory.db");
+    let _cleanup = DaemonCleanup(socket.clone());
+    // Let the kernel queue the connection, but never answer the handshake.
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut command = cli(
+        &cargo_bin("rusty-brain"),
+        &socket,
+        &db,
+        dir.path(),
+        dir.path(),
+    );
+    command.args([
+        "anchors",
+        "verify",
+        "--no-autostart",
+        "--time-limit-ms",
+        "250",
+    ]);
+    let (out, _) = run_before_deadline(command, Duration::from_secs(2));
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("deadline connecting to daemon"), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert!(!db.exists() && !socket.with_extension("pid").exists());
+}
+
+#[test]
 fn manual_verification_autostarts_and_unwinding_stops_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("runtime/daemon.sock");
