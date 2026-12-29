@@ -17,5 +17,6 @@ pub mod mcp;
 pub mod namespace_detect;
 pub mod output;
 pub mod paths;
+mod project_init;
 pub mod run;
 pub mod serve;

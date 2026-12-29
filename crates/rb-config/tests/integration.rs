@@ -24,6 +24,181 @@ use tempfile::TempDir;
 // Serialise all tests that touch process-global env vars.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn inspect_groups_distinguishes_foreign_from_malformed_hooks() {
+    use rb_config::layout::{inspect_groups, Groups, GEMINI};
+    use serde_json::json;
+
+    let foreign = json!({"hooks": {"SessionStart": [{"hooks": [{"command": "other"}]}]}});
+    assert_eq!(inspect_groups(&foreign, GEMINI), Groups::Absent);
+    for hooks in [
+        json!([]),
+        json!({"SessionStart": {}}),
+        json!({"SessionStart": [null]}),
+    ] {
+        let settings = json!({"hooks": hooks});
+        assert_eq!(inspect_groups(&settings, GEMINI), Groups::Unknown);
+    }
+}
+
+#[test]
+fn inspect_groups_requires_consistent_commands_and_canonical_quoting() {
+    use rb_config::layout::{inspect_groups, shell_quote, Groups, GEMINI};
+    use serde_json::json;
+
+    let settings = |command: &str| {
+        let entry = json!({"type": "command", "command": command});
+        let group = json!({"rusty-brain": true, "hooks": [entry]});
+        json!({"hooks": {
+            "SessionStart": [{"hooks": []}, group],
+            "AfterTool": [{"rusty-brain": true, "matcher": "*", "hooks": [entry]}],
+            "SessionEnd": [group],
+            "PreCompress": [group],
+        }})
+    };
+    let target = "/bin/hooks --agent special";
+    let quoted = shell_quote(target);
+    let command = format!("{quoted} --agent gemini");
+    let mut hooks = settings(&command);
+    assert_eq!(
+        inspect_groups(&hooks, GEMINI),
+        Groups::Target(target.into())
+    );
+    for entries in [
+        json!([]),
+        json!([{"type": "command", "command": 42}]),
+        json!([{"type": "command", "command": command, "extra": true}]),
+        json!([{"type": "command", "command": "other"}]),
+    ] {
+        hooks["hooks"]["SessionEnd"][0]["hooks"] = entries;
+        assert_eq!(inspect_groups(&hooks, GEMINI), Groups::Drift);
+    }
+    let wrong_agent = settings(&format!("{quoted} --agent codex"));
+    assert_eq!(inspect_groups(&wrong_agent, GEMINI), Groups::Drift);
+    for command in [
+        "hooks".to_owned(),
+        "hooks --agent gemini".to_owned(),
+        format!("{} --agent gemini", shell_quote("")),
+        format!("{quoted} && {quoted} --agent gemini"),
+    ] {
+        assert_eq!(inspect_groups(&settings(&command), GEMINI), Groups::Unknown);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_inspection_file_enforces_path_and_utf8_boundaries() {
+    use rb_config::file::read_inspection_file;
+    use std::io::ErrorKind;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let file = root.join("settings");
+    let text = "é".repeat(512 * 1024);
+    std::fs::write(&file, &text).unwrap();
+    assert_eq!(read_inspection_file(&file).unwrap(), text);
+    std::os::unix::fs::symlink(&root, root.join("alias")).unwrap();
+    assert!(read_inspection_file(&root.join("alias/settings")).is_err());
+    assert_eq!(
+        read_inspection_file(Path::new("settings"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    std::fs::write(&file, b"valid prefix\xff").unwrap();
+    assert_eq!(
+        read_inspection_file(&file).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn project_doctor_rejects_untrusted_config_and_preserves_precedence() {
+    use rb_config::{EffectiveConfig, EMBED_BACKEND_ENV};
+    let _lock = ENV_LOCK.lock().unwrap();
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let vars = [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        SOCKET_ENV,
+        DB_ENV,
+        EMBED_BACKEND_ENV,
+        rb_config::LOCAL_MODEL_ENV,
+        rb_config::ENRICH_BASE_URL_ENV,
+        rb_config::ENRICH_MODEL_ENV,
+        rb_config::FUSION_MODE_ENV,
+        IDLE_TIMEOUT_ENV,
+    ];
+    let saved = vars.map(std::env::var_os);
+    std::env::set_var("XDG_CONFIG_HOME", &root);
+    std::env::set_var(SOCKET_ENV, "socket-env");
+    std::env::set_var(DB_ENV, "   ");
+    std::env::set_var(EMBED_BACKEND_ENV, " local ");
+    std::env::remove_var(rb_config::LOCAL_MODEL_ENV);
+    std::env::set_var("XDG_DATA_HOME", &root);
+    std::env::set_var(rb_config::ENRICH_BASE_URL_ENV, "  ");
+    std::env::set_var(rb_config::ENRICH_MODEL_ENV, " env-model ");
+    std::env::remove_var(rb_config::FUSION_MODE_ENV);
+    std::env::remove_var(IDLE_TIMEOUT_ENV);
+    let (_, absent) = EffectiveConfig::inspect().unwrap();
+    assert!(!absent.file_present);
+    assert_eq!(absent.database, "default");
+    assert_eq!(absent.enrichment_url, "default");
+    let config = rb_config::config_file_path().unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "socket_path='socket-file'\ndb_path='db-file'\nsecret_canary=true\n\
+         [embed]\nbackend='unused'\nlocal_model='  '\n\
+         [enrich]\nbase_url=' file-url '\nmodel='file-model'\n",
+    )
+    .unwrap();
+    let (effective, sources) = EffectiveConfig::inspect().unwrap();
+    assert_eq!(effective.socket_path, Path::new("socket-env"));
+    assert_eq!(effective.db_path, Path::new("db-file"));
+    assert_eq!(effective.embed_backend.as_deref(), Some("local"));
+    assert!(sources.file_present);
+    assert_eq!(sources.enrichment_url, "config");
+    assert_eq!(sources.enrichment_model, "environment");
+    assert_eq!(effective.enrich_base_url.as_deref(), Some("file-url"));
+    assert_eq!(effective.enrich_model.as_deref(), Some("env-model"));
+    assert_eq!(effective.local_model, None);
+    assert_eq!(effective.warnings, ["configuration warning"]);
+    assert_eq!(
+        (
+            sources.socket,
+            sources.database,
+            sources.backend,
+            sources.local_model
+        ),
+        ("environment", "config", "environment", "default")
+    );
+    for bad in ["secret-canary = [".to_owned(), " ".repeat(1_048_577)] {
+        std::fs::write(&config, bad).unwrap();
+        let err = EffectiveConfig::inspect().unwrap_err().to_string();
+        assert!(!err.contains("secret-canary") && !err.contains(root.to_str().unwrap()));
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    assert!(EffectiveConfig::inspect().is_err());
+    std::fs::remove_dir(&config).unwrap();
+    #[cfg(unix)]
+    {
+        let file = root.join("valid");
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(file, &config).unwrap();
+        assert!(EffectiveConfig::inspect().is_err());
+    }
+    for (key, previous) in vars.into_iter().zip(saved) {
+        if let Some(value) = previous {
+            std::env::set_var(key, value);
+        } else {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Constant surface: names must never silently change (would break the protocol
 // between daemon, CLI, and hooks).

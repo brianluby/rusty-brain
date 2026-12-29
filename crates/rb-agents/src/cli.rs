@@ -160,6 +160,7 @@ mod tests {
         let cli = agent_for(AgentId::OpenCode);
         let raw = serde_json::json!({
             "type": "tool.execute.after",
+            "sessionID": "s", "directory": "/p",
             "tool": "Write",
             "args": {},
             "output": {}
@@ -207,6 +208,7 @@ mod tests {
         let cli = agent_for(AgentId::Codex);
         let raw = serde_json::json!({
             "hook_event_name": "PostToolUse",
+            "session_id": "s", "cwd": "/p",
             "tool_name": "Bash"
         });
         let ctx = cli.parse_input(&raw);

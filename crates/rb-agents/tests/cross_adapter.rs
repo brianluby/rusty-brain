@@ -4,6 +4,103 @@
 //! same `tool_name`.
 
 use rb_agents::{agent_for, AgentId, HookEvent};
+use serde_json::json;
+
+#[test]
+fn project_admission_requires_unambiguous_host_identity() {
+    for agent in [
+        AgentId::ClaudeCode,
+        AgentId::Omp,
+        AgentId::Codex,
+        AgentId::OpenCode,
+    ] {
+        let raw = post_tool_payload(agent);
+        let (cwd, sid) = if agent == AgentId::OpenCode {
+            ("directory", "sessionID")
+        } else {
+            ("cwd", "session_id")
+        };
+        for (field, value) in [
+            (cwd, json!(null)),
+            (cwd, json!(".")),
+            (cwd, json!("")),
+            (cwd, json!("/bad\0path")),
+            (sid, json!(null)),
+            (sid, json!(" ")),
+            (sid, json!(false)),
+            (sid, json!(" s")),
+            ("sessionId", json!("other")),
+            ("sessionID", json!(false)),
+            ("isSidechain", json!(true)),
+            ("isSidechain", json!("false")),
+            ("agent_id", json!("delegate")),
+            ("parentSessionId", json!("foreign")),
+            (
+                if agent == AgentId::OpenCode {
+                    "cwd"
+                } else {
+                    "directory"
+                },
+                json!("/other"),
+            ),
+        ] {
+            let mut invalid = raw.clone();
+            invalid[field] = value;
+            let ctx = agent_for(agent).parse_input(&invalid);
+            assert!(
+                matches!(ctx.event, HookEvent::Other(_))
+                    && ctx.session_id.is_none()
+                    && ctx.transcript_path.is_none(),
+                "{agent:?}: {field}"
+            );
+        }
+        let mut tool = raw;
+        tool[if agent == AgentId::OpenCode {
+            "args"
+        } else {
+            "tool_input"
+        }]["cwd"] = json!("/other");
+        let ctx = agent_for(agent).parse_input(&tool);
+        assert!(matches!(ctx.event, HookEvent::PostToolUse { .. }));
+        assert_eq!(ctx.cwd.to_str(), Some("/proj"));
+    }
+}
+
+#[test]
+fn decision_lookup_unverified_producers_never_forward_read_results() {
+    let result = include_str!("../../rb-hooks/tests/fixtures/decision-get-v1.json");
+    for agent in [AgentId::Codex, AgentId::OpenCode, AgentId::Gemini] {
+        let mut raw = post_tool_payload(agent);
+        let (name, response) = if agent == AgentId::OpenCode {
+            ("tool", "output")
+        } else {
+            ("tool_name", "tool_response")
+        };
+        for operation in ["get", "decision_get", "recall", "context"] {
+            raw[name] = json!(format!("mcp__rusty-brain__{operation}"));
+            raw[response] = json!(result);
+            let event = agent_for(agent).parse_input(&raw).event;
+            // Even a null PostToolUse would admit the lookup to session scratch.
+            assert!(
+                matches!(event, HookEvent::Other(_)),
+                "{agent:?} {operation}"
+            );
+        }
+    }
+}
+
+#[test]
+fn codex_stop_hints_do_not_classify_a_terminus_or_authorize_a_transcript() {
+    let cli = agent_for(AgentId::Codex);
+    let mut raw = json!({"hook_event_name":"Stop", "cwd":"/p", "session_id":"s", "transcript_path":"/unverified", "stop_hook_active":true, "reason":"session_end", "last_assistant_message":"finished"});
+    let ctx = cli.parse_input(&raw);
+    assert!(matches!(ctx.event, HookEvent::Stop { .. }));
+    assert!(ctx.transcript_path.is_none());
+    raw["hook_event_name"] = json!("PreCompact");
+    let ctx = cli.parse_input(&raw);
+    assert!(matches!(ctx.event, HookEvent::PreCompact { .. }));
+    assert!(ctx.transcript_path.is_none());
+}
 
 /// The representative post-tool payload for one CLI, keyed by `AgentId`.
 fn post_tool_payload(id: AgentId) -> serde_json::Value {
@@ -120,6 +217,47 @@ fn claude_vetoes_failed_lookups_without_erasing_other_tool_errors() {
 }
 
 #[test]
+fn decision_lookup_rejects_foreign_response_wrappers_before_projection() {
+    let current = include_str!("../../rb-hooks/tests/fixtures/decision-get-v1.json");
+    for id in [AgentId::ClaudeCode, AgentId::Omp] {
+        let mut raw = post_tool_payload(id);
+        raw["tool_name"] = json!("mcp__rusty_brain__decision_get");
+        raw["tool_input"] = json!({});
+        let block = json!({"type":"text","text":current});
+        let wrapper = json!({"sessionID":"s","cwd":"/proj","mcpToolName":"decision_get","is_error":false,"content":[block]});
+        raw["tool_response"] = wrapper.clone();
+        assert!(
+            matches!(agent_for(id).parse_input(&raw).event,HookEvent::PostToolUse{tool_response,..} if tool_response == wrapper)
+        );
+        for pointer in [
+            "/sessionID",
+            "/cwd",
+            "/mcpToolName",
+            "/content/0/details/metadata/sessionId",
+            "/content/0/meta/directory",
+            "/metadata/details/mcpToolName",
+            "/content/0/serverName",
+        ] {
+            let mut response = wrapper.clone();
+            let mut part = &mut response;
+            for field in pointer[1..].split('/') {
+                part = if field == "0" {
+                    &mut part[0]
+                } else {
+                    &mut part[field]
+                };
+            }
+            *part = json!("foreign");
+            raw["tool_response"] = response;
+            assert!(
+                matches!(agent_for(id).parse_input(&raw).event,HookEvent::PostToolUse{tool_response,..} if tool_response.is_null()),
+                "{id:?}: {pointer}"
+            );
+        }
+    }
+}
+
+#[test]
 fn decision_lookup_cannot_discard_outer_failures_or_truncation() {
     use serde_json::json;
     let current = include_str!("../../rb-hooks/tests/fixtures/decision-get-v1.json");
@@ -142,6 +280,16 @@ fn decision_lookup_cannot_discard_outer_failures_or_truncation() {
             ("meta", json!({"truncation":{"artifactId":"partial"}})),
             ("holder", json!({"id":"conflicting-holder"})),
             ("status", json!("restricted")),
+            ("serverName", json!("wrong")),
+            ("details", json!({"serverName":"other"})),
+            ("details", json!({"mcpToolName":"history"})),
+            ("details", json!({"isError":true})),
+            ("details", json!({"sessionID":"other"})),
+            ("metadata", json!({"cwd":"/other"})),
+            ("details", json!(false)),
+            ("meta", json!("malformed")),
+            ("complete", json!("true")),
+            ("structuredContent", json!({"choice_key":"different"})),
         ] {
             event[key] = flag;
             assert!(

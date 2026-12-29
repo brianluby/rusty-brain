@@ -246,4 +246,4 @@ pub use rename::NamespaceRenameOutcome;
 pub use retention::RetentionSweepEffects;
 pub use review::ReviewQueueParams;
 pub use scrub::ScrubOutcome;
-pub use stats::read_meta_embedding_model;
+pub use stats::{read_meta_embedding_model, ProjectSnapshot};

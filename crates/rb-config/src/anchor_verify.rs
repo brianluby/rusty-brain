@@ -236,7 +236,7 @@ impl DecisionRoot {
 }
 
 #[cfg(unix)]
-fn open_relative(
+pub(crate) fn open_relative(
     root: &std::fs::File,
     relative: &Path,
     directory: bool,
@@ -279,7 +279,11 @@ fn open_relative(
 }
 
 #[cfg(not(unix))]
-fn open_relative(_: &std::fs::File, _: &Path, _: bool) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_relative(
+    _: &std::fs::File,
+    _: &Path,
+    _: bool,
+) -> std::io::Result<std::fs::File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

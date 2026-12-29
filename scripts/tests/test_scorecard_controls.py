@@ -514,18 +514,31 @@ class ControlsTest(unittest.TestCase):
 
     def test_known_agent_skip_rows_survive_attribution(self):
         """Unsupported-agent records stay unchanged alongside exact 28-field results."""
-        skip = (
-            "agent=codex\tdimension=all\tscenario=all\tphase=capture\tstatus=skip"
-            "\treason=scorecard_unsupported_codex_fixture_gated\tdetail=fixture gated"
-        )
+        skips = []
+        for agent, phase, reason, missing in [
+            ("codex", "capture", "codex_fixture_gated", "Stop"),
+            ("opencode", "config", "opencode_plugin_deferred", "discovery"),
+        ]:
+            result = subprocess.run(
+                ["bash", str(SCRIPTS / "memory-scorecard.sh"), "--agent", agent],
+                cwd=self.root, env={"PATH": os.environ["PATH"], "HOME": str(self.root)},
+                text=True, capture_output=True, check=True, timeout=10,
+            )
+            (line,) = [s for s in result.stdout.splitlines() if s.startswith("agent=")]
+            self.assertTrue(line.startswith(
+                f"agent={agent}\tdimension=all\tscenario=all\tphase={phase}\tstatus=skip"
+                f"\treason=scorecard_unsupported_{reason}\tdetail="
+            ))
+            self.assertIn(missing, line)
+            skips.append(line)
         rows = self.attribute(
-            skip,
+            *skips,
             self.score_row("memory-on", 0, "1", "stale_injected"),
             self.score_row("memory-off", 1, "0", "extension_disabled"),
         )
-        self.assertEqual("\t".join(rows[0]), skip)
-        self.assertEqual([len(row) for row in rows[1:]], [28, 28])
-        self.assertEqual(rows[1][26], "memory_induced")
+        self.assertEqual(["\t".join(row) for row in rows[:2]], skips)
+        self.assertEqual([len(row) for row in rows[2:]], [28, 28])
+        self.assertEqual(rows[2][26], "memory_induced")
 
     def test_tsv_path_components_cannot_escape_diagnostics(self):
         """Absolute scenarios and traversal in either component cannot modify files."""

@@ -143,7 +143,6 @@ pub(crate) struct HttpState {
     pub fusion_mode: rb_engine::FusionMode,
     pub abstain_threshold: Option<f32>,
     pub write_gate: rb_types::WriteGateConfig,
-    pub provider_model: String,
 }
 
 /// Accept loop: runs beside the UDS accept loop until `shutdown` flips, then
@@ -415,7 +414,7 @@ async fn process_request(req: hyper::Request<Incoming>, state: Arc<HttpState>) -
         &provenance,
         &state.recall_counters,
         &namespace,
-        &state.provider_model,
+        state.enricher.is_some(),
         PeerIdentity::untrusted(),
         wire_request,
     )
@@ -730,6 +729,40 @@ fn origin_is_loopback(origin: &str) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[tokio::test]
+    async fn project_readiness_generic_http_ops_are_forbidden() {
+        let request =
+            decode_op(BodyKind::Ops, serde_json::json!({"op":"ProjectReadiness"})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreHandle::start(dir.path().join("http.db"), 8, 1).unwrap();
+        let ns = Namespace::Project("http".into());
+        let engine = configured_engine(
+            store.clone(),
+            SharedEmbedder::new(rb_embed::DeterministicProvider::new(8)),
+            ns.clone(),
+            rb_engine::FusionMode::Linear,
+            None,
+            rb_types::WriteGateConfig::default(),
+        );
+        let response = dispatch(
+            &engine,
+            &store,
+            &JobsConfig::default(),
+            None,
+            &rb_engine::Provenance::default(),
+            &RecallChannelCounters::default(),
+            &ns,
+            false,
+            PeerIdentity::untrusted(),
+            request,
+        )
+        .await;
+        assert_eq!(status_for(&response), StatusCode::FORBIDDEN);
+        assert_eq!(store.read_pool_metrics().acquired, 0);
+        assert_eq!(store.writer_ops_count(), 0);
+        store.shutdown().await;
+    }
 
     #[test]
     fn loopback_hosts_are_accepted_with_and_without_ports() {

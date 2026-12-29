@@ -69,6 +69,10 @@ pub const CAP_LEGACY_QUARANTINE: &str = "legacy_quarantine";
 pub const CAP_AS_OF: &str = "as_of";
 /// Exact, guarded decisions on same-user CLI/MCP connections only.
 pub const CAP_AGENT_DECISIONS: &str = "agent_decisions";
+/// Same-user UDS only. Independent of v5 and the decision capabilities.
+pub const CAP_PROJECT_READINESS: &str = "project_readiness";
+/// Read-only lookup of an owned hook summary after a lost acknowledgement.
+pub const CAP_FOLD_RECEIPT: &str = "fold_receipt";
 
 /// Daemon reply to a `Handshake`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -320,6 +324,12 @@ pub enum Request {
         id: MemoryId,
         kind: FeedbackKind,
     },
+    /// Same-user hook only. Never stores a replacement when the source is gone.
+    FoldReceipt {
+        request_id: String,
+    },
+    /// Same-user operator probe for the handshake project. Requires [`CAP_PROJECT_READINESS`].
+    ProjectReadiness,
     /// Namespace-scoped observability aggregate (doctor/stats PRD): recall
     /// volume, feedback ratios, top/never-recalled, contested count, corpus
     /// growth, re-embed backlog. Scoped to the connection's handshake
@@ -655,6 +665,14 @@ pub enum Response {
     /// send the request.
     FeedbackRecorded {
         confidence: f32,
+    },
+    /// Missing, expired and unowned receipts are indistinguishable.
+    FoldReceipt {
+        id: Option<MemoryId>,
+    },
+    /// Reply only to the capability-gated local operator probe.
+    ProjectReadiness {
+        readiness: rb_types::ProjectReadiness,
     },
     /// Reply to `Request::Stats`: the namespace-scoped aggregate plus two
     /// daemon-side health facts the store cannot know — the running embedding
@@ -1332,6 +1350,10 @@ mod tests {
                 id: MemoryId::new(),
                 kind: rb_types::FeedbackKind::Wrong,
             },
+            Request::FoldReceipt {
+                request_id: "fold-1".into(),
+            },
+            Request::ProjectReadiness,
             Request::Stats { window_days: None },
             Request::Stats {
                 window_days: Some(14),
@@ -1367,6 +1389,32 @@ mod tests {
 
     fn all_responses() -> Vec<Response> {
         vec![
+            Response::FoldReceipt {
+                id: Some(MemoryId::new()),
+            },
+            Response::FoldReceipt { id: None },
+            Response::ProjectReadiness {
+                readiness: rb_types::ProjectReadiness {
+                    namespace: "project:repo".into(),
+                    db_path: "/private/db".into(),
+                    db_file_identity: Some((3, 5)),
+                    site_matches: Some(true),
+                    writer_alive: true,
+                    enrichment_active: false,
+                    model: "local".into(),
+                    dimension: 384,
+                    input_version: "v2".into(),
+                    db_model: Some("local".into()),
+                    db_dimension: Some(384),
+                    coverage: Some(rb_types::ProjectCoverage {
+                        live: 3,
+                        missing: 1,
+                        stale: 1,
+                        current: 1,
+                        pending: 2,
+                    }),
+                },
+            },
             Response::DecisionCurrent {
                 current: rb_types::DecisionCurrent {
                     status: rb_types::DecisionStatus::Restricted,
@@ -1534,6 +1582,26 @@ mod tests {
                 },
             },
         ]
+    }
+
+    #[test]
+    fn project_readiness_missing_count_or_health_is_not_evidence() {
+        let response = all_responses()
+            .into_iter()
+            .find(|resp| matches!(resp, Response::ProjectReadiness { .. }))
+            .unwrap();
+        let mut wire = serde_json::to_value(response).unwrap();
+        let mut missing = wire.clone();
+        missing["readiness"]["coverage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stale");
+        assert!(serde_json::from_value::<Response>(missing).is_err());
+        wire["readiness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("writer_alive");
+        assert!(serde_json::from_value::<Response>(wire).is_err());
     }
 
     #[test]

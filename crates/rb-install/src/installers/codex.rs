@@ -9,8 +9,9 @@ use rb_agents::cli::AgentId;
 use rb_agents::install::{AgentInstaller, HookFragment, InstallScope};
 use rb_types::Result;
 
-use super::{home_join, hooks_block, CODEX_EVENTS};
+use super::{home_join, hooks_block};
 use crate::detect::{find_binary_on_path, version_of};
+use rb_config::layout::CODEX;
 
 /// Installer for the Codex CLI.
 pub struct CodexInstaller;
@@ -27,17 +28,17 @@ impl AgentInstaller for CodexInstaller {
 
     fn hook_fragment(&self, hooks_bin: &Path, scope: &InstallScope) -> Result<HookFragment> {
         let config_path = match scope {
-            InstallScope::Project(root) => root.join(".codex").join("hooks.json"),
-            InstallScope::Global => home_join(".codex")?.join("hooks.json"),
+            InstallScope::Project(root) => root.join(CODEX.file),
+            InstallScope::Global => home_join(CODEX.file)?,
         };
         // Codex: SessionStart/PostToolUse/Stop/PreCompact event names, tool event
         // `PostToolUse`. Like every CLI, no `args` field — the `--agent` flag
         // must live inside the single command string.
         let merge = hooks_block(
             &hooks_bin.to_string_lossy(),
-            AgentId::Codex.as_str(),
-            &CODEX_EVENTS,
-            "PostToolUse",
+            CODEX.agent,
+            CODEX.events,
+            CODEX.tool,
         );
         Ok(HookFragment::new(config_path, merge))
     }

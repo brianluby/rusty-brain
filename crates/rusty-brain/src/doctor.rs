@@ -5,6 +5,8 @@
 //! diagnoses, it does not mutate) and reads the DB only through the read-only
 //! meta helper — zero writer ops, zero side effects.
 
+pub(crate) mod project;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 

@@ -9,8 +9,9 @@ use rb_agents::cli::AgentId;
 use rb_agents::install::{AgentInstaller, HookFragment, InstallScope};
 use rb_types::Result;
 
-use super::{home_join, hooks_block, GEMINI_EVENTS};
+use super::{home_join, hooks_block};
 use crate::detect::{find_binary_on_path, version_of};
+use rb_config::layout::GEMINI;
 
 /// Installer for the Gemini CLI.
 pub struct GeminiInstaller;
@@ -27,17 +28,17 @@ impl AgentInstaller for GeminiInstaller {
 
     fn hook_fragment(&self, hooks_bin: &Path, scope: &InstallScope) -> Result<HookFragment> {
         let config_path = match scope {
-            InstallScope::Project(root) => root.join(".gemini").join("settings.json"),
-            InstallScope::Global => home_join(".gemini")?.join("settings.json"),
+            InstallScope::Project(root) => root.join(GEMINI.file),
+            InstallScope::Global => home_join(GEMINI.file)?,
         };
         // Gemini: its own event names (SessionStart/AfterTool/SessionEnd/
         // PreCompress), tool event `AfterTool`. Like every CLI, no `args` field —
         // the `--agent` flag must live inside the single command string.
         let merge = hooks_block(
             &hooks_bin.to_string_lossy(),
-            AgentId::Gemini.as_str(),
-            &GEMINI_EVENTS,
-            "AfterTool",
+            GEMINI.agent,
+            GEMINI.events,
+            GEMINI.tool,
         );
         Ok(HookFragment::new(config_path, merge))
     }

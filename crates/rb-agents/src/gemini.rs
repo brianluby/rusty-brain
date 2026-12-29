@@ -59,6 +59,13 @@ impl AgentCli for GeminiCli {
             Some("SessionStart") => HookEvent::SessionStart {
                 source: str_field(raw, "source"),
             },
+            Some("AfterTool")
+                if raw["tool_name"]
+                    .as_str()
+                    .is_some_and(crate::event::is_lookup) =>
+            {
+                HookEvent::Other(String::new())
+            }
             Some("AfterTool") => HookEvent::PostToolUse {
                 tool_call_id: None,
                 // DEFAULTED: tool_name absent => empty; capture proceeds fail-open.

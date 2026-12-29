@@ -6,14 +6,11 @@
 //! `tool_name`/`tool_input`/`tool_response` fields. This adapter normalizes
 //! those into the canonical [`HookContext`]/[`HookEvent`] and renders a
 //! [`HookResult`] into Codex's `{ "continue", "hookSpecificOutput" }` stdout
-//! shape (SessionStart context rides on `hookSpecificOutput.additionalContext`,
-//! the field that feeds the model).
+//! shape (startup-only `hookSpecificOutput.additionalContext`; host consumption unproven).
 //! The Codex TOML config path is handled install-side (Part Y), NOT here.
 //!
 //! Fail-open: `UserPromptSubmit`/`PreToolUse`/unknown/missing degrade to
 //! [`HookEvent::Other`]; parsing never panics.
-
-use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
@@ -45,16 +42,21 @@ impl AgentCli for CodexCli {
     }
 
     fn parse_input(&self, raw: &Value) -> HookContext {
-        // DEFAULTED: cwd absent => "." so the type stays total and never panics.
-        let cwd = str_field(raw, "cwd")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let session_id = str_field(raw, "session_id");
+        let Some((cwd, session_id)) = crate::event::project_binding(raw, self.id()) else {
+            return crate::event::unbound();
+        };
 
         let event = match raw.get("hook_event_name").and_then(Value::as_str) {
             Some("SessionStart") => HookEvent::SessionStart {
                 source: str_field(raw, "source"),
             },
+            Some("PostToolUse")
+                if raw["tool_name"]
+                    .as_str()
+                    .is_some_and(crate::event::is_lookup) =>
+            {
+                HookEvent::Other(String::new())
+            }
             Some("PostToolUse") => HookEvent::PostToolUse {
                 tool_call_id: crate::event::call_id(raw, "tool_use_id"),
                 // DEFAULTED: tool_name absent => empty; capture proceeds fail-open.
@@ -78,7 +80,7 @@ impl AgentCli for CodexCli {
         HookContext {
             event,
             cwd,
-            session_id,
+            session_id: Some(session_id),
             // Codex's hook payloads do not document a transcript-path field.
             transcript_path: None,
             transcript_jsonl: None,
@@ -87,10 +89,10 @@ impl AgentCli for CodexCli {
 
     fn render_output(&self, result: &HookResult) -> Value {
         let mut out = json!({ "continue": result.continue_execution });
-        // SessionStart context injection rides on `hookSpecificOutput.additionalContext`
-        // — the field Codex feeds back into the model — NOT `systemMessage` (which is
-        // user-facing only). `system_message` is set solely by the SessionStart flow.
-        if let Some(msg) = &result.system_message {
+        // The startup envelope is not proof of a prompt-time consumer.
+        if let (crate::InjectionEvent::SessionStart, Some(msg)) =
+            (result.injection_event, &result.system_message)
+        {
             out["hookSpecificOutput"] = json!({
                 "hookEventName": "SessionStart",
                 "additionalContext": msg,
@@ -105,6 +107,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn id_and_binary_name() {
@@ -162,6 +165,7 @@ mod tests {
     fn parses_stop() {
         let raw = json!({
             "hook_event_name": "Stop",
+            "cwd":"/p", "session_id":"s",
             "last_assistant_message": "wrapped up"
         });
         let ctx = CodexCli.parse_input(&raw);
@@ -176,7 +180,7 @@ mod tests {
 
     #[test]
     fn parses_pre_compact() {
-        let raw = json!({ "hook_event_name": "PreCompact" });
+        let raw = json!({ "hook_event_name": "PreCompact", "cwd":"/p", "session_id":"s" });
         let ctx = CodexCli.parse_input(&raw);
         assert_eq!(
             ctx.event,
@@ -188,14 +192,14 @@ mod tests {
 
     #[test]
     fn user_prompt_submit_degrades_to_other() {
-        let raw = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hi" });
+        let raw = json!({ "hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd":"/p", "session_id":"s" });
         let ctx = CodexCli.parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other("UserPromptSubmit".to_string()));
     }
 
     #[test]
     fn pre_tool_use_degrades_to_other() {
-        let raw = json!({ "hook_event_name": "PreToolUse", "tool_name": "Write" });
+        let raw = json!({ "hook_event_name": "PreToolUse", "tool_name": "Write", "cwd":"/p", "session_id":"s" });
         let ctx = CodexCli.parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other("PreToolUse".to_string()));
     }
@@ -205,7 +209,7 @@ mod tests {
         let raw = json!({ "unexpected": true });
         let ctx = CodexCli.parse_input(&raw);
         assert_eq!(ctx.event, HookEvent::Other(String::new()));
-        assert_eq!(ctx.cwd, PathBuf::from("."));
+        assert!(ctx.cwd.as_os_str().is_empty());
         assert!(ctx.session_id.is_none());
     }
 
@@ -218,13 +222,17 @@ mod tests {
         };
         let v = CodexCli.render_output(&with_msg);
         assert_eq!(v["continue"], json!(true));
-        // Context is injected via hookSpecificOutput.additionalContext (the field
-        // that feeds the model), tagged with the SessionStart event name.
+        // Startup is the only supported output envelope.
         assert_eq!(
             v["hookSpecificOutput"]["hookEventName"],
             json!("SessionStart")
         );
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], json!("note"));
+        let prompt = HookResult {
+            injection_event: crate::InjectionEvent::UserPromptSubmit,
+            ..with_msg
+        };
+        assert_eq!(CodexCli.render_output(&prompt), json!({"continue":true}));
         // The old user-facing systemMessage key must be gone.
         assert!(v.get("systemMessage").is_none());
 

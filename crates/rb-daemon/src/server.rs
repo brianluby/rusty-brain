@@ -425,7 +425,6 @@ impl Daemon {
                 fusion_mode,
                 abstain_threshold,
                 write_gate: write_gate.clone(),
-                provider_model: embedder.model_id().to_string(),
             });
             tokio::spawn(crate::http::run(
                 http_listener,
@@ -591,16 +590,19 @@ fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
 pub(crate) struct DatabaseGuard {
     _database_file: File,
     pub(crate) file_identity: (u64, u64),
+    pub(crate) canonical_path: Option<PathBuf>,
     _admission_file: File,
     database_existed: bool,
 }
 
 impl DatabaseGuard {
     pub(crate) fn acquire(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
+        Self::acquire_in(path, &database_admission_directory()?)
+    }
 
+    pub(crate) fn acquire_in(path: &Path, lock_directory: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
         let database_existed = path.exists();
-        let lock_directory = database_admission_directory()?;
         let database_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -612,7 +614,7 @@ impl DatabaseGuard {
         let database_metadata = database_file
             .metadata()
             .map_err(|e| Error::Io(format!("stat database {}: {e}", path.display())))?;
-        let admission_path = database_admission_lock_path(&lock_directory, &database_metadata);
+        let admission_path = database_admission_lock_path(lock_directory, &database_metadata);
         let admission_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -660,6 +662,7 @@ impl DatabaseGuard {
         Ok(Self {
             _database_file: database_file,
             file_identity: (database_metadata.dev(), database_metadata.ino()),
+            canonical_path: path.canonicalize().ok(),
             _admission_file: admission_file,
             database_existed,
         })
@@ -1005,6 +1008,8 @@ fn is_admin_op(req: &Request) -> bool {
         // Decisions are namespace-scoped but require the same verified UID
         // as maintenance, plus an explicit client surface at dispatch.
         Request::Decision(_)
+        | Request::ProjectReadiness
+        | Request::FoldReceipt { .. }
         | Request::RunJob { .. }
         | Request::Reembed { .. }
         | Request::NamespaceRename { .. }
@@ -1154,7 +1159,7 @@ async fn handle_connection(
             return Ok(());
         }
     };
-    let ack = HandshakeAck {
+    let mut ack = HandshakeAck {
         contract_version: CONTRACT_VERSION,
         ok: true,
         message: None,
@@ -1172,6 +1177,11 @@ async fn handle_connection(
             rb_proto::CAP_AS_OF.to_string(),
         ],
     };
+    if peer.is_admin() {
+        ack.capabilities.push(rb_proto::CAP_FOLD_RECEIPT.into());
+        ack.capabilities
+            .push(rb_proto::CAP_PROJECT_READINESS.into());
+    }
     write_frame(&mut framed, &ack).await?;
 
     // Connection-scoped provenance (W0.5): client-declared identity with a
@@ -1211,9 +1221,7 @@ async fn handle_connection(
     let repo_state = std::sync::Arc::new(GitRepoState(repo_cwd));
     let store_for_stream = store.clone();
     let job_store = store.clone();
-    // Snapshot the provider identity before the embedder moves into the
-    // engine; the stats path reports it alongside the DB's recorded model.
-    let provider_model = embedder.model_id().to_string();
+    let enrichment_active = enricher.is_some();
     let engine = {
         let base = configured_engine(
             store,
@@ -1254,7 +1262,7 @@ async fn handle_connection(
             &provenance,
             &recall_counters,
             &namespace,
-            &provider_model,
+            enrichment_active,
             peer,
             req,
         )
@@ -2145,6 +2153,28 @@ async fn dispatch_decision<P: EmbeddingProvider>(
     }
 }
 
+// Both collision recovery and read-only lookups must prove ownership before
+// returning an ID that a hook could use for links or supersession.
+async fn owned_fold<P: EmbeddingProvider>(
+    engine: &MemoryEngine<StoreHandle, P>,
+    provenance: &rb_engine::Provenance,
+    id: rb_types::MemoryId,
+) -> Result<Option<rb_types::MemoryId>> {
+    Ok(engine
+        .peek(id)
+        .await?
+        .filter(|n| {
+            n.origin_channel == Some(rb_types::WriteChannel::Hook)
+                && n.session_id.is_some()
+                && n.session_id == provenance.session_id
+                && n.origin_agent == provenance.origin_agent
+                && n.choice_key.is_none()
+                && !n.human_curated
+                && n.tags.iter().any(|t| t == "session-summary")
+        })
+        .map(|n| n.id))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch<P>(
     engine: &MemoryEngine<StoreHandle, P>,
@@ -2154,7 +2184,7 @@ pub(crate) async fn dispatch<P>(
     provenance: &rb_engine::Provenance,
     recall_counters: &RecallChannelCounters,
     namespace: &rb_types::Namespace,
-    provider_model: &str,
+    enrichment_active: bool,
     peer: PeerIdentity,
     req: Request,
 ) -> Response
@@ -2170,6 +2200,33 @@ where
         ));
     }
     match req {
+        Request::FoldReceipt { request_id } => {
+            use rb_engine::MemoryBackend;
+            if !matches!(namespace, rb_types::Namespace::Project(_))
+                || provenance.channel != Some(rb_types::WriteChannel::Hook)
+                || provenance.session_id.as_deref().is_none_or(|s| s.trim().is_empty())
+                || provenance.origin_agent.as_deref().is_none_or(|s| s.trim().is_empty())
+            {
+                return error_to_response(Error::PermissionDenied("project hook identity required".into()));
+            }
+            if let Err(e) = rb_types::validate_request_id(&request_id) {
+                return error_to_response(e);
+            }
+            match job_store.request_record(namespace.clone(), request_id).await {
+                Ok(Some(record)) => owned_fold(engine, provenance, record.memory_id).await
+                    .map(|id| Response::FoldReceipt { id }).unwrap_or_else(error_to_response),
+                Ok(None) => Response::FoldReceipt { id: None },
+                Err(e) => error_to_response(e),
+            }
+        }
+        Request::ProjectReadiness => {
+            if !matches!(namespace, rb_types::Namespace::Project(_)) {
+                return error_to_response(Error::InvalidArgument("project namespace required".into()));
+            }
+            Response::ProjectReadiness {
+                readiness: job_store.project_readiness(namespace, engine.embedder().model_id(), engine.embedder().dim(), enrichment_active).await,
+            }
+        }
         Request::Decision(decision) => {
             dispatch_decision(engine, job_store, provenance, namespace, decision)
                 .await
@@ -2309,17 +2366,10 @@ where
                 // The hook uses a collision ID for links and its next supersede.
                 // A shared ledger ID alone cannot establish summary ownership.
                 Err(Error::RequestIdReused {request_id, memory_id:Some(id)}) if recovering_fold => {
-                    let prior = match engine.peek(id).await {
-                        Ok(prior) => prior,
+                    let memory_id = match owned_fold(engine, provenance, id).await {
+                        Ok(owned) => owned,
                         Err(e) => return error_to_response(e),
                     };
-                    let memory_id = prior.filter(|n| {
-                        n.origin_channel == Some(rb_types::WriteChannel::Hook)
-                            && n.session_id.is_some() && n.session_id == provenance.session_id
-                            && n.origin_agent == provenance.origin_agent
-                            && n.choice_key.is_none() && !n.human_curated
-                            && n.tags.iter().any(|t| t == "session-summary")
-                    }).map(|n| n.id);
                     error_to_response(Error::RequestIdReused {request_id, memory_id})
                 }
                 Err(e) => error_to_response(e),
@@ -2529,6 +2579,7 @@ where
         // backlog compares against the LIVE provider identity and the current
         // input composition, mirroring the reembed scan.
         Request::Stats { window_days } => {
+            let provider_model = engine.embedder().model_id();
             let window = window_days
                 .unwrap_or(STATS_DEFAULT_WINDOW_DAYS)
                 .clamp(1, STATS_MAX_WINDOW_DAYS);
@@ -2753,6 +2804,118 @@ mod tests {
     use rb_types::Namespace;
 
     #[tokio::test]
+    async fn project_readiness_unverified_and_foreign_peers_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreHandle::start(dir.path().join("peer.db"), 8, 1).unwrap();
+        let ns = Namespace::Project("peer".into());
+        let engine = MemoryEngine::new(
+            store.clone(),
+            rb_embed::DeterministicProvider::new(8),
+            ns.clone(),
+        );
+        for uid in [None, Some(process_euid().wrapping_add(1))] {
+            let response = dispatch(
+                &engine,
+                &store,
+                &JobsConfig::default(),
+                None,
+                &rb_engine::Provenance::default(),
+                &RecallChannelCounters::default(),
+                &ns,
+                false,
+                PeerIdentity { uid },
+                Request::ProjectReadiness,
+            )
+            .await;
+            assert!(matches!(response,Response::Error {kind,..} if kind=="permission_denied"));
+        }
+        assert_eq!(store.read_pool_metrics().acquired, 0);
+        assert_eq!(store.writer_ops_count(), 0);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_readiness_same_user_uds_observes_admission_without_inference_or_writes() {
+        use std::os::unix::fs::MetadataExt;
+        struct NoInference;
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for NoInference {
+            fn dim(&self) -> usize {
+                8
+            }
+            fn model_id(&self) -> &str {
+                "never-embed"
+            }
+            async fn embed(&self, _: &[String], _: rb_embed::EmbedKind) -> Result<Vec<Vec<f32>>> {
+                unreachable!("readiness must not embed")
+            }
+        }
+        #[async_trait::async_trait]
+        impl Enricher for NoInference {
+            async fn enrich(&self, _: &str, _: Option<&str>) -> Result<rb_engine::Enrichment> {
+                unreachable!("readiness must not enrich")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("peer.db");
+        let admission = DatabaseGuard::acquire_in(&db, dir.path()).unwrap();
+        let md = db.metadata().unwrap();
+        let store = StoreHandle::start_with_model_admission(
+            db.clone(),
+            8,
+            "never-embed".into(),
+            1,
+            Arc::new(admission),
+        )
+        .unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let serve = tokio::spawn(handle_connection(
+            server,
+            store.clone(),
+            SharedEmbedder::new(NoInference),
+            Some(Arc::new(NoInference)),
+            JobsConfig::default(),
+            None,
+            DEFAULT_REQUEST_IDLE_TIMEOUT,
+            Arc::new(RecallChannelCounters::default()),
+            rb_engine::FusionMode::Linear,
+            None,
+            rb_types::WriteGateConfig::default(),
+        ));
+        let mut client =
+            rb_proto::Client::handshake(client, Namespace::Project("global".into()), None)
+                .await
+                .unwrap();
+        assert!(client.supports_project_readiness());
+        let before = store.read_pool_metrics();
+        let report = client.project_readiness().await.unwrap();
+        assert_eq!(report.namespace, "project:global");
+        assert_eq!(report.db_path, db.canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(report.db_file_identity, Some((md.dev(), md.ino())));
+        assert_eq!(report.site_matches, Some(true));
+        assert!(report.writer_alive && report.enrichment_active);
+        assert_eq!(report.model, "never-embed");
+        assert_eq!(report.dimension, 8);
+        assert_eq!(report.db_model.as_deref(), Some("never-embed"));
+        assert_eq!(report.db_dimension, Some(8));
+        assert_eq!(report.input_version, crate::EMBEDDING_INPUT_VERSION);
+        assert_eq!(report.coverage.unwrap().live, 0);
+        assert_eq!(store.writer_ops_count(), 0);
+        assert_eq!(store.read_pool_metrics(), before);
+        assert_eq!(store.read_pool_len_for_test().await, 1);
+        client.stats(None).await.unwrap();
+        assert_eq!(store.read_pool_metrics().acquired, before.acquired + 1);
+        store.kill_writer_for_test().await;
+        timeout(std::time::Duration::from_secs(1), store.writer_died())
+            .await
+            .unwrap();
+        assert!(!client.project_readiness().await.unwrap().writer_alive);
+        drop(client);
+        serve.await.unwrap().unwrap();
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn decision_dispatch_requires_both_principal_and_surface_and_obeys_policy() {
         use rb_types::{Decision, DecisionWrite};
         let dir = tempfile::tempdir().unwrap();
@@ -2816,7 +2979,7 @@ mod tests {
                     &provenance,
                     &RecallChannelCounters::default(),
                     &ns,
-                    "deterministic",
+                    false,
                     PeerIdentity { uid },
                     Request::Decision(op),
                 )
@@ -2978,6 +3141,9 @@ mod tests {
         // Scrub is the W2.4 cross-namespace admin op; it MUST be gated too.
         assert!(is_admin_op(&Request::Scrub));
         assert!(is_admin_op(&Request::RetryCleanup));
+        assert!(is_admin_op(&Request::FoldReceipt {
+            request_id: "fold-1".into()
+        }));
         for not_admin in [
             Request::Ping,
             Request::Context,
@@ -3260,7 +3426,7 @@ mod tests {
                 &rb_engine::Provenance::default(),
                 &RecallChannelCounters::default(),
                 &Namespace::Global,
-                "deterministic",
+                false,
                 PeerIdentity { uid },
                 Request::RetryCleanup,
             )

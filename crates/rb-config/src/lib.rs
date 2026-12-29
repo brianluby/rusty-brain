@@ -15,6 +15,7 @@
 pub mod anchor_verify;
 pub mod file;
 mod git_proc;
+pub mod layout;
 pub mod namespace;
 
 pub use git_proc::{run_git_bounded, run_git_status_bounded};
@@ -581,12 +582,60 @@ pub struct EffectiveConfig {
     pub warnings: Vec<String>,
 }
 
+/// Only static source labels are suitable for inclusion in a project report.
+#[derive(Debug)]
+pub struct ConfigSources {
+    pub socket: &'static str,
+    pub database: &'static str,
+    pub backend: &'static str,
+    pub local_model: &'static str,
+    pub enrichment_url: &'static str,
+    pub enrichment_model: &'static str,
+    pub file_present: bool,
+}
+
 impl EffectiveConfig {
     /// Resolve every knob from the process env and the user config file.
     /// Fails closed on a malformed config file (message names the file) and
     /// when neither HOME nor XDG vars can ground the default paths.
     pub fn resolve() -> Result<Self> {
-        let loaded = file::load_file_config()?;
+        Self::from_loaded(file::load_file_config()?)
+    }
+
+    /// Resolve the normal settings from a bounded, non-following read. Never
+    /// expose the returned config or its warning strings in diagnostic output.
+    pub fn inspect() -> Result<(Self, ConfigSources)> {
+        fn source(env: bool, file: bool) -> &'static str {
+            if env {
+                "environment"
+            } else if file {
+                "config"
+            } else {
+                "default"
+            }
+        }
+        let invalid = || Error::InvalidArgument("configuration invalid or unavailable".into());
+        let loaded = file::inspect_config().map_err(|_| invalid())?;
+        let cfg = &loaded.config;
+        let path = |var, value| source(env_override(var).is_some(), file_path(value).is_some());
+        let text = |var, value| source(env_string(var).is_some(), file_string(value).is_some());
+        let sources = ConfigSources {
+            socket: path(SOCKET_ENV, &cfg.socket_path),
+            database: path(DB_ENV, &cfg.db_path),
+            backend: text(EMBED_BACKEND_ENV, &cfg.embed.backend),
+            local_model: text(LOCAL_MODEL_ENV, &cfg.embed.local_model),
+            enrichment_url: text(ENRICH_BASE_URL_ENV, &cfg.enrich.base_url),
+            enrichment_model: text(ENRICH_MODEL_ENV, &cfg.enrich.model),
+            file_present: loaded.source.is_some(),
+        };
+        let mut config = Self::from_loaded(loaded).map_err(|_| invalid())?;
+        for message in &mut config.warnings {
+            *message = "configuration warning".into();
+        }
+        Ok((config, sources))
+    }
+
+    fn from_loaded(loaded: LoadedFileConfig) -> Result<Self> {
         let mut warnings = loaded.warnings;
         let config = loaded.config;
         let idle_timeout_secs = resolve_idle_timeout_secs(config.idle_timeout_secs, &mut warnings);

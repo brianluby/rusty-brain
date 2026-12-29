@@ -10,7 +10,7 @@ use crate::transcript;
 
 /// Dispatch one parsed hook context to its capture flow. `client` is the
 /// (best-effort) daemon connection — `None` means degraded — and `scratch` is
-/// the per-session capture buffer, `None` when the event carries no session id.
+/// the per-session capture buffer, `None` for stateless preparation.
 /// Every flow returns `continue_execution: true`.
 pub async fn dispatch(
     agent: rb_agents::AgentId,
@@ -42,20 +42,16 @@ pub async fn dispatch(
     } else {
         None
     };
+    if scratch.is_some() && crate::starts_session(&ctx.event) {
+        let _ = tokio::task::spawn_blocking(scratch::prune_stale).await;
+    }
     match &ctx.event {
         HookEvent::SessionStart { source } => {
-            // Opportunistic hygiene: reclaim scratch files from abandoned /
-            // crashed sessions whose SessionEnd never fired (cheap; once per
-            // session, off the daemon path).
-            let _ = tokio::task::spawn_blocking(scratch::prune_stale).await;
             // W3.3: the injection is source-aware (startup vs resume vs compact).
             capture::session_start_in(client.take(), scratch, source.as_deref(), Some(&ctx.cwd))
                 .await
         }
         HookEvent::BeforeAgentStart { prompt, startup } => {
-            if *startup {
-                let _ = tokio::task::spawn_blocking(scratch::prune_stale).await;
-            }
             capture::before_agent_start_in(
                 client.take(),
                 scratch,

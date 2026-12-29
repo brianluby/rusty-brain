@@ -366,6 +366,15 @@ zero writer ops):
   embedding model/provider coherence, daemon reachability and writer liveness
   (`crates/rusty-brain/src/doctor.rs`;
   PRD [doctor and stats observability](prds/2026-07-02-doctor-and-stats-observability.md), PR #56).
+- **`rusty-brain doctor --project [--json]`** — distinct, bounded local evidence.
+  Socket, DB, embedding and enrichment settings are sourced per knob from
+  nonblank environment, user config or default. Compare the effective project
+  with override-free resolution and the launch projection without the CLI flag;
+  hosts can have different environments. No namespace names, paths, keys, URLs,
+  memory text or raw errors appear. `fail` exits nonzero; `warn`, `unknown` and
+  `skipped` cannot certify readiness. Deterministic retrieval is non-semantic;
+  independent remote enrichment may still be active. Counts are scoped to one
+  verified project, not access control or an assessment of relevance.
 - **`rusty-brain stats` / `status`** — read-pool-only aggregates: counts, growth
   buckets, top-recalled, feedback totals — counts and ids only, never memory
   content (`crates/rb-store/src/store/stats.rs`, PR #56).

@@ -9,8 +9,7 @@ use rb_types::{Error, Result};
 
 use crate::detect::{find_binary_on_path, version_of};
 
-const SOURCE: &str = include_str!("../../assets/omp-extension.ts");
-const HOOKS_DECLARATION: &str = "const INSTALLED_HOOKS_BINARY = \"rusty-brain-hooks\";";
+use rb_config::layout::{HOOKS_DECLARATION, OMP_FILE, OMP_SOURCE as SOURCE};
 
 /// Installer for OMP's project-local native extension.
 pub struct OmpInstaller;
@@ -48,11 +47,7 @@ impl AgentInstaller for OmpInstaller {
             &format!("const INSTALLED_HOOKS_BINARY = {literal};"),
             1,
         );
-        Ok(HookFragment::asset(
-            root.join(".omp/extensions/rusty-brain.ts"),
-            root,
-            contents,
-        ))
+        Ok(HookFragment::asset(root.join(OMP_FILE), root, contents))
     }
 }
 

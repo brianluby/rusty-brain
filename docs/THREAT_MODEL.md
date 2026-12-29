@@ -43,6 +43,8 @@ agent / CLI / hooks (same user) ──UDS──▶ daemon ──▶ SQLite file
      partition keys, server-side subscribe filtering). But nothing stops a
      same-user client from handshaking into any other namespace. Do not model
      namespaces as tenant isolation — they are organization, not security.
+     For different trust domains use separate protected databases **and**
+     sockets, with OS access isolation (for example separate user accounts).
 
 3. **Peer identity is kernel-verified; handshake identity is not (W2.6).**
    The handshake's `ClientIdentity` (user/host/agent/session/source) is
@@ -377,6 +379,34 @@ not executable SQL or a supplied database image. Stop the live writer before
 applying. The namespace and embedding space must agree; conflicting records
 abort the transaction. Allow private staging space. An individual encoded
 recovery frame over 256 MiB is rejected rather than partially applied.
+
+## Changing a checkout's identity
+
+`rusty-brain init --project` inspects the current checkout offline. A fork
+can inherit its parent's name and share memories, and a rename can leave
+history behind. Compare intended siblings explicitly (`--compare PATH`) and
+include prior project names (`--previous-name NAME`). These are risk signals,
+not proof of ownership or a search of stored data. Review a fork's committed
+name before using it. Never put secrets in a project name.
+
+Before switching live use, pause writers, take private v2 recovery backups
+of each affected namespace and verify recovery in an isolated destination
+under the **original namespace** with the daemon and auto-start clients
+stopped. An older JSON export is not that backup. Stop if recovery is
+uncertain; project mode does not perform or verify these steps.
+
+`init --project --apply --name NAME` can create a missing root
+`.rusty-brain.toml`, not replace one. Rechecking the checkout does not lock
+Git. Inspect the file and index manually, especially after an uncertain
+result; only a manual commit activates the identity. Re-preview every
+worktree and branch with the intended environment. Restart MCP clients and
+check hooks from their actual session directories; an override can still win.
+
+To roll back, remove only an unchanged, newly created **untracked** file
+after review. Undo any staging manually or revert the committed identity
+change, then check fresh clients again. Use `--namespace OLD` on the same
+store to select a previous project explicitly. No rows moved: old and new
+memories stay in their respective namespaces.
 
 ## Data-flow exposures (deliberate, user-controlled)
 

@@ -747,6 +747,11 @@ pub fn response_to_content(resp: Response, now: DateTime<Utc>) -> ToolContent {
             }),
             false,
         ),
+        // Never project operator-only evidence or hook receipt identities.
+        Response::ProjectReadiness { .. } | Response::FoldReceipt { .. } => ToolContent::json(
+            json!({"error":{"kind":"protocol","message":"unexpected operator reply"}}),
+            true,
+        ),
         // Stats is a CLI observability surface (doctor/stats PRD) with no MCP
         // tool yet; projected anyway so the mapping stays total.
         Response::Stats {
@@ -1781,6 +1786,39 @@ mod tests {
         // absent limit uses the default.
         let ok = build_request("recall", &json!({ "query": "q" }));
         assert!(ok.is_ok(), "absent limit must use default");
+    }
+
+    #[test]
+    fn fold_receipt_never_exposes_a_hook_id_to_tools() {
+        let id = rb_types::MemoryId::new();
+        let content = response_to_content(
+            Response::FoldReceipt {
+                id: Some(id.clone()),
+            },
+            Utc::now(),
+        );
+        assert!(content.is_error);
+        assert!(!content.text.contains(&id.to_string()));
+        assert!(!content.structured.to_string().contains(&id.to_string()));
+    }
+
+    #[test]
+    fn project_readiness_never_becomes_tool_content() {
+        assert_eq!(
+            build_request("project_readiness", &json!({}))
+                .unwrap_err()
+                .code,
+            crate::jsonrpc::METHOD_NOT_FOUND
+        );
+        let reply = serde_json::from_value(json!({"result":"ProjectReadiness", "readiness":{
+            "namespace":"project:private", "db_path":"/private/db", "writer_alive":true,
+            "enrichment_active":false, "model":"private", "dimension":8, "input_version":"v2"
+        }}))
+        .unwrap();
+        let content = response_to_content(reply, Utc::now());
+        assert!(content.is_error);
+        assert!(!content.text.contains("private"));
+        assert!(!content.structured.to_string().contains("private"));
     }
 
     #[test]

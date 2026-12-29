@@ -169,6 +169,18 @@ impl DaemonClient {
         .ok()
     }
 
+    /// Resolve a lost summary acknowledgement without replaying missing evidence.
+    /// No verified receipt (including an old daemon) leaves the reservation pending.
+    pub async fn fold_receipt(&mut self, request_id: String) -> Option<MemoryId> {
+        let lookup = self
+            .client
+            .request(rb_proto::Request::FoldReceipt { request_id });
+        match tokio::time::timeout(self.timeout, lookup).await {
+            Ok(Ok(rb_proto::Response::FoldReceipt { id })) => id,
+            _ => None,
+        }
+    }
+
     /// [`Self::remember_anchored`] made idempotent with a request id
     /// (openspec `idempotent-writes`): every attempt to store the same
     /// capture sends the same id, so a retry after a lost response cannot

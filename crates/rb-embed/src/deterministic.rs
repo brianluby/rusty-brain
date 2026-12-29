@@ -14,6 +14,9 @@ pub struct DeterministicProvider {
 }
 
 impl DeterministicProvider {
+    /// Stored identity of the offline, non-semantic provider.
+    pub const MODEL_ID: &'static str = "deterministic";
+
     /// Create a provider that emits `dim`-length vectors.
     pub fn new(dim: usize) -> Self {
         Self { dim }
@@ -50,7 +53,7 @@ impl DeterministicProvider {
 #[async_trait]
 impl EmbeddingProvider for DeterministicProvider {
     fn model_id(&self) -> &str {
-        "deterministic"
+        Self::MODEL_ID
     }
 
     fn dim(&self) -> usize {

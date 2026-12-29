@@ -517,6 +517,40 @@ begins, through one shared implementation (`rb-config`), first hit wins:
 Detection shells out to git and reads files, so it runs synchronously off the runtime
 to respect the "no blocking I/O on async workers" rule.
 
+**Inspection versus activation.** `init --project` and `doctor --project` share
+this selector and additionally inspect the physical checkout, HEAD tree, index,
+disk and local pin evidence separately. Bounded system-Git plumbing runs without
+caller PATH lookup, lazy fetches or optional writes. Unsupported layouts and
+unavailable evidence remain unknown, not a verified absence. Only `init --project
+--apply --name NAME` may create a missing root identity. It rechecks the snapshot
+before no-replace publication; it does not lock Git or activate a staged name.
+Installation uses the selected project directory or explicit user scope, MCP binds
+at startup, and hooks resolve the host event directory. Check each independently.
+
+**Lost hook acknowledgements.** If a transcript is unavailable, a same-user
+project hook can use the v5 `fold_receipt` capability to look up its original
+summary ID without writing a replacement. The daemon checks the session and
+agent before returning the ID. Only the original read targets are linked;
+later activity waits for a complete summary. With an older daemon or no
+verified receipt, the reservation stays pending. A prompt prepared without
+scratch warns that earlier context cannot be verified.
+
+**Project readiness.** A v5 daemon advertises `project_readiness` on local UDS.
+The operator client verifies private files and kernel peer UID before sending a
+project handshake without identity or cwd. The five-second budget covers connect,
+handshake and one request. No autostart or fallback SQLite open. Server dispatch
+requires a verified same-user peer and project namespace; no HTTP or MCP route.
+The additive request and response require updating exhaustive Rust matches, not
+an upgrade for legacy v5 clients. Missing capability is a compatibility warning.
+
+One read-pool transaction checks the connection's site against metadata and counts
+live project rows by vector presence in the same partition, then model/input stamp.
+Missing takes precedence over stale; pending is their sum. Busy, interrupted or
+inconsistent samples never yield partial counts. The client compares namespace,
+canonical path and device/inode before and after against admission, plus site
+agreement. Mismatches fail without displaying foreign counts. No historical site
+ID is configured; a match does not prove the operator picked the intended profile.
+
 ## Storage layout
 
 A single SQLite file holds everything, opened in WAL mode:

@@ -40,6 +40,32 @@ fn required(conn: &Connection, key: &str) -> Result<String> {
         .ok_or_else(|| invalid(&format!("missing {key}")))
 }
 
+/// A lookup by path alone can silently identify a replacement with the same site ID.
+pub(super) fn connection_identity(conn: &Connection) -> Result<(u64, u64)> {
+    use rusqlite::ffi;
+    use std::os::unix::fs::MetadataExt;
+    let path = conn
+        .path()
+        .ok_or_else(|| invalid("missing snapshot path"))?;
+    let metadata = std::fs::metadata(path).map_err(|e| Error::from_io(&e))?;
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: the borrowed connection stays open, and HAS_MOVED writes only
+    // to the supplied int for the duration of this synchronous call.
+    #[allow(unsafe_code)]
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            std::ptr::addr_of_mut!(moved).cast(),
+        )
+    };
+    if rc != ffi::SQLITE_OK || moved != 0 {
+        return Err(invalid("cannot verify open snapshot file identity"));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 impl SnapshotReader {
     /// Read the store identity before acquiring the rotation lock. Callers
     /// compare it with the identity in the subsequently pinned snapshot.
@@ -97,29 +123,7 @@ impl SnapshotReader {
     /// Verify that the named file still identifies this SQLite connection.
     /// A path lookup alone can point at a replacement with the same site ID.
     pub fn file_identity(&self) -> Result<(u64, u64)> {
-        use rusqlite::ffi;
-        use std::os::unix::fs::MetadataExt;
-        let conn = &self.store.conn;
-        let path = conn
-            .path()
-            .ok_or_else(|| invalid("missing snapshot path"))?;
-        let metadata = std::fs::metadata(path).map_err(|e| Error::from_io(&e))?;
-        let mut moved: std::ffi::c_int = 0;
-        // SAFETY: the borrowed connection stays open, and HAS_MOVED writes only
-        // to the supplied int for the duration of this synchronous call.
-        #[allow(unsafe_code)]
-        let rc = unsafe {
-            ffi::sqlite3_file_control(
-                conn.handle(),
-                c"main".as_ptr(),
-                ffi::SQLITE_FCNTL_HAS_MOVED,
-                std::ptr::addr_of_mut!(moved).cast(),
-            )
-        };
-        if rc != ffi::SQLITE_OK || moved != 0 {
-            return Err(invalid("cannot verify open snapshot file identity"));
-        }
-        Ok((metadata.dev(), metadata.ino()))
+        connection_identity(&self.store.conn)
     }
 
     pub fn site_id(&self) -> &str {

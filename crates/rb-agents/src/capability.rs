@@ -61,7 +61,7 @@ const CAPABILITIES: &[AgentCapability] = &[
         scorecard: SupportLevel::Unsupported,
         verified_lifecycle_source: "crates/rb-hooks/tests/fixtures/claude_code/",
         limitations: &[
-            "SessionEnd lifecycle is fixture-backed.",
+            "Claude Code 2.1.175 lifecycle and 2.1.332 lookup shapes are fixture-backed; ownership controls are synthetic, not native delivery proof.",
             "The retired Claude scorecard is not runnable; use OMP with a configured model selector.",
         ],
     },
@@ -90,22 +90,21 @@ const CAPABILITIES: &[AgentCapability] = &[
         verified_lifecycle_source: "crates/rb-hooks/tests/fixtures/codex/README.md",
         limitations: &[
             "Native Stop remains canonical Stop until a real lifecycle fixture proves a checkpoint or terminus boundary.",
-            "apply_patch file-edit capture is live-fixture-verified (openai/codex#16732 shipped in Codex 0.123.0; recorded on codex-cli 0.144.1), but the scratch never folds until the Stop boundary is verified.",
-            "UserPromptSubmit retrieval is fixture-gated.",
+            "Codex CLI 0.144.1 apply_patch fixtures prove path capture into scratch. PreCompact retains a fold if delivered; native timing and ordinary settlement are unproven.",
+            "No verified prompt consumer or complete lookup producer; use explicit CLI or opt-in MCP access.",
         ],
     },
     AgentCapability {
         agent: "opencode",
         adapter_status: AdapterStatus::Experimental,
-        capture: SupportLevel::Supported,
+        capture: SupportLevel::Partial,
         retrieval: SupportLevel::Unsupported,
         config: SupportLevel::Unsupported,
         scorecard: SupportLevel::Unsupported,
         verified_lifecycle_source: "crates/rb-hooks/tests/fixtures/opencode/",
         limitations: &[
-            "Hook adapter exists, but rb-install plugin support is deferred.",
-            "session.idle maps to canonical SessionCheckpoint (fixture-backed lifecycle test; multi-fire checkpoint-safe, one-run observation fired=2, verdict ambiguous); session.deleted remains Other.",
-            "bash and apply_patch file-edit capture both fold via the session.idle checkpoint (fixture-backed lifecycle tests); retrieval/config/scorecard remain unsupported.",
+            "OpenCode 1.17.5 adapter replay only: directory-bound shell and derived apply_patch inputs fold at session.idle (two observations, ambiguous cadence).",
+            "session.compacted and session.deleted are inert. Installer deferred: no proven plugin discovery, prompt consumer or complete lookup producer. Use explicit CLI or opt-in MCP access.",
         ],
     },
     AgentCapability {
@@ -186,9 +185,7 @@ mod tests {
 
     #[test]
     fn non_claude_capture_is_not_claimed_as_full_parity() {
-        // codex/gemini remain fixture/descoped-gated at Partial. opencode graduated
-        // to Supported once both capture gaps closed (see test below).
-        for agent in ["codex", "gemini"] {
+        for agent in ["codex", "opencode", "gemini"] {
             let capability = capability_for_agent(agent).expect("agent row");
             assert_eq!(capability.capture, SupportLevel::Partial);
             assert_ne!(capability.capture, SupportLevel::Supported);
@@ -196,12 +193,29 @@ mod tests {
     }
 
     #[test]
-    fn opencode_capture_is_supported_after_apply_patch_gap_b() {
-        // OpenCode capture graduated Partial -> Supported once session.idle folded
-        // (Gap A) AND apply_patch file-edit capture landed (Gap B). Both are
-        // fixture-backed by lifecycle tests under fixtures/opencode/.
-        let capability = capability_for_agent("opencode").expect("opencode row");
-        assert_eq!(capability.capture, SupportLevel::Supported);
+    fn adapter_replay_is_not_installation_or_prompt_delivery() {
+        for (agent, config, evidence) in [
+            (
+                "codex",
+                SupportLevel::Partial,
+                ["0.144.1", "PreCompact", "Stop"],
+            ),
+            (
+                "opencode",
+                SupportLevel::Unsupported,
+                ["1.17.5", "derived", "adapter"],
+            ),
+        ] {
+            let row = capability_for_agent(agent).unwrap();
+            assert_eq!(row.config, config);
+            assert_eq!(row.retrieval, SupportLevel::Unsupported);
+            for term in evidence {
+                assert!(
+                    row.limitations.iter().any(|note| note.contains(term)),
+                    "{agent}: {term}"
+                );
+            }
+        }
     }
 
     #[test]

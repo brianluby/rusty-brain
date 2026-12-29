@@ -11,7 +11,8 @@ mod omp;
 
 use std::path::PathBuf;
 
-use rb_agents::install::{AgentInstaller, SENTINEL};
+use rb_agents::install::AgentInstaller;
+use rb_config::layout::{shell_quote, MARKER as SENTINEL, MATCHER};
 use rb_types::Error;
 
 pub use claude_code::ClaudeCodeInstaller;
@@ -35,23 +36,6 @@ pub fn builtins() -> Vec<Box<dyn AgentInstaller>> {
     ]
 }
 
-/// Claude Code's hook event names. The tool event is `PostToolUse`; `SessionEnd`
-/// is the W3.1 capture point (folds the per-session scratch into one summary);
-/// `UserPromptSubmit` is the W3.2(a) deterministic-recall injection point.
-pub(crate) const CLAUDE_EVENTS: [&str; 6] = [
-    "SessionStart",
-    "UserPromptSubmit",
-    "PostToolUse",
-    "Stop",
-    "SessionEnd",
-    "PreCompact",
-];
-/// Gemini's hook event names. The tool event is `AfterTool`.
-pub(crate) const GEMINI_EVENTS: [&str; 4] =
-    ["SessionStart", "AfterTool", "SessionEnd", "PreCompress"];
-/// Codex's hook event names. The tool event is `PostToolUse`.
-pub(crate) const CODEX_EVENTS: [&str; 4] = ["SessionStart", "PostToolUse", "Stop", "PreCompact"];
-
 /// Build one command-hook entry in the documented shape shared by all three
 /// CLIs: `{"type": "command", "command": "<single shell string>"}`.
 ///
@@ -74,34 +58,6 @@ fn command_entry(hooks_bin: &str, agent_id: &str) -> serde_json::Value {
     })
 }
 
-/// Quote a binary path for the single-string `command` so it survives the
-/// target CLI's shell re-tokenization intact.
-///
-/// The `command` string embeds the path in a single shell string that
-/// the CLI runs through a shell. A naive double-quote wrap tolerates spaces but
-/// still lets a POSIX shell expand `$`, backticks, and embedded quotes inside the
-/// path — a correctness hole and, because the string is persisted to user config
-/// and later shell-evaluated, an injection risk for unusual install locations.
-///
-/// - POSIX: single-quote wrap, with any embedded single quote closed, escaped,
-///   and reopened (`'\''`). Single quotes disable ALL shell expansion.
-/// - Windows (`cmd.exe`): double-quote wrap with embedded `"` doubled (`""`).
-///
-/// Only the path is quoted; `agent_id` is a fixed enum value
-/// (`claude-code`/`gemini`/`codex`/`opencode`) with no metacharacters and is
-/// emitted unquoted by the caller.
-#[cfg(not(windows))]
-fn shell_quote(path: &str) -> String {
-    format!("'{}'", path.replace('\'', r"'\''"))
-}
-
-/// Windows (`cmd.exe`) variant of [`shell_quote`]: double-quote wrap with
-/// embedded double quotes doubled. See the POSIX variant for rationale.
-#[cfg(windows)]
-fn shell_quote(path: &str) -> String {
-    format!("\"{}\"", path.replace('"', "\"\""))
-}
-
 /// Build one matcher-group for `event`, wrapping the [`command_entry`] for this
 /// CLI. The group carries the sentinel marker (it is created wholly by us, so
 /// stripping the group removes exactly our entries); the tool event
@@ -116,7 +72,7 @@ pub(crate) fn command_group(
     let entry = command_entry(hooks_bin, agent_id);
     if event == tool_event {
         serde_json::json!({
-            "matcher": "*",
+            "matcher": MATCHER,
             SENTINEL: true,
             "hooks": [entry],
         })

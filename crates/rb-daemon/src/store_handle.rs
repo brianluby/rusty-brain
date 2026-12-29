@@ -774,6 +774,61 @@ impl StoreHandle {
         Ok(stats)
     }
 
+    /// Never queue a diagnostic behind required reads. A timeout or dropped
+    /// future invalidates the weak token observed by SQLite's progress hook.
+    pub(crate) async fn project_readiness(
+        &self,
+        namespace: &Namespace,
+        model: &str,
+        dimension: usize,
+        enrichment_active: bool,
+    ) -> rb_types::ProjectReadiness {
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+        let admission = self.pool.stores.database_guard.as_deref();
+        let path = admission
+            .and_then(|g| g.canonical_path.as_deref())
+            .and_then(Path::to_str);
+        let read = async {
+            let identity = admission?.file_identity;
+            path?;
+            let permit = Arc::clone(&self.pool.permits).try_acquire_owned().ok()?;
+            let deadline = std::time::Instant::now() + BUDGET;
+            let active = Arc::new(());
+            let token = Arc::downgrade(&active);
+            let ns = namespace.clone();
+            let provider = model.to_owned();
+            let read = self.read_with_permit(permit, move |store| {
+                if token.strong_count() == 0 {
+                    return Err(Error::Storage("project readiness cancelled".into()));
+                }
+                store.project_readiness(
+                    &ns,
+                    &provider,
+                    crate::EMBEDDING_INPUT_VERSION,
+                    deadline,
+                    move || token.strong_count() == 0,
+                )
+            });
+            let sample = tokio::time::timeout(BUDGET, read).await.ok()?.ok()?;
+            (sample.file_identity == identity).then_some(sample)
+        };
+        let sample = read.await;
+        rb_types::ProjectReadiness {
+            namespace: namespace.as_db_string(),
+            db_path: path.unwrap_or_default().to_owned(),
+            db_file_identity: admission.map(|g| g.file_identity),
+            site_matches: sample.as_ref().and_then(|s| s.site_matches),
+            writer_alive: self.writer_alive(),
+            enrichment_active,
+            model: model.to_owned(),
+            dimension,
+            input_version: crate::EMBEDDING_INPUT_VERSION.into(),
+            db_dimension: sample.as_ref().and_then(|s| s.db_dimension),
+            coverage: sample.as_ref().and_then(|s| s.coverage),
+            db_model: sample.and_then(|s| s.db_model),
+        }
+    }
+
     /// Inspect the exact slot without recording an access or enqueueing a write.
     pub async fn decision_get(
         &self,
@@ -1107,7 +1162,8 @@ impl StoreHandle {
                 .fetch_max(wait_ns, Ordering::Relaxed);
         }
 
-        self.read_with_permit(permit, f).await
+        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
+        self.read_with_permit(permit, move |s| f(s)).await
     }
 
     /// Never queue optional evidence behind a required read. Timing out
@@ -1118,10 +1174,14 @@ impl StoreHandle {
         F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
     {
         let permit = Arc::clone(&self.pool.permits).try_acquire_owned().ok()?;
-        tokio::time::timeout(self.audit_timeout, self.read_with_permit(permit, f))
-            .await
-            .ok()?
-            .ok()
+        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
+        tokio::time::timeout(
+            self.audit_timeout,
+            self.read_with_permit(permit, move |s| f(s)),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     async fn read_with_permit<T, F>(
@@ -1131,9 +1191,8 @@ impl StoreHandle {
     ) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&SqliteStore) -> Result<T> + Send + 'static,
+        F: FnOnce(&mut SqliteStore) -> Result<T> + Send + 'static,
     {
-        self.read_metrics.acquired.fetch_add(1, Ordering::Relaxed);
         let stores = Arc::clone(&self.pool.stores);
         tokio::task::spawn_blocking(move || {
             // Cancellation must not release admission before the guard returns.
@@ -1145,12 +1204,12 @@ impl StoreHandle {
                 })?;
 
             // RAII guard: returns `store` to the pool in Drop, even on panic.
-            let guard = PoolGuard {
+            let mut guard = PoolGuard {
                 store: Some(store),
                 pool: Arc::clone(&stores),
             };
 
-            let reader = guard.store.as_ref().ok_or_else(|| {
+            let reader = guard.store.as_mut().ok_or_else(|| {
                 Error::Storage("pool guard store unexpectedly missing".to_string())
             })?;
             // A stale middle read would invalidate even matching audit endpoints.
@@ -4798,6 +4857,70 @@ mod tests {
         }
         h.flush_accesses().await.unwrap();
         assert_eq!(h.get(ns, a.id).await.unwrap().unwrap().access_count, 3);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_readiness_requires_admission_before_attributing_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let h =
+            StoreHandle::start_with_model(dir.path().join("missing.db"), DIM, "model".into(), 1)
+                .unwrap();
+        let ns = Namespace::Project("test".into());
+        let sample = h.project_readiness(&ns, "model", DIM, false).await;
+        assert!(sample.writer_alive);
+        assert_eq!(
+            (
+                sample.db_file_identity,
+                sample.site_matches,
+                sample.coverage
+            ),
+            (None, None, None)
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_readiness_busy_and_cancelled_probe_release_reader_without_partial_counts() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cancel.db");
+        let guard = DatabaseGuard::acquire_in(&db, dir.path()).unwrap();
+        let h =
+            StoreHandle::start_with_model_admission(db, DIM, "model".into(), 1, Arc::new(guard))
+                .unwrap();
+        let ns = Namespace::Project("test".into());
+        let permit = Arc::clone(&h.pool.permits).try_acquire_owned().unwrap();
+        let busy = h.project_readiness(&ns, "model", DIM, false).await;
+        assert!(busy.writer_alive);
+        assert_eq!((busy.site_matches, busy.coverage), (None, None));
+        drop(permit);
+
+        // Hold the stores lock until the probe owns the sole permit, then
+        // cancel the awaiting future while its blocking task is in flight.
+        let lock = h.pool.stores.stores.lock().await;
+        let probe = h.project_readiness(&ns, "model", DIM, false);
+        tokio::select! {
+            biased;
+            _ = probe => unreachable!("pool lock held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(h.pool.permits.available_permits(), 0);
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(1), h.with_read(|s| s.recall_revision()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.read_pool_len_for_test().await, 1);
+        assert_eq!(
+            h.project_readiness(&ns, "model", DIM, false)
+                .await
+                .coverage
+                .unwrap()
+                .live,
+            0
+        );
+        assert_eq!(h.writer_ops_count(), 0);
         h.shutdown().await;
     }
 
