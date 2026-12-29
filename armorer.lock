@@ -4,7 +4,7 @@ runtime_version = "0.1.0"
 
 [workflows]
 repository = "brianluby/armorer-workflows"
-commit = "14ef592c80382268778389ae49b8f5b332e5c36a"
+commit = "70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb"
 
 [tools.actionlint--aarch64-apple-darwin]
 version = "1.7.12"

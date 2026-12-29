@@ -12,4 +12,4 @@ concurrency:
 
 jobs:
   build:
-    uses: brianluby/armorer-workflows/.github/workflows/rust-build.yml@14ef592c80382268778389ae49b8f5b332e5c36a
+    uses: brianluby/armorer-workflows/.github/workflows/rust-build.yml@70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb

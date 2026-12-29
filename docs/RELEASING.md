@@ -83,9 +83,14 @@ are verified: the draft is still unpublished. Verify all three archives,
 checksums and attestations, then publish the draft manually. Do not move a tag
 while a run or draft still uses it.
 
-If the source needs correction and there is no release or draft for the tag,
-wait for all runs to stop, delete the failed remote tag, recreate it at the
-corrected commit on `main`, and push it again:
+If the source needs correction, wait for all runs for the tag to stop. Confirm
+that the tag has never been published. If a failed run left an unpublished
+release draft, verify its tag and remove that draft and its assets in GitHub
+Releases before retagging. Otherwise the new build may conflict with the old
+assets. If publication status or draft ownership is uncertain, stop.
+
+Once no release or draft remains for the never-published tag, delete the failed
+remote tag, recreate it at the corrected commit on `main`, and push it again:
 
 ```bash
 git push origin :refs/tags/vX.Y.Z
